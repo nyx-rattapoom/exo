@@ -47,6 +47,7 @@ from exo.worker.engines.mlx.constants import (
     KV_BITS,
     KV_GROUP_SIZE,
     MAX_TOKENS,
+    PREFILL_STEP_SIZE,
 )
 from exo.worker.engines.mlx.generator.mtp_speculative import (
     mtp_speculative_agreed,
@@ -349,7 +350,7 @@ def prefill(
 
     is_pipeline = _has_pipeline_communication_layer(model)
 
-    prefill_step_size = 4096
+    prefill_step_size = PREFILL_STEP_SIZE
 
     try:
         if is_pipeline and num_tokens >= prefill_step_size:
@@ -397,7 +398,7 @@ def prefill(
         non_trimmable = is_non_trimmable_cache_entry(c)
         if has_ssm and non_trimmable:
             assert pre_gen is not None
-            restored = copy_snapshot_entry(pre_gen.states[i])
+            restored = copy_snapshot_entry(pre_gen.states[i], c)
             if restored is not None:
                 cache[i] = restored  # type: ignore
         else:
