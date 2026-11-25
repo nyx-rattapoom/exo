@@ -154,7 +154,9 @@ class HeadPrimer:
         nxt = self._prompt[self.offset + 1 : self.offset + t + 1][None]
         emb: mx.array = self._inner.embed_tokens(nxt)
         _normed, _raw = self._head.forward(hidden, emb, self._cache)
-        keys, values = self._cache.state
+        # keys_and_values(), not .state: since mlx-lm 6b572ab1 KVCache.state is
+        # (keys, values, offset) over the whole buffer; this is the old sliced pair.
+        keys, values = self._cache.keys_and_values()
         mx.eval([a for a in (keys, values) if a is not None])
         self.offset += t
         self.primed += t
