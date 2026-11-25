@@ -1,6 +1,6 @@
 import json
 from enum import Enum
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import aiofiles
 import aiofiles.os as aios
@@ -31,6 +31,7 @@ from exo.shared.types.common import ModelId
 from exo.shared.types.memory import Memory
 from exo.shared.types.text_generation import ReasoningDialect
 from exo.utils.pydantic_ext import FrozenModel
+from exo.worker.engines.mlx.models.spec_registry import tensor_parallel_architectures
 
 # kinda ugly...
 # TODO: load search path from config.toml
@@ -77,24 +78,37 @@ class _CardCache:
         await self.refresh()
         return [c for c in self.cc.values() if c.is_custom]
 
-    async def _load_cards_from_dir(self, directory: Path, *, is_custom: bool) -> None:
-        """Load all TOML model cards from a directory into the cache."""
+    async def _load_cards_from_dir(
+        self,
+        directory: Path,
+        into: dict[ModelId, "ModelCard"],
+        *,
+        is_custom: bool,
+    ) -> None:
+        """Read all TOML model cards in a directory into `into`, skipping cards already
+        read or already in the cache."""
         async for toml_file in directory.rglob("*.toml"):
             try:
                 card = await ModelCard.load_from_path(toml_file)
                 if is_custom:
                     card = card.model_copy(update={"is_custom": True})
-                if self.get(card.model_id) is None:
-                    self.cc[card.model_id] = card
+                if card.model_id not in into and self.get(card.model_id) is None:
+                    into[card.model_id] = card
             except (ValidationError, TOMLKitError) as e:
                 logger.opt(exception=e).warning(
                     f"failed to validate model card at {toml_file}"
                 )
 
     async def refresh(self) -> None:
+        # Read every card before adding any. Each file read yields to the event loop, and
+        # list_all, called meanwhile (e.g. by the API while the downloader's first call is
+        # still reading), would otherwise return the cards read so far as the catalog.
+        loaded: dict[ModelId, ModelCard] = {}
         for path in _BUILTIN_CARD_DIRS:
-            await self._load_cards_from_dir(path, is_custom=False)
-        await self._load_cards_from_dir(_custom_cards_dir, is_custom=True)
+            await self._load_cards_from_dir(path, loaded, is_custom=False)
+        await self._load_cards_from_dir(_custom_cards_dir, loaded, is_custom=True)
+        for model_id, card in loaded.items():
+            self.cc.setdefault(model_id, card)
 
 
 card_cache = _CardCache()
@@ -175,6 +189,11 @@ class SamplingDefaults(SamplingValues):
 class ModelCard(FrozenModel):
     model_id: ModelId
     storage_size: Memory
+    # The memory the model takes once loaded, when it differs from storage_size (the
+    # download): for a model that never loads parts of its checkpoint, or leaves some
+    # weights on disk and reads them while running. Placement and the runner's memory
+    # sizing use it (see resident_size); downloads use storage_size.
+    memory_size: Memory | None = None
     n_layers: PositiveInt
     hidden_size: PositiveInt
     supports_tensor: bool
@@ -182,6 +201,9 @@ class ModelCard(FrozenModel):
     tasks: list[ModelTask]
     components: list[ComponentInfo] | None = None
     family: str = ""
+    # config.json `model_type` of the checkpoint. The master looks up the model's family
+    # (placement rules) by it; see exo.worker.engines.mlx.models.
+    model_type: str | None = None
     quantization: str = ""
     base_model: str = ""
     capabilities: list[str] = []
@@ -202,6 +224,24 @@ class ModelCard(FrozenModel):
     def weights_model_id(self) -> ModelId:
         """The id whose files this card loads (``weights_repo`` alias or ``model_id``)."""
         return ModelId(self.weights_repo) if self.weights_repo else self.model_id
+
+    def weights_card(self) -> "ModelCard":
+        """The card whose files are actually fetched and scanned on disk.
+
+        A card with ``weights_repo`` set serves another card's directory, so downloads
+        and on-disk status run against that repo id; statuses stay keyed by the alias
+        card's own shard. The target repo carries its own vision tower, so it is no
+        longer a vision "sibling" download.
+        """
+        target = self.weights_model_id()
+        if target == self.model_id:
+            return self
+        return self.model_copy(update={"model_id": target, "weights_repo": "", "mtp": None})
+
+    @property
+    def resident_size(self) -> Memory:
+        """The memory the model needs once loaded."""
+        return self.memory_size if self.memory_size is not None else self.storage_size
 
     @model_validator(mode="after")
     def _autodetect_vision(self) -> "ModelCard":
@@ -291,65 +331,58 @@ class ModelCard(FrozenModel):
         )
 
 
+_LAYER_COUNT_KEYS = (
+    "num_hidden_layers",
+    "num_layers",
+    "n_layer",
+    "n_layers",
+    "num_decoder_layers",
+    "decoder_layers",
+)
+
+
 class ConfigData(BaseModel):
     model_config = {"extra": "ignore"}  # Allow unknown fields
 
     architectures: list[str] | None = None
     hidden_size: Annotated[int, Field(ge=0)] | None = None
     num_key_value_heads: PositiveInt | None = None
-    layer_count: int = Field(
-        validation_alias=AliasChoices(
-            "num_hidden_layers",
-            "num_layers",
-            "n_layer",
-            "n_layers",
-            "num_decoder_layers",
-            "decoder_layers",
-        )
-    )
+    layer_count: int = Field(validation_alias=AliasChoices(*_LAYER_COUNT_KEYS))
     max_position_embeddings: int = 0
     vision: VisionCardConfig | None = None
 
     @property
     def supports_tensor(self) -> bool:
-        return self.architectures in [
-            ["Glm4MoeLiteForCausalLM"],
-            ["GlmMoeDsaForCausalLM"],
-            ["DeepseekV4ForCausalLM"],
-            ["DeepseekV32ForCausalLM"],
-            ["DeepseekV3ForCausalLM"],
-            ["Qwen3NextForCausalLM"],
-            ["Qwen3MoeForCausalLM"],
-            ["Qwen3_5MoeForConditionalGeneration"],
-            ["Qwen3_5ForConditionalGeneration"],
-            ["Qwen3VLForConditionalGeneration"],
-            ["MiniMaxM2ForCausalLM"],
-            ["LlamaForCausalLM"],
-            ["GptOssForCausalLM"],
-            ["Step3p5ForCausalLM"],
-            ["NemotronHForCausalLM"],
-            ["Gemma4ForConditionalGeneration"],
-        ]
+        return (
+            self.architectures is not None
+            and len(self.architectures) == 1
+            and self.architectures[0] in tensor_parallel_architectures()
+        )
 
     @model_validator(mode="before")
     @classmethod
     def defer_to_text_config(cls, data: dict[str, Any], info: ValidationInfo):
-        text_config = data.get("text_config")
+        # The language model's config: `text_config` in most multimodal checkpoints,
+        # `llm_config` in NVIDIA's Nemotron-H Omni ones.
+        text_config = data.get("text_config") or data.get("llm_config")
         if text_config is not None:
             for field in [
                 "architectures",
                 "hidden_size",
                 "num_key_value_heads",
                 "max_position_embeddings",
-                "num_hidden_layers",
-                "num_layers",
-                "n_layer",
-                "n_layers",
-                "num_decoder_layers",
-                "decoder_layers",
+                *_LAYER_COUNT_KEYS,
+                "layers_block_type",
             ]:
                 if (val := text_config.get(field)) is not None:  # pyright: ignore[reportAny]
                     data[field] = val
+
+        # Nemotron-H configs saved by transformers list their blocks instead of counting them.
+        block_types = data.get("layers_block_type")
+        if isinstance(block_types, list) and not any(
+            key in data for key in _LAYER_COUNT_KEYS
+        ):
+            data["num_hidden_layers"] = len(cast(list[object], block_types))
 
         vision_config = data.get("vision_config")
         image_token_id = data.get("image_token_id")

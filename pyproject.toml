@@ -1,7 +1,7 @@
 [project]
 name = "exo"
 version = "0.3.70"
-description = "Exo"
+description = "EXO connects your devices into one AI cluster."
 readme = "README.md"
 requires-python = "==3.13.*"
 dependencies = [
@@ -49,7 +49,7 @@ dev = [
 build = ["nanobind"]
 mlx-none = ["anyio"]
 mlx = [
-  "mlx==0.32.2",
+  "mlx==0.32.4",
   "mlx-lm",
   "mlx-vlm>=0.7.4; sys_platform == 'darwin'",
   "mlx-vlm>=0.3.11; sys_platform != 'darwin'",
@@ -61,15 +61,15 @@ mlx = [
   "torchvision==0.25.0; sys_platform == 'darwin'",
   "torchvision==0.25.0; sys_platform == 'linux'",
 ]
-mlx-cpu = ["exo[mlx]", "mlx-cpu==0.31.2; sys_platform == 'linux'"]
+mlx-cpu = ["exo[mlx]", "mlx-cpu==0.32.4; sys_platform == 'linux'"]
 mlx-cuda12 = [
   "exo[mlx]",
-  "mlx-cuda-12==0.32.0; sys_platform == 'linux'",
+  "mlx-cuda-12==0.32.4; sys_platform == 'linux'",
   "nvidia-ml-py>=13.595.45",
 ]
 mlx-cuda13 = [
   "exo[mlx]",
-  "mlx-cuda-13==0.32.0; sys_platform == 'linux'",
+  "mlx-cuda-13==0.32.4; sys_platform == 'linux'",
   "nvidia-ml-py>=13.595.45",
 ]
 
@@ -82,19 +82,7 @@ members = ["rust/exo_rs", "bench", "tools"]
 
 [tool.uv.sources]
 exo-rs = { workspace = true }
-mlx = [
-  { url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx-0.32.0-cp313-cp313-manylinux_2_35_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
-  { url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx-0.32.0-cp313-cp313-manylinux_2_35_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine != 'aarch64'" },
-]
-mlx-cuda-12 = [
-  { url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx_cuda_12-0.32.0-py3-none-manylinux_2_35_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
-  { url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx_cuda_12-0.32.0-py3-none-manylinux_2_35_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine != 'aarch64'" },
-]
-mlx-cuda-13 = [
-  { url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx_cuda_13-0.32.0-py3-none-manylinux_2_35_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
-  { url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx_cuda_13-0.32.0-py3-none-manylinux_2_35_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine != 'aarch64'" },
-]
-mlx-lm = { git = "https://github.com/nyx-rattapoom/mlx-lm", branch = "internal-use" }
+mlx-lm = { git = "https://github.com/nyx-rattapoom/mlx-lm", branch = "merge/upstream-6b572ab1" }
 mflux = { git = "https://github.com/evanev7/mflux", branch = "exo2" }
 torch = [
   { index = "pytorch-cpu", marker = "sys_platform == 'linux' and extra == 'mlx-cpu' and extra != 'mlx-cuda13' and extra != 'mlx-cuda12'" },
@@ -241,7 +229,13 @@ torchaudio = ["torch"]
 ###
 
 [tool.ruff]
-extend-exclude = [".typings/**", "rust/exo_rs/**", "bench/vendor/**"]
+extend-exclude = [
+  ".typings/**",
+  "rust/exo_rs/**",
+  "bench/vendor/**",
+  # vendored verbatim, see its header
+  "src/exo/worker/engines/mlx/models/deepseek_v4/model.py",
+]
 
 [tool.ruff.lint]
 extend-select = ["I", "N", "B", "A", "PIE", "SIM"]
@@ -249,7 +243,10 @@ extend-select = ["I", "N", "B", "A", "PIE", "SIM"]
 [tool.pytest.ini_options]
 pythonpath = "."
 asyncio_mode = "auto"
-markers = ["slow: marks tests as slow (deselected by default)"]
+markers = [
+  "slow: marks tests as slow (deselected by default)",
+  "cluster: starts real exo nodes on this machine with exo.testkit (deselected by default; run with -m 'cluster and not slow')",
+]
 env = ["EXO_TESTS=1"]
-addopts = "-m 'not slow' --ignore=tests --ignore=tmp"
+addopts = "-m 'not slow and not cluster' --ignore=tests --ignore=tmp"
 filterwarnings = ["ignore:builtin type Swig:DeprecationWarning"]

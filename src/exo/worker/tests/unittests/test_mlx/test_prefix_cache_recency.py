@@ -17,7 +17,7 @@ SYSTEM = list(range(100))
 def _kv_entry(tokens: int) -> KVCacheType:
     entry = KVCache()
     keys = mx.zeros((1, 1, tokens, 8), dtype=mx.float16)
-    entry.update_and_fetch(keys, keys)  # pyright: ignore[reportUnknownMemberType]
+    entry.update_and_fetch(keys, keys)
     return [entry]
 
 

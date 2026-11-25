@@ -1,4 +1,4 @@
-from typing import BinaryIO, cast
+from typing import BinaryIO
 
 import mlx.core as mx
 import numpy as np
@@ -9,7 +9,6 @@ from mlx_lm.models.cache import (
     QuantizedKVCache,
     RotatingKVCache,
 )
-from mlx_lm.models.deepseek_v4 import DeepseekV4Cache
 
 from exo.worker.disaggregated.protocol import (
     DType,
@@ -21,7 +20,8 @@ from exo.worker.disaggregated.protocol import (
     write_header,
     write_kv_chunk,
 )
-from exo.worker.engines.mlx.types import KVCacheType
+from exo.worker.engines.mlx.models.deepseek_v4.model import DeepseekV4Cache
+from exo.worker.engines.mlx.types import KVCacheType, SnapshotCache
 from exo.worker.runner.bootstrap import logger
 
 _STR_TO_MX: dict[DType, mx.Dtype] = {
@@ -101,7 +101,7 @@ def send_mlx_kv_cache(
     tokens_sent = 0
     for layer_idx, c in enumerate(caches):
         match c:
-            case QuantizedKVCache() | CacheList() | DeepseekV4Cache():
+            case QuantizedKVCache() | CacheList() | DeepseekV4Cache() | SnapshotCache():
                 raise NotImplementedError
             case KVCache() | RotatingKVCache():
                 keys = c.keys
@@ -139,15 +139,7 @@ def send_mlx_kv_cache(
                 tokens_sent = num_tokens
             case ArraysCache():
                 blobs: list[TensorBlob] = []
-                # `.cache`, not `.state`: mlx-lm #1632 made `.state` a
-                # (cache, left_padding, lengths) tuple, so iterating it would
-                # serialise the nested list plus two empty metadata arrays
-                # instead of the cached arrays -- silently, not as an error.
-                entries = cast(
-                    list[mx.array | None],
-                    c.cache,  # type: ignore[reportUnknownMemberType]
-                )
-                for a in entries:
+                for a in c.cache:
                     if a is None:
                         continue
                     with mx.stream(mx.Device(mx.cpu)):
@@ -213,9 +205,7 @@ def inject_rotating_kv_chunk(
 
 
 def inject_arrays_cache(cache: ArraysCache, blobs: list[TensorBlob]) -> None:
-    # `.cache`, not `.state`: the mlx-lm #1632 setter unpacks exactly three
-    # values, so assigning a list of N blobs raises ValueError.
-    cache.cache = [blob_to_mlx(b) for b in blobs]  # type: ignore[reportUnknownMemberType]
+    cache.cache = [blob_to_mlx(b) for b in blobs]
 
 
 def write_cache_to_wire(

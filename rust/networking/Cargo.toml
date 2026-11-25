@@ -9,14 +9,13 @@ futures-lite.workspace = true
 netwatcher = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
 tokio = { workspace = true, features = ["full"] }
-zenoh = { workspace = true, features = ["internal", "plugins", "unstable"] }
-zenoh-plugin-storage-manager.workspace = true
-zenoh-plugin-trait.workspace = true
+zenoh = { workspace = true, features = ["internal", "unstable"] }
 rand.workspace = true
 log.workspace = true
 bytemuck = { workspace = true, features = ["derive"] }
 socket2.workspace = true
 blake3.workspace = true
+libc.workspace = true
 
 [lints]
 workspace = true

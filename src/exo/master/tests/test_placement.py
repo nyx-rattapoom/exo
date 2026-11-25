@@ -1,11 +1,12 @@
 from collections.abc import Mapping
+from datetime import datetime, timezone
 
 import pytest
 
 from exo.master.placement import (
-    get_transition_events,
     memory_once_loaded,
     place_instance,
+    removal_events,
 )
 from exo.master.tests.conftest import (
     create_node_memory,
@@ -16,26 +17,18 @@ from exo.master.tests.conftest import (
 from exo.shared.models.model_cards import ModelCard, ModelId, ModelTask
 from exo.shared.topology import Topology
 from exo.shared.types.backends import Backend
-from exo.shared.types.commands import PlaceInstance
-from exo.shared.types.common import CommandId, NodeId
+from exo.shared.types.common import NodeId
 from exo.shared.types.events import (
-    InstanceCreated,
     InstanceDeleted,
-    TaskStatusUpdated,
 )
 from exo.shared.types.memory import Memory
 from exo.shared.types.multiaddr import Multiaddr
+from exo.shared.types.placement import PlacementRequest
 from exo.shared.types.profiling import (
     MemoryUsage,
     NetworkInterfaceInfo,
     NodeNetworkInfo,
     NodeRdmaCtlStatus,
-)
-from exo.shared.types.tasks import TaskId, TaskStatus, TextGeneration
-from exo.shared.types.text_generation import (
-    InputMessage,
-    InputMessageContent,
-    TextGenerationTaskParams,
 )
 from exo.shared.types.topology import Connection, SocketConnection
 from exo.shared.types.worker.downloads import (
@@ -66,6 +59,8 @@ from exo.shared.types.worker.runners import (
     ShardAssignments,
 )
 from exo.shared.types.worker.shards import PipelineShardMetadata, Sharding
+
+AT = datetime(2026, 11, 3, 12, 0, tzinfo=timezone.utc)
 
 
 @pytest.fixture
@@ -99,9 +94,8 @@ def _metal_only(
     return {node_id: [Backend.MlxMetal] for node_id in node_memory}
 
 
-def place_instance_command(model_card: ModelCard) -> PlaceInstance:
-    return PlaceInstance(
-        command_id=CommandId(),
+def place_instance_command(model_card: ModelCard) -> PlacementRequest:
+    return PlacementRequest(
         model_card=model_card,
         sharding=Sharding.Pipeline,
         instance_meta=InstanceMeta.MlxRing,
@@ -291,8 +285,8 @@ def test_get_instance_placements_one_node_not_fit() -> None:
             cic, topology, {}, node_memory, node_network, _metal_only(node_memory)
         )
     assert str(error.value) == (
-        "Not enough memory: test-model needs 0.0 GB, but connected nodes have at most "
-        "0.0 GB free between them"
+        "Not enough memory: test-model needs 0.0 GB, but connected nodes can use at most "
+        "0.0 GB between them"
     )
 
 
@@ -403,8 +397,8 @@ def test_placement_says_how_much_memory_is_free() -> None:
         )
 
     assert str(error.value) == (
-        "Not enough memory: test-model needs 2.0 GB, but connected nodes have at most "
-        "0.8 GB free between them"
+        "Not enough memory: test-model needs 2.0 GB, but connected nodes can use at most "
+        "0.8 GB between them"
     )
 
 
@@ -425,46 +419,19 @@ def test_placement_says_when_nodes_have_not_reported_their_memory() -> None:
     assert str(error.value) == "Waiting for the nodes to report their memory"
 
 
-def test_get_transition_events_no_change(instance: Instance):
-    # arrange
+def test_removal_events_remove_the_instance_with_its_reason():
     instance_id = InstanceId()
-    current_instances = {instance_id: instance}
-    target_instances = {instance_id: instance}
 
-    # act
-    events = get_transition_events(current_instances, target_instances, {})
+    events = removal_events(instance_id, "StartFailed", AT)
 
-    # assert
-    assert len(events) == 0
-
-
-def test_get_transition_events_create_instance(instance: Instance):
-    # arrange
-    instance_id = InstanceId()
-    current_instances: dict[InstanceId, Instance] = {}
-    target_instances: dict[InstanceId, Instance] = {instance_id: instance}
-
-    # act
-    events = get_transition_events(current_instances, target_instances, {})
-
-    # assert
-    assert len(events) == 1
-    assert isinstance(events[0], InstanceCreated)
-
-
-def test_get_transition_events_delete_instance(instance: Instance):
-    # arrange
-    instance_id = InstanceId()
-    current_instances: dict[InstanceId, Instance] = {instance_id: instance}
-    target_instances: dict[InstanceId, Instance] = {}
-
-    # act
-    events = get_transition_events(current_instances, target_instances, {})
-
-    # assert
-    assert len(events) == 1
-    assert isinstance(events[0], InstanceDeleted)
-    assert events[0].instance_id == instance_id
+    assert events == [
+        InstanceDeleted(
+            instance_id=instance_id,
+            reason="StartFailed",
+            at=AT.isoformat(),
+            event_id=events[0].event_id,
+        )
+    ]
 
 
 def test_placement_selects_leaf_nodes(
@@ -606,10 +573,9 @@ def test_tensor_rdma_backend_connectivity_matrix(
     topology.add_connection(Connection(source=node_b, sink=node_a, edge=ethernet_conn))
     topology.add_connection(Connection(source=node_c, sink=node_b, edge=ethernet_conn))
 
-    cic = PlaceInstance(
+    cic = PlacementRequest(
         sharding=Sharding.Tensor,
         instance_meta=InstanceMeta.MlxJaccl,
-        command_id=CommandId(),
         model_card=model_card,
         min_nodes=1,
     )
@@ -737,10 +703,9 @@ def test_place_mlx_jaccl_rejects_when_a_node_has_rdma_ctl_disabled(
         node_b: NodeRdmaCtlStatus(enabled=True),
         node_c: NodeRdmaCtlStatus(enabled=False),
     }
-    cic = PlaceInstance(
+    cic = PlacementRequest(
         sharding=Sharding.Tensor,
         instance_meta=InstanceMeta.MlxJaccl,
-        command_id=CommandId(),
         model_card=model_card,
         min_nodes=3,
     )
@@ -777,10 +742,9 @@ def test_place_mlx_jaccl_rejects_when_node_rdma_ctl_missing(model_card: ModelCar
         node_a: NodeRdmaCtlStatus(enabled=True),
         node_b: NodeRdmaCtlStatus(enabled=True),
     }
-    cic = PlaceInstance(
+    cic = PlacementRequest(
         sharding=Sharding.Tensor,
         instance_meta=InstanceMeta.MlxJaccl,
-        command_id=CommandId(),
         model_card=model_card,
         min_nodes=3,
     )
@@ -796,120 +760,6 @@ def test_place_mlx_jaccl_rejects_when_node_rdma_ctl_missing(model_card: ModelCar
             _metal_only(node_memory),
             node_rdma_ctl=node_rdma_ctl,
         )
-
-
-def _make_task(
-    instance_id: InstanceId,
-    status: TaskStatus = TaskStatus.Running,
-) -> TextGeneration:
-    return TextGeneration(
-        task_id=TaskId(),
-        task_status=status,
-        instance_id=instance_id,
-        command_id=CommandId(),
-        task_params=TextGenerationTaskParams(
-            model=ModelId("test-model"),
-            input=[InputMessage(role="user", content=InputMessageContent("hello"))],
-        ),
-    )
-
-
-def test_get_transition_events_delete_instance_cancels_running_tasks(
-    instance: Instance,
-):
-    # arrange
-    instance_id = InstanceId()
-    current_instances: dict[InstanceId, Instance] = {instance_id: instance}
-    target_instances: dict[InstanceId, Instance] = {}
-    task = _make_task(instance_id, TaskStatus.Running)
-    tasks = {task.task_id: task}
-
-    # act
-    events = get_transition_events(current_instances, target_instances, tasks)
-
-    # assert – cancellation event should come before the deletion event
-    assert len(events) == 2
-    assert isinstance(events[0], TaskStatusUpdated)
-    assert events[0].task_id == task.task_id
-    assert events[0].task_status == TaskStatus.Cancelled
-    assert isinstance(events[1], InstanceDeleted)
-    assert events[1].instance_id == instance_id
-
-
-def test_get_transition_events_delete_instance_cancels_pending_tasks(
-    instance: Instance,
-):
-    # arrange
-    instance_id = InstanceId()
-    current_instances: dict[InstanceId, Instance] = {instance_id: instance}
-    target_instances: dict[InstanceId, Instance] = {}
-    task = _make_task(instance_id, TaskStatus.Pending)
-    tasks = {task.task_id: task}
-
-    # act
-    events = get_transition_events(current_instances, target_instances, tasks)
-
-    # assert
-    assert len(events) == 2
-    assert isinstance(events[0], TaskStatusUpdated)
-    assert events[0].task_id == task.task_id
-    assert events[0].task_status == TaskStatus.Cancelled
-    assert isinstance(events[1], InstanceDeleted)
-
-
-def test_get_transition_events_delete_instance_ignores_completed_tasks(
-    instance: Instance,
-):
-    # arrange
-    instance_id = InstanceId()
-    current_instances: dict[InstanceId, Instance] = {instance_id: instance}
-    target_instances: dict[InstanceId, Instance] = {}
-    tasks = {
-        t.task_id: t
-        for t in [
-            _make_task(instance_id, TaskStatus.Complete),
-            _make_task(instance_id, TaskStatus.Failed),
-            _make_task(instance_id, TaskStatus.TimedOut),
-            _make_task(instance_id, TaskStatus.Cancelled),
-        ]
-    }
-
-    # act
-    events = get_transition_events(current_instances, target_instances, tasks)
-
-    # assert – only the InstanceDeleted event, no cancellations
-    assert len(events) == 1
-    assert isinstance(events[0], InstanceDeleted)
-
-
-def test_get_transition_events_delete_instance_cancels_only_matching_tasks(
-    instance: Instance,
-):
-    # arrange
-    instance_id_a = InstanceId()
-    instance_id_b = InstanceId()
-    current_instances: dict[InstanceId, Instance] = {
-        instance_id_a: instance,
-        instance_id_b: instance,
-    }
-    # only delete instance A, keep instance B
-    target_instances: dict[InstanceId, Instance] = {instance_id_b: instance}
-
-    task_a = _make_task(instance_id_a, TaskStatus.Running)
-    task_b = _make_task(instance_id_b, TaskStatus.Running)
-    tasks = {task_a.task_id: task_a, task_b.task_id: task_b}
-
-    # act
-    events = get_transition_events(current_instances, target_instances, tasks)
-
-    # assert – only task_a should be cancelled
-    cancel_events = [e for e in events if isinstance(e, TaskStatusUpdated)]
-    delete_events = [e for e in events if isinstance(e, InstanceDeleted)]
-    assert len(cancel_events) == 1
-    assert cancel_events[0].task_id == task_a.task_id
-    assert cancel_events[0].task_status == TaskStatus.Cancelled
-    assert len(delete_events) == 1
-    assert delete_events[0].instance_id == instance_id_a
 
 
 def _make_shard_metadata(model_card: ModelCard) -> PipelineShardMetadata:
@@ -1180,10 +1030,9 @@ def test_mlx_jaccl_rejects_cuda_only_cycle(model_card: ModelCard):
     }
     node_backends = {n: [Backend.MlxCuda] for n in (node_a, node_b, node_c)}
 
-    cic = PlaceInstance(
+    cic = PlacementRequest(
         sharding=Sharding.Tensor,
         instance_meta=InstanceMeta.MlxJaccl,
-        command_id=CommandId(),
         model_card=model_card.model_copy(
             update={
                 "backends": [Backend.MlxMetal, Backend.MlxCuda],

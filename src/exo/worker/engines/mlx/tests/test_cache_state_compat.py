@@ -125,5 +125,7 @@ def test_arrays_cache_state_is_the_three_tuple_we_expect() -> None:
     assert len(parts) == 3
     assert isinstance(parts[0], list)
     assert len(cast(list[object], parts[0])) == 2
-    assert isinstance(parts[1], mx.array)
-    assert isinstance(parts[2], mx.array)
+    # Since mlx-lm 6b572ab1 (exo#2509) a fresh cache leaves left_padding and
+    # lengths unset; they become arrays once a batch is prepared.
+    assert parts[1] is None or isinstance(parts[1], mx.array)
+    assert parts[2] is None or isinstance(parts[2], mx.array)

@@ -72,7 +72,9 @@ class MtpRuntime:
 
 
 def get_runtime(model: nn.Module) -> MtpRuntime | None:
-    rt = cast(MtpRuntime | None, model.__dict__.get("_exo_mtp_runtime"))
+    # getattr: callers may hand over a stand-in model with no __dict__ (tests do).
+    attrs = cast(dict[str, object], getattr(model, "__dict__", {}))
+    rt = cast(MtpRuntime | None, attrs.get("_exo_mtp_runtime"))
     return rt
 
 

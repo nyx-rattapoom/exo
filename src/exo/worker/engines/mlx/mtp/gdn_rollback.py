@@ -27,10 +27,10 @@ from typing import cast
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.cache import ArraysCache
-from mlx_lm.models.gated_delta import gated_delta_update
+from mlx_lm.models.gated_delta import gated_delta_update, normalize_qk
 from mlx_lm.models.qwen3_5 import DecoderLayer, GatedDeltaNet
 
-from exo.worker.engines.mlx.auto_parallel import CustomMlxLayer
+from exo.worker.engines.mlx.sharding.blocks import CustomMlxLayer
 
 
 @dataclass
@@ -112,9 +112,11 @@ class CapturingGatedDeltaNet(GatedDeltaNet):
         v = conv_out[..., 2 * kd :].reshape(B, S, self.num_v_heads, self.head_v_dim)
 
         state0 = cast(mx.array | None, cache[1])
-        inv_scale = 1.0 / math.sqrt(self.head_k_dim)
-        q = inv_scale * q * mx.rsqrt((q * q).sum(axis=-1, keepdims=True) + 1e-6)
-        k = k * mx.rsqrt((k * k).sum(axis=-1, keepdims=True) + 1e-6)
+        # Same q/k normalisation as GatedDeltaNet.__call__, so a verify pass matches
+        # the plain decode path bit for bit.
+        q, k = normalize_qk(
+            q, k, inv_scale=1.0 / math.sqrt(self.head_k_dim), eps=1e-6
+        )
 
         out, state = gated_delta_update(
             q,

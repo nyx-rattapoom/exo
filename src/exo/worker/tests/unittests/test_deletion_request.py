@@ -1,14 +1,15 @@
-"""Once the worker gives up on an instance, it asks the master to delete it: once, not on every
-pass of its planning loop until the deletion arrives."""
+"""Once the worker gives up on an instance, it asks the master to remove it, saying its runner
+failed to start: once, not on every pass of its planning loop until the removal arrives."""
 
 import anyio
 
+from exo.routing.tests.fake_reachability import FakeReachability
 from exo.shared.constants import EXO_MAX_INSTANCE_RETRIES
 from exo.shared.models.model_cards import ModelId
 from exo.shared.types.commands import (
-    DeleteInstance,
     ForwarderCommand,
     ForwarderDownloadCommand,
+    InstanceBroken,
 )
 from exo.shared.types.common import NodeId
 from exo.shared.types.events import Event, IndexedEvent, InstanceCreated
@@ -30,13 +31,15 @@ async def test_asks_once_to_delete_an_instance_it_gave_up_on():
     event_sender, _ = channel[Event]()
     command_sender, commands = channel[ForwarderCommand]()
     download_sender, _ = channel[ForwarderDownloadCommand]()
+    node_id = NodeId()
     worker = Worker(
-        NodeId(),
+        node_id,
         event_receiver=event_receiver,
         event_sender=event_sender,
         command_sender=command_sender,
         download_command_sender=download_sender,
         api_port=52415,
+        reachability=FakeReachability(node_id),
     )
     instance_id, runner_id = InstanceId(), RunnerId()
     sender, receiver = channel[IndexedEvent]()
@@ -74,5 +77,6 @@ def _deletions(commands: Receiver[ForwarderCommand]) -> list[InstanceId]:
     return [
         command.command.instance_id
         for command in commands.collect()
-        if isinstance(command.command, DeleteInstance)
+        if isinstance(command.command, InstanceBroken)
+        and command.command.reason == "StartFailed"
     ]

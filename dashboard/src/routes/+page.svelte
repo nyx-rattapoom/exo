@@ -1,4 +1,10 @@
 <script lang="ts">
+  import { exoYellow } from "$lib/utils/brand_colors";
+  import {
+    describeDevice,
+    pollDevicesOnOtherVersions,
+    type DeviceOnOtherVersion,
+  } from "$lib/utils/other_versions";
   import {
     TopologyGraph,
     ChatForm,
@@ -29,8 +35,10 @@
     lastUpdate,
     clearChat,
     instances,
+    deployments,
     runners,
     downloads,
+    nodeDisk,
     placementPreviews,
     selectedPreviewModelId,
     isLoadingPreviews,
@@ -64,11 +72,24 @@
     thunderboltBridgeCycles,
     nodeThunderboltBridge,
     nodeIdentities,
-    isConnected,
+    nodeHeardAt,
+    downloadActivity,
     type DownloadProgress,
+    type NodeInfo,
     type PlacementPreview,
   } from "$lib/stores/app.svelte";
-  import { addToast, dismissByMessage } from "$lib/stores/toast.svelte";
+  import {
+    addToast,
+    dismissByMessage,
+    dismissToast,
+  } from "$lib/stores/toast.svelte";
+  import {
+    launchConstraints,
+    onboardingDecision,
+    parseDeployments,
+    runningNotes,
+    type Deployment,
+  } from "$lib/utils/deployments";
   import { readApiErrorMessage } from "$lib/utils/api_errors";
   import HeaderNav from "$lib/components/HeaderNav.svelte";
   import DeviceIcon from "$lib/components/DeviceIcon.svelte";
@@ -76,7 +97,32 @@
   import { tweened } from "svelte/motion";
   import { cubicInOut, cubicOut } from "svelte/easing";
   import { onMount } from "svelte";
-  import { getNodesWithModelDownloaded } from "$lib/utils/downloads";
+  import {
+    DEVICE_SILENCE_MS,
+    checkInstanceHealth,
+    describeInstanceHealth,
+  } from "$lib/utils/instance_health";
+  import {
+    totalDownload,
+    type NodeDownload,
+  } from "$lib/utils/download_progress";
+  import {
+    describeStall,
+    describeStalls,
+    downloadKey,
+    estimateRemainingMs,
+    isStalled,
+  } from "$lib/utils/download_activity";
+  import {
+    getNodesWithModelDownloaded,
+    indexModelDownloads,
+  } from "$lib/utils/downloads";
+  import {
+    checkDiskFit,
+    describeDiskFit,
+    type DiskFit,
+  } from "$lib/utils/disk_fit";
+  import { devicesMissingRdma } from "$lib/utils/rdma";
   import type { ChatUploadedFile } from "$lib/types/files";
 
   const chatStarted = $derived(hasStartedChat());
@@ -86,6 +132,7 @@
   const instanceData = $derived(instances());
   const runnersData = $derived(runners());
   const downloadsData = $derived(downloads());
+  const nodeDiskData = $derived(nodeDisk());
   const previewsData = $derived(placementPreviews());
   const selectedModelId = $derived(selectedPreviewModelId());
   const loadingPreviews = $derived(isLoadingPreviews());
@@ -100,6 +147,37 @@
   const tbIdentifiers = $derived(nodeThunderbolt());
   const rdmaCtlData = $derived(nodeRdmaCtl());
   const nodeFilter = $derived(previewNodeFilter());
+  // The deployment an instance runs for
+  function deploymentIdOf(instance: unknown): string | null {
+    const [, inner] = getTagged(instance);
+    const id = (inner as { deploymentId?: unknown } | null)?.deploymentId;
+    return typeof id === "string" ? id : null;
+  }
+  const allDeployments = $derived(
+    parseDeployments(
+      deployments(),
+      new Set(
+        Object.values(instanceData).flatMap((instance) => {
+          const id = deploymentIdOf(instance);
+          return id === null ? [] : [id];
+        }),
+      ),
+      Date.now(),
+    ),
+  );
+  // Models users launched that have no running instance: starting again,
+  // waiting for something, or paused until the user resumes them
+  const pendingDeployments = $derived(
+    allDeployments.filter((deployment) => deployment.phase.kind !== "running"),
+  );
+  // How the running ones run, when it matters (e.g. over TCP instead of RDMA)
+  const notesOfRunning = $derived(runningNotes(allDeployments));
+  function runningNoteOf(instance: unknown): string | undefined {
+    const id = deploymentIdOf(instance);
+    return id === null ? undefined : notesOfRunning.get(id);
+  }
+  const heardAtData = $derived(nodeHeardAt());
+  const downloadActivityData = $derived(downloadActivity());
 
   // Aggregate active download progress across all instances for header indicator
   const activeDownloadSummary = $derived.by(() => {
@@ -144,8 +222,21 @@
     }));
   });
 
-  // Dismissed RDMA warnings stay dismissed across reloads (in this browser)
-  const RDMA_NOT_ENABLED_DISMISSED_KEY = "exo-rdma-not-enabled-dismissed";
+  // Devices under this cluster's name that can't join it: they run another
+  // version of exo
+  let devicesOnOtherVersions = $state<DeviceOnOtherVersion[]>([]);
+  $effect(() =>
+    pollDevicesOnOtherVersions((devices) => {
+      devicesOnOtherVersions = devices;
+    }),
+  );
+
+  // Dismissed RDMA warnings stay dismissed across reloads (in this browser).
+  // A new key for "RDMA not enabled": the old one was set by dismissing the
+  // warning that showed for any Thunderbolt hardware, and must not hide the
+  // one for devices actually cabled with Thunderbolt 5.
+  const RDMA_NOT_ENABLED_DISMISSED_KEY =
+    "exo-rdma-not-enabled-thunderbolt-link-dismissed";
   const RDMA_INCOMPATIBLE_PORT_DISMISSED_KEY =
     "exo-rdma-incompatible-port-dismissed";
 
@@ -166,19 +257,12 @@
     }
   }
 
-  // Detect TB5 nodes where RDMA is not enabled
+  // Devices connected with Thunderbolt 5 cables that don't have RDMA on.
+  // Having Thunderbolt ports isn't enough (every recent Mac has them): a
+  // cluster on Ethernet or Wi-Fi has nothing to enable (see rdma.ts).
   const tb5WithoutRdma = $derived.by(() => {
-    const rdmaCtl = rdmaCtlData;
-    if (!rdmaCtl) return false;
-    const ids = tbIdentifiers;
-    if (!ids) return false;
-    // Find nodes with TB5 hardware (any TB interface)
-    const tb5NodeIds = Object.entries(ids)
-      .filter(([_, node]) => node.interfaces.length > 0)
-      .map(([id]) => id);
-    if (tb5NodeIds.length < 2) return false;
-    // At least one TB5 node has RDMA disabled
-    return tb5NodeIds.some((id) => rdmaCtl[id]?.enabled !== true);
+    if (!rdmaCtlData || !tbIdentifiers) return false;
+    return devicesMissingRdma(tbIdentifiers, rdmaCtlData).length > 0;
   });
   let tb5InfoDismissed = $state(
     loadWarningDismissed(RDMA_NOT_ENABLED_DISMISSED_KEY),
@@ -268,7 +352,7 @@
     return node?.friendly_name || nodeId.slice(0, 8) + "...";
   }
 
-  // Helper to get the thunderbolt bridge service name from a cycle
+  // Helper to get the thunderbolt bridge service name from a loop (cycle in the API)
   function getTbBridgeServiceName(cycle: string[]): string {
     // Try to find service name from any node in the cycle
     for (const nodeId of cycle) {
@@ -306,14 +390,26 @@
 
   // ── Onboarding wizard state ──
   const ONBOARDING_COMPLETE_KEY = "exo-onboarding-complete";
-  let onboardingStep = $state(0); // 0 = not in onboarding, 1-9 = wizard steps
+  // 0 = not in onboarding, 6 = pick a model, 7 = getting it ready (download
+  // and load), 9 = chat. The numbers are those of the older, longer wizard.
+  let onboardingStep = $state(0);
   let onboardingModelId = $state<string | null>(null); // model selected during onboarding
   let onboardingFadingOut = $state(false); // true during fade-out transition
+  // Onboarding isn't complete, and the first cluster state decides whether to
+  // show it: a device that joins a cluster that already runs a model skips it
+  let onboardingDecisionPending = $state(false);
   const showOnboarding = $derived(onboardingStep > 0);
-  const showOnboardingOverlay = $derived(showOnboarding || onboardingFadingOut);
+  const showOnboardingOverlay = $derived(
+    showOnboarding || onboardingFadingOut || onboardingDecisionPending,
+  );
+  // Shown on the model list after the user stopped getting a model ready
+  let onboardingNote = $state<string | null>(null);
 
-  // ── Steps 1-5 animation state: cinematic SVG story ──
-  const SIMULATED_STUDIO_GB = 256; // simulated Mac Studio memory
+  // ── "How EXO works": optional cinematic SVG story, steps 1-4 ──
+  // Opened from onboarding and played over it; onboardingStep (and the
+  // tracking of a model getting ready) carries on underneath.
+  let explainerStep = $state(0); // 0 = closed
+  const SIMULATED_STUDIO_GB = 256; // simulated second Mac's memory
   const onboardingCombinedGB = $derived(
     userDeviceInfo.memoryGB + SIMULATED_STUDIO_GB,
   );
@@ -360,19 +456,29 @@
   let stepTitle = $state("");
   let stepTransitioning = $state(false);
 
-  // Advance to the next onboarding step
-  function advanceStep(target: number) {
+  function openExplainer() {
     showContinueButton = false;
-    if (target <= 5) {
-      // Steps 1-5 share a persistent SVG canvas — just set the step directly
-      onboardingStep = target;
+    explainerStep = 1;
+  }
+
+  // Leave the story: fade out, then show the onboarding step underneath
+  function closeExplainer() {
+    showContinueButton = false;
+    stepTransitioning = true;
+    setTimeout(() => {
+      explainerStep = 0;
+      stepTransitioning = false;
+    }, 350);
+  }
+
+  // Advance to the next step of the story, or leave it after the last
+  function advanceExplainer(target: number) {
+    showContinueButton = false;
+    if (target <= 4) {
+      // Steps 1-4 share a persistent SVG canvas — just set the step directly
+      explainerStep = target;
     } else {
-      // Leaving the cinematic sequence — fade out, then switch
-      stepTransitioning = true;
-      setTimeout(() => {
-        onboardingStep = target;
-        stepTransitioning = false;
-      }, 350);
+      closeExplainer();
     }
   }
 
@@ -396,9 +502,9 @@
   const titleOpacity = tweened(0, { duration: 500, easing: cubicOut });
   const subtitleOpacity = tweened(0, { duration: 500, easing: cubicOut });
 
-  // ── Step 1: "Your EXO Network" — show real topology ──
+  // ── Step 1: "Your cluster" — show real topology ──
   $effect(() => {
-    if (onboardingStep === 1) {
+    if (explainerStep === 1) {
       showContinueButton = false;
       stepTitle = "";
       // Reset all tweens to initial
@@ -438,7 +544,7 @@
 
   // ── Step 2: "Add devices to run larger models" — cross-fade topology out, device pair animates in ──
   $effect(() => {
-    if (onboardingStep === 2) {
+    if (explainerStep === 2) {
       showContinueButton = false;
 
       // Cross-fade: fade out real topology
@@ -495,9 +601,9 @@
     }
   });
 
-  // ── Step 3: "exo splits the model" — model block appears, splits ──
+  // ── Step 3: "EXO splits the model" — model block appears, splits ──
   $effect(() => {
-    if (onboardingStep === 3) {
+    if (explainerStep === 3) {
       showContinueButton = false;
       // Gently fade out the unlock chips
       chipPhase.set(0, { duration: 600 });
@@ -506,7 +612,7 @@
       titleOpacity.set(0, { duration: 250 });
       subtitleOpacity.set(0, { duration: 250 });
       setTimeout(() => {
-        stepTitle = "exo splits models across devices";
+        stepTitle = "EXO splits models across devices";
         titleOpacity.set(1, { duration: 400 });
         subtitleOpacity.set(1, { duration: 400 });
       }, 250);
@@ -531,9 +637,9 @@
     }
   });
 
-  // ── Step 4: "A device disconnects... relaunch on the remaining devices" ──
+  // ── Step 4: "A device disconnects... start it again on the remaining devices" ──
   $effect(() => {
-    if (onboardingStep === 4) {
+    if (explainerStep === 4) {
       showContinueButton = false;
 
       // Crossfade title
@@ -560,13 +666,13 @@
         modelBlockOpacity.set(0.25); // The model stops with the device
       }, 1600);
 
-      // Phase 2: Relaunch on what is left — crossfade title + subtitle
+      // Phase 2: Start again on what is left — crossfade title + subtitle
       const t4 = setTimeout(() => {
         titleOpacity.set(0, { duration: 250 });
         subtitleOpacity.set(0, { duration: 250 });
       }, 2550);
       const t4b = setTimeout(() => {
-        stepTitle = "Relaunch on the remaining devices";
+        stepTitle = "Start it again on the remaining devices";
         titleOpacity.set(1, { duration: 400 });
         subtitleOpacity.set(1, { duration: 400 });
       }, 2800);
@@ -577,14 +683,14 @@
       const t6 = setTimeout(() => {
         modelSplitProgress.set(0);
         modelBlockY.set(20); // Lift up while merging
-        modelBlockOpacity.set(1); // Relaunched on the remaining device
+        modelBlockOpacity.set(1); // Started again on the remaining device
         connectionIsRed.set(0);
       }, 3700);
       const t7 = setTimeout(() => {
         modelBlockY.set(125); // Settle back down just above the device
       }, 4800);
       const t8 = setTimeout(() => {
-        advanceStep(6);
+        closeExplainer();
       }, 6200);
 
       return () => {
@@ -601,105 +707,97 @@
     }
   });
 
-  // Recommended models for onboarding: 2 large, 2 medium, 2 small
-  // Always includes Llama-3.2-3B-4bit as a fast-loading small option
+  // The model onboarding recommends, listed first: small and quick to
+  // download, so the first chat is minutes away. Llama 3.2 3B when it fits,
+  // otherwise the smallest text model that does.
   const PINNED_ONBOARDING_MODEL = "mlx-community/Llama-3.2-3B-Instruct-4bit";
-  const onboardingModels = $derived.by(() => {
-    if (models.length === 0) return [];
-    const sorted = [...models]
-      .filter((m) => hasEnoughMemory(m) && getModelSizeGB(m) > 0)
-      .sort((a, b) => getModelSizeGB(b) - getModelSizeGB(a));
-    if (sorted.length <= 6) return sorted;
-
-    // Split into thirds by size: large (top third), medium (middle), small (bottom)
-    const third = Math.max(1, Math.floor(sorted.length / 3));
-    const large = sorted.slice(0, third);
-    const medium = sorted.slice(third, third * 2);
-    const small = sorted.slice(third * 2);
-
-    // Pick 2 from each tier, ensuring pinned model counts as a small pick
-    const pinned =
-      small.find((m) => m.id === PINNED_ONBOARDING_MODEL) ||
-      sorted.find((m) => m.id === PINNED_ONBOARDING_MODEL);
-    const pickLarge = large.slice(0, 2);
-    const pickMedium = medium.slice(0, 2);
-    const pickSmall = pinned
-      ? [
-          small.find((m) => m.id !== PINNED_ONBOARDING_MODEL) || small[0],
-          pinned,
-        ].filter(Boolean)
-      : small.slice(0, 2);
-
-    const result = [...pickLarge, ...pickMedium, ...pickSmall];
-    // Deduplicate (in case pinned was already picked)
-    const seen = new Set<string>();
-    return result.filter((m) => {
-      if (seen.has(m.id)) return false;
-      seen.add(m.id);
-      return true;
-    });
+  const onboardingRecommendedModel = $derived.by(() => {
+    const fitting = models.filter(
+      (m) =>
+        hasEnoughMemory(m) &&
+        getModelSizeGB(m) > 0 &&
+        (!m.tasks || m.tasks.includes("TextGeneration")),
+    );
+    return (
+      fitting.find((m) => m.id === PINNED_ONBOARDING_MODEL) ??
+      [...fitting].sort((a, b) => getModelSizeGB(a) - getModelSizeGB(b))[0] ??
+      null
+    );
   });
 
-  // Track onboarding instance status for auto-advancing steps.
-  // Uses runner status as source of truth to avoid false "ready" from missing download data.
-  // Only tracks the specific model launched during onboarding (ignores other running instances).
-  $effect(() => {
-    if (onboardingStep === 7 && instanceCount > 0 && onboardingModelId) {
-      let anyDownloading = false;
-      let anyReady = false;
-      for (const [id, inst] of Object.entries(instanceData)) {
-        // Only check instances for the model we launched during onboarding
-        if (getInstanceModelId(inst) !== onboardingModelId) continue;
-        const runnerStatus = deriveInstanceStatus(inst);
-        if (
-          runnerStatus.statusText === "READY" ||
-          runnerStatus.statusText === "LOADED" ||
-          runnerStatus.statusText === "RUNNING"
-        ) {
-          anyReady = true;
-        } else if (runnerStatus.statusText === "DOWNLOADING") {
-          anyDownloading = true;
-        } else {
-          const dlStatus = getInstanceDownloadStatus(id, inst);
-          if (dlStatus.isDownloading) anyDownloading = true;
-        }
-      }
-      // Model already cached & ready — skip download AND loading steps
-      if (anyReady) {
-        onboardingStep = 9;
-      } else if (anyDownloading) {
-        // Stay on step 7 (downloading)
-      } else {
-        // Not ready and not downloading — could be loading, initializing, or preparing.
-        // Only advance to step 8 if runners are actually in a loading state.
-        for (const [, inst] of Object.entries(instanceData)) {
-          if (getInstanceModelId(inst) !== onboardingModelId) continue;
-          const runnerStatus = deriveInstanceStatus(inst);
-          if (
-            runnerStatus.statusText === "LOADING" ||
-            runnerStatus.statusText === "WARMING UP"
-          ) {
-            onboardingStep = 8;
-            break;
-          }
-        }
-      }
+  // Bigger models after it, smallest first: four that fit, spread from small
+  // to the biggest, one quantization (the smallest) per base model
+  const ONBOARDING_OTHER_MODEL_COUNT = 4;
+  const onboardingOtherModels = $derived.by(() => {
+    const recommendedId = onboardingRecommendedModel?.id;
+    const seenBaseModels = new Set<string>();
+    const candidates = models
+      .filter(
+        (m) =>
+          m.id !== recommendedId && hasEnoughMemory(m) && getModelSizeGB(m) > 0,
+      )
+      .sort((a, b) => getModelSizeGB(a) - getModelSizeGB(b))
+      .filter((m) => {
+        const key = m.base_model || m.id;
+        if (seenBaseModels.has(key)) return false;
+        seenBaseModels.add(key);
+        return true;
+      });
+    if (candidates.length <= ONBOARDING_OTHER_MODEL_COUNT) return candidates;
+    const picked = new Set<number>();
+    for (let i = 1; i <= ONBOARDING_OTHER_MODEL_COUNT; i++) {
+      picked.add(
+        Math.round(
+          (i / ONBOARDING_OTHER_MODEL_COUNT) * (candidates.length - 1),
+        ),
+      );
     }
+    return [...picked].sort((a, b) => a - b).map((i) => candidates[i]);
   });
 
+  // A rough download time, assuming a typical 100 Mbit/s connection
+  const ASSUMED_DOWNLOAD_BYTES_PER_SECOND = 100_000_000 / 8;
+
+  // "less than a minute", "about 4 min", "about 2.5 h"
+  function formatRoughDuration(ms: number): string {
+    const minutes = ms / 60_000;
+    if (minutes < 1) return "less than a minute";
+    if (minutes < 60) return `about ${Math.round(minutes)} min`;
+    const hours = minutes / 60;
+    return `about ${hours < 10 ? Number(hours.toFixed(1)) : Math.round(hours)} h`;
+  }
+
+  // Size and download time for the onboarding model list
+  function describeOnboardingDownload(model: {
+    id: string;
+    name?: string;
+    storage_size_megabytes?: number;
+  }): string {
+    const sizeGB = getModelSizeGB(model);
+    const size = `${sizeGB >= 10 ? Math.round(sizeGB) : sizeGB.toFixed(1)} GB`;
+    if (getNodesWithModelDownloaded(downloadsData, model.id).length > 0) {
+      return `${size} · downloaded`;
+    }
+    const seconds =
+      (sizeGB * 1024 * 1024 * 1024) / ASSUMED_DOWNLOAD_BYTES_PER_SECOND;
+    return `${size} · ${formatRoughDuration(seconds * 1000)} to download`;
+  }
+
+  // The model onboarding started is ready: go to the chat. Runner status is
+  // the source of truth (missing download data can look like "ready"), and
+  // only the model started here counts.
   $effect(() => {
-    if (onboardingStep === 8 && instanceCount > 0 && onboardingModelId) {
-      for (const [, inst] of Object.entries(instanceData)) {
-        if (getInstanceModelId(inst) !== onboardingModelId) continue;
-        const runnerStatus = deriveInstanceStatus(inst);
-        if (
-          runnerStatus.statusText === "READY" ||
-          runnerStatus.statusText === "LOADED" ||
-          runnerStatus.statusText === "RUNNING"
-        ) {
-          onboardingStep = 9;
-          break;
-        }
+    if (onboardingStep !== 7 || !onboardingModelId) return;
+    for (const [, inst] of Object.entries(instanceData)) {
+      if (getInstanceModelId(inst) !== onboardingModelId) continue;
+      const runnerStatus = deriveInstanceStatus(inst);
+      if (
+        runnerStatus.statusText === "READY" ||
+        runnerStatus.statusText === "LOADED" ||
+        runnerStatus.statusText === "RUNNING"
+      ) {
+        onboardingStep = 9;
+        return;
       }
     }
   });
@@ -745,7 +843,7 @@
   const ONBOARDING_FAILED_GIVE_UP_MS = 45_000;
 
   function getOnboardingModelName(): string {
-    return onboardingModelId?.split("/").pop() ?? onboardingModelId ?? "Model";
+    return onboardingModelId ? getModelDisplayName(onboardingModelId) : "Model";
   }
 
   function resetOnboardingLaunchTracking() {
@@ -769,7 +867,7 @@
   }
 
   $effect(() => {
-    if (onboardingStep !== 7 && onboardingStep !== 8) return;
+    if (onboardingStep !== 7) return;
     if (!onboardingInstanceId) return;
     const inst = instanceData[onboardingInstanceId];
     if (!inst) {
@@ -823,9 +921,39 @@
     }
   });
 
+  // Bumped when the user leaves a model that is being started, so a launch
+  // still in flight knows it was abandoned
+  let onboardingLaunchGeneration = 0;
+
+  // "Pick a different model" while one is getting ready: stop it. Its
+  // download stops too (the master pauses downloads that no model needs),
+  // so a large one doesn't carry on unnoticed. What was downloaded stays on
+  // disk, and the Downloads page can resume or delete it; say so.
+  async function pickDifferentOnboardingModel() {
+    const instanceId = onboardingInstanceId;
+    const modelId = onboardingModelId;
+    onboardingLaunchGeneration++;
+    resetOnboardingLaunchTracking();
+    onboardingError = null;
+    onboardingNote = null;
+    onboardingStep = 6;
+    if (!modelId) return;
+    const partlyDownloaded = getModelDownloadStatus(modelId).perNode.some(
+      (node) => node.status === "downloading" || node.status === "partial",
+    );
+    if (instanceId && instanceData[instanceId]) {
+      await requestInstanceDeletion(instanceId);
+    }
+    if (partlyDownloaded && onboardingStep === 6) {
+      onboardingNote = `Stopped ${getModelDisplayName(modelId)}. Its download is paused: resume or delete it on the Downloads page.`;
+    }
+  }
+
   async function onboardingLaunchModel(modelId: string) {
+    const generation = ++onboardingLaunchGeneration;
     onboardingModelId = modelId;
     onboardingError = null;
+    onboardingNote = null;
     resetOnboardingLaunchTracking();
     selectPreviewModel(modelId);
     onboardingStep = 7;
@@ -854,13 +982,18 @@
       });
       if (!response.ok) {
         const errorText = await readApiErrorMessage(response);
-        onboardingError = `Failed to launch: ${errorText}`;
+        onboardingError = `Couldn't start ${getModelDisplayName(modelId)}: ${errorText}`;
         onboardingStep = 6;
         return;
       }
       const [, placed] = getTagged(instanceData);
       const launchedId =
         (placed as { instanceId?: string } | null)?.instanceId ?? null;
+      if (generation !== onboardingLaunchGeneration) {
+        // The user picked a different model while this one was being placed
+        if (launchedId) abandonedOnboardingInstanceId = launchedId;
+        return;
+      }
       onboardingInstanceId = launchedId;
       if (launchedId) {
         setTimeout(() => {
@@ -923,6 +1056,47 @@
     };
   });
 
+  // "Getting <model> ready": the download, then loading into memory, as one
+  // progress bar and one line of plain status
+  const onboardingReadiness = $derived.by(
+    (): { percentage: number | null; status: string } => {
+      const download = onboardingDownloadProgress;
+      if (download) {
+        // The first seconds of a download give wild estimates
+        const timeLeft =
+          download.etaMs > 0 && download.percentage >= 1
+            ? ` · ${formatRoughDuration(download.etaMs)} left`
+            : "";
+        const amount = `${formatBytes(download.downloadedBytes, 1)} of ${formatBytes(download.totalBytes, 1)}`;
+        return {
+          percentage: download.percentage,
+          // Stalled (e.g. Hugging Face unreachable): say so, as the model
+          // card and the Downloads page do
+          status: download.stalled
+            ? `${download.stalledText ?? "Stalled"} · ${amount}`
+            : `Downloading · ${amount}${timeLeft}`,
+        };
+      }
+      const load = onboardingLoadProgress;
+      if (load) {
+        return {
+          percentage: load.percentage,
+          status: `Loading into memory · ${load.layersLoaded} of ${load.totalLayers} layers`,
+        };
+      }
+      // Loaded, running a first short generation before it's ready
+      const warmingUp = Object.values(instanceData).some(
+        (inst) =>
+          getInstanceModelId(inst) === onboardingModelId &&
+          deriveInstanceStatus(inst).statusText === "WARMING UP",
+      );
+      return {
+        percentage: null,
+        status: warmingUp ? "Almost ready…" : "Starting…",
+      };
+    },
+  );
+
   // Instance launch state
   let models = $state<
     Array<{
@@ -940,6 +1114,8 @@
   >([]);
   type ModelMemoryFitStatus =
     | "fits_now"
+    // Fits in memory, but its devices haven't the disk space to download it
+    | "no_disk_space"
     | "fits_cluster_capacity"
     | "too_large";
 
@@ -1321,10 +1497,11 @@
     );
   }
 
-  // Same labels as the Interconnect options under Advanced Options
+  // What a connection type is called everywhere: the Connection options
+  // under Advanced Options, the start cards and the running-model cards
   const RUNTIME_LABELS: Record<InstanceMeta, string> = {
-    MlxRing: "TCP/IP",
-    MlxJaccl: "RDMA (Fast)",
+    MlxRing: "Standard (TCP/IP)",
+    MlxJaccl: "RDMA over Thunderbolt",
   };
 
   // Plain-language version of a placement error reported by the backend.
@@ -1412,6 +1589,54 @@
     );
   });
 
+  // What each device has of each model, indexed once per /state poll, and
+  // the disk fits worked out from it: a model's fit is asked for several
+  // times per poll (picker, recommendations, sorting)
+  const modelDownloadIndex = $derived(indexModelDownloads(downloadsData));
+  const diskFitMemo = $derived.by(() => {
+    void data;
+    void nodeDiskData;
+    void modelDownloadIndex;
+    return new Map<string, DiskFit>();
+  });
+
+  // Whether a model can be downloaded on the devices it would run on: each
+  // device downloads it into its models directory (see disk_fit.ts)
+  function getModelDiskFit(model: {
+    id: string;
+    name?: string;
+    storage_size_megabytes?: number;
+  }): DiskFit {
+    if (!data) return { fits: true };
+    const memoized = diskFitMemo.get(model.id);
+    if (memoized) return memoized;
+    const onDevices = modelDownloadIndex.get(model.id);
+    const fit = checkDiskFit(
+      getModelSizeGB(model) * 1024 * 1024 * 1024,
+      Object.entries(data.nodes).map(([nodeId, node]) => {
+        const total =
+          node.macmon_info?.memory?.ram_total ?? node.system_info?.memory ?? 0;
+        const used = node.macmon_info?.memory?.ram_usage ?? 0;
+        const has = onDevices?.get(nodeId);
+        return {
+          name: node.friendly_name || nodeId.slice(0, 8),
+          freeDiskBytes: nodeDiskData[nodeId]?.available?.inBytes ?? null,
+          freeMemoryBytes: total - used,
+          hasModel: has?.completed ?? false,
+          downloadedBytes: has?.downloadedBytes ?? 0,
+        };
+      }),
+    );
+    diskFitMemo.set(model.id, fit);
+    return fit;
+  }
+
+  // Why a model doesn't fit, when memory isn't the reason
+  function getModelFitNote(modelId: string): string | null {
+    const model = models.find((m) => m.id === modelId);
+    return model ? describeDiskFit(getModelDiskFit(model)) : null;
+  }
+
   function getModelMemoryFitStatus(model: {
     id: string;
     name?: string;
@@ -1419,12 +1644,21 @@
   }): ModelMemoryFitStatus {
     const modelSizeGB = getModelSizeGB(model);
     if (modelSizeGB <= availableMemoryGB()) {
-      return "fits_now";
+      return getModelDiskFit(model).fits ? "fits_now" : "no_disk_space";
     }
     if (modelSizeGB <= clusterTotalMemoryGB()) {
       return "fits_cluster_capacity";
     }
     return "too_large";
+  }
+
+  // Whether the devices have the disk space to download a model (or have it)
+  function canDownloadModel(model: {
+    id: string;
+    name?: string;
+    storage_size_megabytes?: number;
+  }): boolean {
+    return getModelDiskFit(model).fits;
   }
 
   // Check if a model has enough memory to run
@@ -1499,19 +1733,15 @@
   onMount(async () => {
     mounted = true;
     fetchModels();
-    fetch("/node_id")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((id) => {
-        if (id) localNodeId = id;
-      })
-      .catch(() => {});
+    refreshLocalNodeId();
 
     // Handle reset-onboarding query parameter (triggered from native Settings)
     const params = new URLSearchParams(window.location.search);
     if (params.has("reset-onboarding")) {
       localStorage.removeItem(ONBOARDING_COMPLETE_KEY);
       window.history.replaceState({}, "", window.location.pathname);
-      onboardingStep = 1;
+      // Asked for explicitly: show it even if a model is already running
+      onboardingStep = 6;
       return;
     }
 
@@ -1535,7 +1765,7 @@
       if (res.ok) {
         const data = await res.json();
         if (!data.completed) {
-          onboardingStep = 1;
+          awaitOnboardingDecision();
         }
         return;
       }
@@ -1545,9 +1775,78 @@
 
     // Fallback: check localStorage
     if (!localStorage.getItem(ONBOARDING_COMPLETE_KEY)) {
-      onboardingStep = 1;
+      awaitOnboardingDecision();
     }
   });
+
+  // Onboarding isn't done: decide once the first cluster state is in (see
+  // below). If it doesn't come, show onboarding anyway.
+  const ONBOARDING_DECISION_TIMEOUT_MS = 5_000;
+  function awaitOnboardingDecision() {
+    onboardingDecisionPending = true;
+    setTimeout(() => {
+      if (onboardingDecisionPending) decideOnboarding();
+    }, ONBOARDING_DECISION_TIMEOUT_MS);
+  }
+
+  // Decide once the cluster state and the model list (for the model's name)
+  // are in
+  $effect(() => {
+    if (onboardingDecisionPending && update && models.length > 0) {
+      decideOnboarding();
+    }
+  });
+
+  // A device that joins a cluster that already runs a model skips onboarding:
+  // the cluster is set up, so say so and offer the chat instead. So does one
+  // whose cluster has a model launched that isn't running now (paused after
+  // every device restarted, or waiting): its card shows what to do. A device on
+  // its own, or in a cluster with nothing launched, gets onboarding.
+  function decideOnboarding() {
+    onboardingDecisionPending = false;
+    const modelId =
+      bestRunningModelId ??
+      Object.values(instanceData)
+        .map((inst) => getInstanceModelId(inst))
+        .find((id) => id !== "Unknown" && id !== "Unknown Model");
+    const decision = onboardingDecision(modelId, pendingDeployments.length);
+    if (decision === "onboard") {
+      onboardingStep = 6;
+      return;
+    }
+    completeOnboarding();
+    if (decision === "announce" && modelId) announceJoinedCluster(modelId);
+  }
+
+  // Whether the device serving this dashboard is a Mac. Mac models are "Mac
+  // Studio", "MacBook Pro", "Mac mini", ...; before /node_id answers, every
+  // device in the cluster has to be a Mac.
+  const localDeviceIsMac = $derived.by(() => {
+    const isMac = (node?: NodeInfo) =>
+      node?.system_info?.model_id?.startsWith("Mac") ?? false;
+    const localNode = localNodeId ? data?.nodes?.[localNodeId] : undefined;
+    if (localNode) return isMac(localNode);
+    const nodes = Object.values(data?.nodes ?? {});
+    return nodes.length > 0 && nodes.every(isMac);
+  });
+
+  function announceJoinedCluster(modelId: string) {
+    const thisDevice = localDeviceIsMac ? "This Mac" : "This device";
+    const joined =
+      nodeCount > 1
+        ? `${thisDevice} joined your cluster (${nodeCount} devices · ${Math.round(clusterTotalMemoryGB())} GB). `
+        : "";
+    const state = hasRunningInstance(modelId) ? "ready" : "starting";
+    addToast({
+      type: "success",
+      message: `${joined}${getModelDisplayName(modelId)} is ${state}.`,
+      duration: 15_000,
+      action: {
+        label: "Chat",
+        onClick: () => void launchModelForChat(modelId, "auto"),
+      },
+    });
+  }
 
   // Deferred Firefox AI sidebar auto-send: wait for cluster state and model
   // list before submitting. Both data (from /state polling) and models (from
@@ -1635,11 +1934,20 @@
 
       let response: Response;
       if (preview?.instance) {
-        // Launch with pre-computed placement from preview
+        // Launch with pre-computed placement from preview. What the user chose
+        // (a preview, a number of devices, the devices) is kept when exo starts
+        // the model again after a device leaves
         response = await fetch("/instance", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ instance: preview.instance }),
+          body: JSON.stringify({
+            instance: preview.instance,
+            constraints: launchConstraints(
+              selectedMinNodes,
+              specificPreview ? getPreviewNodeCount(specificPreview) : null,
+              nodeFilter,
+            ),
+          }),
         });
       } else {
         // No preview available — use place_instance to let server decide placement
@@ -1650,7 +1958,7 @@
             model_id: modelId,
             sharding: selectedSharding,
             instance_meta: selectedInstanceType,
-            min_nodes: 1,
+            min_nodes: selectedMinNodes,
           }),
         });
       }
@@ -1660,10 +1968,13 @@
         console.error("Failed to launch instance:", errorText);
         addToast({
           type: "error",
-          message: `Failed to launch model: ${errorText}`,
+          message: `Couldn't start ${getModelDisplayName(modelId)}: ${errorText}`,
         });
       } else {
-        addToast({ type: "info", message: `Launching model...` });
+        addToast({
+          type: "info",
+          message: `Starting ${getModelDisplayName(modelId)}…`,
+        });
         // Always auto-select the newly launched model so the user chats to what they just launched
         setSelectedChatModel(modelId);
         userForcedIdle = false;
@@ -1691,7 +2002,7 @@
       console.error("Error launching instance:", error);
       addToast({
         type: "error",
-        message: "Failed to launch model. Check console for details.",
+        message: `Couldn't start ${getModelDisplayName(modelId)}. The browser console has details.`,
       });
     } finally {
       launchingModelId = null;
@@ -1781,9 +2092,15 @@
 
   // Shared helper: collect per-node download status for a model across a set of nodes.
   // Handles deduplication, entry parsing, and aggregation in one place.
+  // With nodeIds (the devices of an instance or a placement), every one of
+  // them counts in the total, finished or not started yet; a device that
+  // hasn't said how much it needs counts as estimatedNodeBytes (see
+  // totalDownload). Without, only devices downloading it count; a device that
+  // has none of a model doesn't list it at all.
   function collectDownloadStatus(
     modelId: string,
     nodeIds?: string[],
+    estimatedNodeBytes = 0,
   ): {
     isDownloading: boolean;
     progress: DownloadProgress | null;
@@ -1805,6 +2122,10 @@
     // (e.g. PipelineShardMetadata + TensorShardMetadata). Keep the last entry,
     // which is the most recently applied event.
     const perNodeMap = new Map<string, NodeDownloadStatus>();
+    // How much each device has and needs, for the total
+    const amounts = new Map<string, NodeDownload>();
+    // The stalled devices, to say why the model's download is stalled
+    const stalls: Parameters<typeof describeStalls>[0] = [];
 
     const nodeIdSet = nodeIds ? new Set(nodeIds) : null;
     for (const [nodeId, nodeDownloads] of Object.entries(downloadsData)) {
@@ -1857,6 +2178,18 @@
             percentage: 100,
             progress: null,
           });
+          if (nodeIdSet)
+            amounts.set(nodeId, {
+              nodeId,
+              state: "completed",
+              downloadedBytes: 0,
+              totalBytes: getBytes(
+                downloadPayload.total ??
+                  downloadPayload.total_bytes ??
+                  downloadPayload.totalBytes,
+              ),
+              speed: 0,
+            });
           continue;
         }
 
@@ -1881,16 +2214,43 @@
             percentage: pct,
             progress: null,
           });
+          if (nodeIdSet)
+            amounts.set(nodeId, {
+              nodeId,
+              state: "pending",
+              downloadedBytes: pendingDownloaded,
+              totalBytes: pendingTotal,
+              speed: 0,
+            });
           continue;
         }
 
-        // DownloadOngoing
+        // DownloadOngoing. One at 0 of 0 bytes is downloading too: it can't
+        // list the model's files yet (e.g. Hugging Face is unreachable)
         const progress = parseDownloadProgress(downloadPayload);
-        if (
-          !progress ||
-          (progress.downloadedBytes <= 0 && progress.totalBytes <= 0)
-        )
-          continue;
+        if (!progress) continue;
+        // The device's own speed is an average since the start; time the
+        // bytes here for whether it's moving and when it will finish
+        const activity = downloadActivityData[downloadKey(nodeId, modelId)];
+        const now = Date.now();
+        const nodeEtaMs =
+          progress.totalBytes > 0
+            ? estimateRemainingMs(
+                progress.totalBytes - progress.downloadedBytes,
+                activity,
+                now,
+              )
+            : null;
+        progress.stalled = isStalled(activity, now);
+        if (progress.stalled) {
+          progress.stalledText = describeStall(
+            activity,
+            progress.totalBytes,
+            now,
+          );
+          stalls.push({ activity, totalBytes: progress.totalBytes });
+        }
+        progress.etaMs = nodeEtaMs ?? 0;
 
         perNodeMap.set(nodeId, {
           nodeId,
@@ -1899,25 +2259,41 @@
           percentage: progress.percentage,
           progress,
         });
+        amounts.set(nodeId, {
+          nodeId,
+          state: "downloading",
+          downloadedBytes: progress.downloadedBytes,
+          totalBytes: progress.totalBytes,
+          speed: progress.speed,
+          etaMs: nodeEtaMs,
+        });
+      }
+    }
+    // Devices of the instance that haven't reported any progress yet
+    for (const nodeId of nodeIds ?? []) {
+      if (!amounts.has(nodeId)) {
+        amounts.set(nodeId, {
+          nodeId,
+          state: "missing",
+          downloadedBytes: 0,
+          totalBytes: 0,
+          speed: 0,
+        });
       }
     }
 
     // Aggregate from deduplicated per-node entries
     const perNode = Array.from(perNodeMap.values());
-    let totalBytes = 0;
-    let downloadedBytes = 0;
-    let totalSpeed = 0;
     let completedFiles = 0;
     let totalFiles = 0;
     let isDownloading = false;
     const allFiles: DownloadProgress["files"] = [];
 
+    let allStalled = true;
     for (const node of perNode) {
       if (node.status === "downloading" && node.progress) {
         isDownloading = true;
-        totalBytes += node.progress.totalBytes;
-        downloadedBytes += node.progress.downloadedBytes;
-        totalSpeed += node.progress.speed;
+        allStalled &&= node.progress.stalled === true;
         completedFiles += node.progress.completedFiles;
         totalFiles += node.progress.totalFiles;
         allFiles.push(...node.progress.files);
@@ -1933,17 +2309,26 @@
       };
     }
 
-    const remainingBytes = totalBytes - downloadedBytes;
-    const etaMs = totalSpeed > 0 ? (remainingBytes / totalSpeed) * 1000 : 0;
+    // Every device counts, finished ones too, so the total only goes forward
+    const knownTotals = [...amounts.values()].map((node) => node.totalBytes);
+    const total = totalDownload(
+      [...amounts.values()],
+      estimatedNodeBytes > 0 ? estimatedNodeBytes : Math.max(0, ...knownTotals),
+    );
 
     return {
       isDownloading: true,
       progress: {
-        totalBytes,
-        downloadedBytes,
-        speed: totalSpeed,
-        etaMs,
-        percentage: totalBytes > 0 ? (downloadedBytes / totalBytes) * 100 : 0,
+        totalBytes: total.totalBytes,
+        downloadedBytes: total.downloadedBytes,
+        speed: total.speed,
+        // 0: not known yet
+        etaMs: total.etaMs ?? 0,
+        stalled: allStalled,
+        stalledText: allStalled
+          ? describeStalls(stalls, Date.now())
+          : undefined,
+        percentage: total.percentage,
         completedFiles,
         totalFiles,
         files: allFiles,
@@ -1953,6 +2338,8 @@
     };
   }
 
+  // A model's download. Without nodeIds, a running (or starting) instance of
+  // it decides which devices count: the chat view's progress is its download.
   function getModelDownloadStatus(
     modelId: string,
     nodeIds?: string[],
@@ -1961,7 +2348,40 @@
     progress: DownloadProgress | null;
     perNode: NodeDownloadStatus[];
   } {
+    if (!nodeIds) {
+      for (const [, inst] of Object.entries(instanceData)) {
+        if (getInstanceModelId(inst) !== modelId) continue;
+        const [, instance] = getTagged(inst);
+        const shardAssignments = (
+          instance as {
+            shardAssignments?: {
+              nodeToRunner?: Record<string, string>;
+              runnerToShard?: Record<string, unknown>;
+            };
+          } | null
+        )?.shardAssignments;
+        return collectDownloadStatus(
+          modelId,
+          Object.keys(shardAssignments?.nodeToRunner ?? {}),
+          getInstanceModelBytes(shardAssignments?.runnerToShard ?? {}),
+        );
+      }
+    }
     return collectDownloadStatus(modelId, nodeIds);
+  }
+
+  // The size of an instance's model (its card's storage size), which is the
+  // most any one device downloads; 0 when unknown
+  function getInstanceModelBytes(runnerToShard: Record<string, unknown>) {
+    for (const shardWrapped of Object.values(runnerToShard)) {
+      const [, shard] = getTagged(shardWrapped);
+      const bytes = getBytes(
+        (shard as { modelCard?: { storageSize?: unknown } } | null)?.modelCard
+          ?.storageSize,
+      );
+      if (bytes > 0) return bytes;
+    }
+    return 0;
   }
 
   // Helper to get download status for an instance
@@ -2021,7 +2441,11 @@
       .map((runnerId) => runnerToNode[runnerId])
       .filter(Boolean);
 
-    const result = collectDownloadStatus(instanceModelId, instanceNodeIds);
+    const result = collectDownloadStatus(
+      instanceModelId,
+      instanceNodeIds,
+      getInstanceModelBytes(runnerToShard),
+    );
 
     if (result.failedError) {
       return {
@@ -2063,7 +2487,9 @@
     | "Downloading"
     | "Starting"
     | "Ready"
-    | "Error"
+    | "Unavailable"
+    | "Reconnecting"
+    | "Failed"
     | "Stopping";
 
   function getInstanceStatusLabel(statusText: string): InstanceStatusLabel {
@@ -2075,47 +2501,101 @@
       case "RUNNING":
         return "Ready";
       case "FAILED":
-        return "Error";
+        return "Failed";
       case "SHUTDOWN":
       case "SHUTTING DOWN":
         return "Stopping";
+      case "UNAVAILABLE":
+        return "Unavailable";
+      case "RECONNECTING":
+        return "Reconnecting";
       default:
         // Every state before ready: PREPARING, INITIALIZING, LOADING, ...
         return "Starting";
     }
   }
 
-  // Derive instance status from runners
-  // Get color class for a status
-  function getStatusColor(statusText: string): string {
-    switch (statusText) {
-      case "FAILED":
-        return "text-red-400";
-      case "SHUTDOWN":
-      case "SHUTTING DOWN":
-        return "text-gray-400";
-      case "DOWNLOADING":
-        return "text-blue-400";
-      case "LOADING":
-      case "WARMING UP":
-      case "CONNECTING":
-      case "CONNECTED":
-      case "INITIALIZING":
-        return "text-yellow-400";
-      case "RUNNING":
-        return "text-teal-400";
-      case "READY":
-      case "LOADED":
-        return "text-green-400";
-      default:
-        return "text-exo-light-gray";
+  // One colour per status, the same everywhere a running model is shown and
+  // always next to the status word: Downloading blue, Starting yellow, Ready
+  // green, Unavailable and Reconnecting orange, Failed red, Stopping grey.
+  // Full class names, so Tailwind keeps them.
+  const STATUS_COLORS: Record<
+    InstanceStatusLabel,
+    {
+      text: string;
+      badge: string;
+      dot: string;
+      corner: string;
+      card: string;
     }
-  }
+  > = {
+    Downloading: {
+      text: "text-blue-400",
+      badge: "bg-blue-500/15 text-blue-400",
+      dot: "bg-blue-400 animate-pulse",
+      corner: "border-blue-500/50",
+      card: "border-blue-500/30 border-l-blue-400 group-hover:border-blue-500/50",
+    },
+    Starting: {
+      text: "text-yellow-400",
+      badge: "bg-yellow-500/15 text-yellow-400",
+      dot: "bg-yellow-400 animate-pulse",
+      corner: "border-yellow-500/50",
+      card: "border-yellow-500/30 border-l-yellow-400 group-hover:border-yellow-500/50",
+    },
+    Ready: {
+      text: "text-green-400",
+      badge: "bg-green-500/15 text-green-400",
+      dot: "bg-green-400",
+      corner: "border-green-500/50",
+      card: "border-green-500/30 border-l-green-400 group-hover:border-green-500/50",
+    },
+    Unavailable: {
+      text: "text-orange-400",
+      badge: "bg-orange-500/15 text-orange-400",
+      dot: "bg-orange-400 animate-pulse",
+      corner: "border-orange-500/50",
+      card: "border-orange-500/30 border-l-orange-400 group-hover:border-orange-500/50",
+    },
+    Reconnecting: {
+      text: "text-orange-400",
+      badge: "bg-orange-500/15 text-orange-400",
+      dot: "bg-orange-400 animate-pulse",
+      corner: "border-orange-500/50",
+      card: "border-orange-500/30 border-l-orange-400 group-hover:border-orange-500/50",
+    },
+    Failed: {
+      text: "text-red-400",
+      badge: "bg-red-500/15 text-red-400",
+      dot: "bg-red-400",
+      corner: "border-red-500/50",
+      card: "border-red-500/30 border-l-red-400 group-hover:border-red-500/50",
+    },
+    Stopping: {
+      text: "text-gray-400",
+      badge: "bg-gray-500/15 text-gray-400",
+      dot: "bg-gray-400",
+      corner: "border-gray-500/50",
+      card: "border-gray-500/30 border-l-gray-400 group-hover:border-gray-500/50",
+    },
+  };
 
-  // Why an instance's runners failed: known diagnostics first (they name the
-  // root cause, e.g. a Metal GPU timeout), then the runner's error message.
-  function getRunnerFailureMessage(runnerIds: string[]): string | undefined {
-    const reasons = new Set<string>();
+  // How a runner fails when another runner of its instance stops: the ring or
+  // JACCL connection to it breaks. The reason is on the other device.
+  const LOST_PEER_FAILURE =
+    /connection to a peer was lost|lost the connection to the instance's other runners|ring socket receive failed|ring transport aborted|\[(ring|jaccl)\]/i;
+
+  type RunnerFailure = { device: string; reason: string; lostPeer: boolean };
+
+  // Each failed runner of an instance, with its device and its reasons: known
+  // diagnostics first (they name the cause, e.g. a Metal GPU timeout), then its
+  // error message. Runners that failed on their own come first, then those that
+  // only lost the connection to them.
+  function getRunnerFailures(
+    runnerIds: string[],
+    runnerToNode: Record<string, string>,
+  ): RunnerFailure[] {
+    const failures: RunnerFailure[] = [];
     for (const rid of runnerIds) {
       const [kind, payload] = getTagged(runnersData[rid]);
       if (kind !== "RunnerFailed" || !payload || typeof payload !== "object")
@@ -2124,14 +2604,61 @@
         errorMessage?: string | null;
         diagnostics?: unknown[];
       };
+      const reasons = new Set<string>();
       for (const diagnostic of failed.diagnostics ?? []) {
         const [, detail] = getTagged(diagnostic);
         const message = (detail as { message?: unknown } | null)?.message;
         if (typeof message === "string" && message) reasons.add(message);
       }
       if (failed.errorMessage) reasons.add(failed.errorMessage);
+      if (reasons.size === 0) continue;
+      const reason = [...reasons].join("\n");
+      const nodeId = runnerToNode[rid];
+      failures.push({
+        device: nodeId ? getNodeName(nodeId) : "A device",
+        reason,
+        lostPeer: LOST_PEER_FAILURE.test(reason),
+      });
     }
-    return reasons.size > 0 ? [...reasons].join("\n") : undefined;
+    return failures.sort((a, b) => Number(a.lostPeer) - Number(b.lostPeer));
+  }
+
+  // Why an instance's runners failed. The first line names the device that
+  // failed on its own and why; every runner's full reason follows.
+  function getRunnerFailureMessage(
+    runnerIds: string[],
+    runnerToNode: Record<string, string>,
+  ): string | undefined {
+    const failures = getRunnerFailures(runnerIds, runnerToNode);
+    if (failures.length === 0) return undefined;
+    const [first] = failures;
+    return [
+      `${first.device}: ${summarizeFailureReason(first.reason)}`,
+      ...failures.map(({ device, reason }) => `${device}: ${reason}`),
+    ].join("\n");
+  }
+
+  function getRunnerToNode(instanceWrapped: unknown): Record<string, string> {
+    const [, instance] = getTagged(instanceWrapped);
+    const inst = instance as {
+      shardAssignments?: { nodeToRunner?: Record<string, string> };
+    } | null;
+    const runnerToNode: Record<string, string> = {};
+    for (const [nodeId, runnerId] of Object.entries(
+      inst?.shardAssignments?.nodeToRunner ?? {},
+    )) {
+      runnerToNode[runnerId] = nodeId;
+    }
+    return runnerToNode;
+  }
+
+  // Whether a runner of the instance failed on its own, rather than only losing
+  // the connection to one that did (whose failure may not be in yet)
+  function isFailureExplained(instanceWrapped: unknown): boolean {
+    const runnerToNode = getRunnerToNode(instanceWrapped);
+    return getRunnerFailures(Object.keys(runnerToNode), runnerToNode).some(
+      (failure) => !failure.lostPeer,
+    );
   }
 
   // One readable line from a failure message. A runner that raised is
@@ -2145,11 +2672,86 @@
       .filter(Boolean);
     const first = lines[0] ?? message;
     if (!first.startsWith("Terminated (")) return first;
-    const runnerError = lines.find((line) => line.startsWith("Runner error:"));
-    return runnerError
-      ? runnerError.slice("Runner error:".length).trim()
-      : first;
+    const index = lines.findIndex((line) => line.startsWith("Runner error:"));
+    if (index === -1) return first;
+    const runnerError = lines[index].slice("Runner error:".length).trim();
+    // A reason the supervisor stopped the runner for has no traceback after
+    // it, so it ends with the closing parenthesis of "Terminated (…)"
+    return index === lines.length - 1 && runnerError.endsWith(")")
+      ? runnerError.slice(0, -1).trimEnd()
+      : runnerError;
   }
+
+  // Statuses that come from the runners' last reports, which a device that
+  // froze, quit or crashed never updates. What /state says about the model's
+  // devices and runners can contradict them (see instance_health.ts).
+  const STATUSES_THE_CLUSTER_CAN_CONTRADICT = new Set([
+    "READY",
+    "LOADED",
+    "RUNNING",
+    "WARMING UP",
+    "LOADING",
+    "CONNECTING",
+    "CONNECTED",
+    "INITIALIZING",
+    "PREPARING",
+  ]);
+
+  // Why a model that its runners call ready (or starting) can't serve now:
+  // a device of it went quiet or left, part of it stopped, or this dashboard
+  // hears from no device at all. Null when nothing contradicts the runners.
+  function getInstanceHealthNote(
+    instanceWrapped: unknown,
+    statusText: string,
+  ): { statusText: "UNAVAILABLE" | "RECONNECTING"; message: string } | null {
+    if (!STATUSES_THE_CLUSTER_CAN_CONTRADICT.has(statusText)) return null;
+    const [, instance] = getTagged(instanceWrapped);
+    const nodeToRunner =
+      (
+        instance as {
+          shardAssignments?: { nodeToRunner?: Record<string, string> };
+        } | null
+      )?.shardAssignments?.nodeToRunner ?? {};
+    const health = checkInstanceHealth({
+      nodeToRunner,
+      runnerStatus: (runnerId) =>
+        getTagged(runnersData[runnerId])[0] ?? undefined,
+      clusterNodeIds: new Set(Object.keys(data?.nodes ?? {})),
+      heardAt: heardAtData,
+      now: Date.now(),
+    });
+    const message = describeInstanceHealth(health, getNodeName);
+    if (!message) return null;
+    return {
+      statusText:
+        health.kind === "cluster-silent" ? "RECONNECTING" : "UNAVAILABLE",
+      message,
+    };
+  }
+
+  // Said to screen readers when a model becomes unavailable or reconnecting,
+  // or its reason changes (the card shows it in orange)
+  let healthAnnouncement = $state("");
+  let previousHealthNotes: Record<string, string> = {};
+  $effect(() => {
+    const notes: Record<string, string> = {};
+    for (const [id, inst] of Object.entries(instanceData)) {
+      const note = getInstanceHealthNote(
+        inst,
+        getInstanceDownloadStatus(id, inst).statusText,
+      );
+      if (!note) continue;
+      const state =
+        note.statusText === "RECONNECTING" ? "reconnecting" : "unavailable";
+      notes[id] =
+        `${getModelDisplayName(getInstanceModelId(inst))} is ${state}: ${note.message}`;
+    }
+    const fresh = Object.entries(notes)
+      .filter(([id, text]) => previousHealthNotes[id] !== text)
+      .map(([, text]) => text);
+    if (fresh.length > 0) healthAnnouncement = fresh.join(". ");
+    previousHealthNotes = notes;
+  });
 
   function deriveInstanceStatus(instanceWrapped: unknown): {
     statusText: string;
@@ -2199,7 +2801,10 @@
       return {
         statusText: "FAILED",
         statusClass: "failed",
-        errorMessage: getRunnerFailureMessage(runnerIds),
+        errorMessage: getRunnerFailureMessage(
+          runnerIds,
+          getRunnerToNode(instanceWrapped),
+        ),
       };
     if (has("Shutdown"))
       return { statusText: "SHUTDOWN", statusClass: "inactive" };
@@ -2269,8 +2874,7 @@
   async function deleteInstance(instanceId: string) {
     // Get the model ID of the instance being deleted before we delete it
     const deletedInstanceModelId = getInstanceModelId(instanceData[instanceId]);
-    const shortName =
-      deletedInstanceModelId.split("/").pop() ?? deletedInstanceModelId;
+    const shortName = getModelDisplayName(deletedInstanceModelId);
     if (!confirm(`Stop ${shortName}? Downloaded files are kept.`)) return;
     const wasSelected = selectedChatModel() === deletedInstanceModelId;
 
@@ -2304,27 +2908,50 @@
     }
   }
 
-  // Instances this dashboard asked to delete, so their disappearance isn't
-  // reported as unexpected. Every instance deletion must go through
-  // requestInstanceDeletion.
-  const userDeletedInstanceIds = new Set<string>();
-
+  // Stops a model: by its instance's id, or by its deployment's id while it
+  // has no instance (exo stops the deployment either way)
   async function requestInstanceDeletion(instanceId: string): Promise<boolean> {
-    userDeletedInstanceIds.add(instanceId);
     try {
       const response = await fetch(`/instance/${instanceId}`, {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
       });
       if (!response.ok) {
-        userDeletedInstanceIds.delete(instanceId);
         console.error("Failed to delete instance:", response.status);
       }
       return response.ok;
     } catch (error) {
-      userDeletedInstanceIds.delete(instanceId);
       console.error("Error deleting instance:", error);
       return false;
+    }
+  }
+
+  // Load a held or waiting model now
+  async function resumeDeployment(deployment: Deployment) {
+    const shortName = getModelDisplayName(deployment.modelId);
+    try {
+      const response = await fetch(`/deployments/${deployment.id}/resume`, {
+        method: "POST",
+      });
+      if (!response.ok) {
+        addToast({
+          type: "error",
+          message: `Couldn't start ${shortName}: ${await readApiErrorMessage(response)}`,
+        });
+      }
+    } catch (error) {
+      addToast({
+        type: "error",
+        message: `Couldn't start ${shortName}: ${error}`,
+      });
+    }
+  }
+
+  async function stopDeployment(deployment: Deployment) {
+    const shortName = getModelDisplayName(deployment.modelId);
+    if (!confirm(`Stop ${shortName}? Downloaded files are kept.`)) return;
+    if (!(await requestInstanceDeletion(deployment.id))) {
+      addToast({ type: "error", message: `Failed to stop ${shortName}` });
     }
   }
 
@@ -2338,6 +2965,18 @@
     return [null, null];
   }
 
+  // What people call a model: its base model ("Llama 3.2 1B"), or the end of
+  // its repo id when the catalogue doesn't name it. The repo id stays in
+  // tooltips and details.
+  function getModelDisplayName(modelId: string): string {
+    const model = models.find((m) => m.id === modelId);
+    return model?.base_model || modelId.split("/").pop() || modelId;
+  }
+
+  function getModelQuantization(modelId: string): string | null {
+    return models.find((m) => m.id === modelId)?.quantization || null;
+  }
+
   // Get model ID from an instance
   function getInstanceModelId(instanceWrapped: unknown): string {
     const [, instance] = getTagged(instanceWrapped);
@@ -2346,7 +2985,7 @@
     return inst.shardAssignments?.modelId || "Unknown Model";
   }
 
-  // Get instance details: type (MLX Ring/IBV), sharding (Pipeline/Tensor), and node names
+  // Get instance details: connection label, sharding (Pipeline/Tensor), and node names
   function getInstanceInfo(instanceWrapped: unknown): {
     instanceType: string;
     sharding: string;
@@ -2365,10 +3004,12 @@
       };
     }
 
-    // Instance type from tag
+    // Connection type from tag, with the same labels as the launch panel
     let instanceType = "Unknown";
-    if (instanceTag === "MlxRingInstance") instanceType = "MLX Ring";
-    else if (instanceTag === "MlxJacclInstance") instanceType = "MLX RDMA";
+    if (instanceTag === "MlxRingInstance")
+      instanceType = RUNTIME_LABELS.MlxRing;
+    else if (instanceTag === "MlxJacclInstance")
+      instanceType = RUNTIME_LABELS.MlxJaccl;
 
     const inst = instance as {
       shardAssignments?: {
@@ -2660,6 +3301,25 @@
     return [];
   }
 
+  // A download's speed, or that it's stuck
+  function downloadSpeedText(progress: DownloadProgress | null | undefined) {
+    if (progress?.stalled) return "Stalled";
+    return formatSpeed(progress?.speed ?? 0);
+  }
+
+  // A device's speed and time left; a stalled one has no time left to show
+  function nodeDownloadText(progress: DownloadProgress | null | undefined) {
+    if (progress?.stalled) return progress.stalledText ?? "Stalled";
+    return `${formatSpeed(progress?.speed ?? 0)} • ETA ${downloadEtaText(progress)}`;
+  }
+
+  // Time left, or "unknown": stalled, just started, or a device not moving
+  function downloadEtaText(progress: DownloadProgress | null | undefined) {
+    return progress && progress.etaMs > 0
+      ? formatEta(progress.etaMs)
+      : "unknown";
+  }
+
   function formatEta(ms: number): string {
     if (!ms || ms <= 0) return "--";
     const totalSeconds = Math.round(ms / 1000);
@@ -2762,11 +3422,18 @@
   }
 
   const nodeCount = $derived(data ? Object.keys(data.nodes).length : 0);
+  // Devices still in the cluster that stopped reporting, until it removes them
+  const notRespondingCount = $derived(
+    Object.keys(data?.nodes ?? {}).filter((nodeId) => {
+      const heardAt = heardAtData[nodeId];
+      return heardAt !== undefined && Date.now() - heardAt >= DEVICE_SILENCE_MS;
+    }).length,
+  );
   const instanceCount = $derived(Object.keys(instanceData).length);
 
   // ── "Add a device" hint ──
-  // A device that stays alone usually means the other Mac isn't running exo,
-  // is on another network, or runs another exo version (devices only find
+  // A device that stays alone usually means the other Mac isn't running EXO,
+  // is on another network, or runs another EXO version (devices only find
   // each other on the same version). Wait a while first: peers can take a
   // few seconds to show up after startup.
   const ADD_DEVICE_HINT_DISMISSED_KEY = "exo-add-device-hint-dismissed";
@@ -2817,6 +3484,11 @@
   // runner several times, so the status flips in and out of FAILED; announce it
   // once, until the model is ready to serve or the instance is gone.
   const announcedFailures = new Set<string>();
+  // Failures seen but not announced yet. When one runner fails, the others of
+  // its instance fail too, as their connection to it breaks, and often report
+  // first: wait a little for the reason of the runner that failed on its own.
+  const pendingFailures = new Map<string, number>();
+  const FAILURE_REASON_WAIT_MS = 10_000;
 
   $effect(() => {
     const currentStatuses: Record<string, string> = {};
@@ -2837,7 +3509,7 @@
 
         const modelId = getInstanceModelId(instanceData[id]);
         const shortName = modelId
-          ? (modelId.split("/").pop() ?? modelId)
+          ? getModelDisplayName(modelId)
           : id.slice(0, 8);
 
         // Downloading -> non-downloading, non-failure = download complete
@@ -2848,7 +3520,7 @@
         ) {
           addToast({
             type: "success",
-            message: `Download complete: ${shortName}`,
+            message: `${shortName} downloaded`,
           });
         }
 
@@ -2859,193 +3531,87 @@
             currentStatus === "LOADED" ||
             currentStatus === "RUNNING")
         ) {
-          addToast({ type: "success", message: `Model ready: ${shortName}` });
+          addToast({ type: "success", message: `${shortName} is ready` });
         }
 
         if (currentStatus === "READY" || currentStatus === "RUNNING") {
           announcedFailures.delete(id);
+          pendingFailures.delete(id);
         }
 
-        // Any -> Failed
+        // Any -> Failed: announced below, once its reason is in
         if (
           prevStatus !== "FAILED" &&
           currentStatus === "FAILED" &&
-          !announcedFailures.has(id)
+          !announcedFailures.has(id) &&
+          !pendingFailures.has(id)
         ) {
-          announcedFailures.add(id);
-          // One readable line; the instance card's tooltip has the full text
-          const failure = failureReasons[id];
-          const reason = failure ? summarizeFailureReason(failure) : undefined;
-          addToast({
-            type: "error",
-            message: reason
-              ? `Model failed: ${shortName} — ${reason}`
-              : `Model failed: ${shortName}`,
-          });
+          pendingFailures.set(id, Date.now());
         }
 
         // Any -> Shutdown
         if (prevStatus !== "SHUTDOWN" && currentStatus === "SHUTDOWN") {
-          addToast({ type: "info", message: `Model shut down: ${shortName}` });
+          addToast({ type: "info", message: `${shortName} stopped` });
         }
+      }
+
+      for (const [id, failedAt] of pendingFailures) {
+        // Between retries the reason isn't shown: wait for the next failure
+        if (currentStatuses[id] !== "FAILED") continue;
+        if (
+          !isFailureExplained(instanceData[id]) &&
+          Date.now() - failedAt < FAILURE_REASON_WAIT_MS
+        )
+          continue;
+        pendingFailures.delete(id);
+        announcedFailures.add(id);
+        const modelId = getInstanceModelId(instanceData[id]);
+        const shortName = modelId
+          ? (modelId.split("/").pop() ?? modelId)
+          : id.slice(0, 8);
+        // One readable line; the instance card's tooltip has the full text
+        const failure = failureReasons[id];
+        const reason = failure ? summarizeFailureReason(failure) : undefined;
+        addToast({
+          type: "error",
+          message: reason
+            ? `${shortName} failed: ${reason}`
+            : `${shortName} failed`,
+        });
       }
     }
 
     for (const id of announcedFailures) {
       if (!(id in currentStatuses)) announcedFailures.delete(id);
     }
+    for (const id of pendingFailures.keys()) {
+      if (!(id in currentStatuses)) pendingFailures.delete(id);
+    }
     previousInstanceStatuses = currentStatuses;
   });
 
-  // ── Instances that disappear without being deleted from this dashboard ──
-  // The master removes an instance when one of its devices leaves the cluster,
-  // and a worker removes it after its runner keeps failing (after retries).
-  // Nothing relaunches it, so say which happened.
-  let previousInstanceSnapshot: Record<
-    string,
-    {
-      modelId: string;
-      nodeIds: string[];
-      failed: boolean;
-      failureReason: string | null;
-    }
-  > = {};
-
-  $effect(() => {
-    const current: typeof previousInstanceSnapshot = {};
-    for (const [id, inst] of Object.entries(instanceData)) {
-      const status = getInstanceDownloadStatus(id, inst);
-      current[id] = {
-        modelId: getInstanceModelId(inst),
-        nodeIds: [...unwrapInstanceNodes(inst)],
-        failed: status.isFailed,
-        failureReason: status.errorMessage
-          ? summarizeFailureReason(status.errorMessage)
-          : null,
-      };
-    }
-    // A model that is back (relaunched from anywhere) no longer needs its
-    // "stopped" toasts, whose Relaunch would start a duplicate
-    for (const [id, instance] of Object.entries(current)) {
-      if (previousInstanceSnapshot[id]) continue;
-      const shortName = instance.modelId.split("/").pop() ?? instance.modelId;
-      dismissByMessage(lostInstanceMessage(shortName, true));
-      dismissByMessage(lostInstanceMessage(shortName, false));
-    }
-    const connectedNodeIds = new Set(Object.keys(data?.nodes ?? {}));
-    for (const [id, lost] of Object.entries(previousInstanceSnapshot)) {
-      if (current[id] || userDeletedInstanceIds.delete(id)) continue;
-      if (lost.modelId === "Unknown" || lost.modelId === "Unknown Model")
-        continue;
-      const shortName = lost.modelId.split("/").pop() ?? lost.modelId;
-      const deviceLeft =
-        connectedNodeIds.size > 0 &&
-        lost.nodeIds.some((nodeId) => !connectedNodeIds.has(nodeId));
-      if (!deviceLeft && lost.failed) {
-        // The worker gave up after retrying; relaunching would fail the same way
-        addToast({
-          type: "error",
-          message: lost.failureReason
-            ? `${shortName} failed and was removed — ${lost.failureReason}`
-            : `${shortName} failed and was removed`,
-        });
-        continue;
-      }
-      addToast({
-        type: "warning",
-        message: lostInstanceMessage(shortName, deviceLeft),
-        persistent: deviceLeft,
-        action: {
-          label: "Relaunch",
-          onClick: () => relaunchLostModel(lost.modelId),
-        },
-      });
-    }
-    previousInstanceSnapshot = current;
-  });
-
-  function lostInstanceMessage(shortName: string, deviceLeft: boolean) {
-    return deviceLeft
-      ? `${shortName} stopped — a device left the cluster`
-      : `${shortName} stopped`;
+  let lastNodeIdRefresh = 0;
+  function refreshLocalNodeId() {
+    lastNodeIdRefresh = Date.now();
+    fetch("/node_id")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((id) => {
+        if (typeof id !== "string" || !id) return;
+        localNodeId = id;
+      })
+      .catch(() => {});
   }
 
-  // Relaunch a lost model on the devices that are left. Only takes over the
-  // chat view when it's the model being chatted with.
-  async function relaunchLostModel(modelId: string) {
-    if (selectedChatModel() === modelId) {
-      launchModelForChat(modelId, "picker", true);
-      return;
-    }
-    const shortName = modelId.split("/").pop() ?? modelId;
-    // Already relaunched (from the picker, another tab or another toast)
-    if (hasExistingInstance(modelId)) {
-      addToast({ type: "info", message: `${shortName} is already launched` });
-      return;
-    }
-    try {
-      const res = await fetch(
-        `/instance/previews?model_id=${encodeURIComponent(modelId)}`,
-      );
-      if (!res.ok) {
-        addToast({
-          type: "error",
-          message: `Couldn't relaunch ${shortName} (HTTP ${res.status})`,
-        });
-        return;
-      }
-      const { previews } = (await res.json()) as {
-        previews: PlacementPreview[];
-      };
-      const placement = pickOptimalPlacement(previews);
-      if (!placement) {
-        addToast({
-          type: "error",
-          message: `Couldn't relaunch ${shortName}: it doesn't fit on the devices that are left`,
-        });
-        return;
-      }
-      const launchRes = await fetch("/instance", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ instance: placement.instance }),
-      });
-      if (!launchRes.ok) {
-        addToast({
-          type: "error",
-          message: `Couldn't relaunch ${shortName} (HTTP ${launchRes.status})`,
-        });
-        return;
-      }
-      recordRecentLaunch(modelId);
-      addToast({ type: "info", message: `Relaunching ${shortName}…` });
-    } catch (error) {
-      addToast({
-        type: "error",
-        message: `Couldn't relaunch ${shortName}: ${error}`,
-      });
-    }
-  }
-
-  // ── Connection status toasts ──
-  let previousConnectionStatus: boolean | null = null;
-
+  // exo restarted on this device: it has a new id, and the old one leaves
+  // the cluster
   $effect(() => {
-    const connected = isConnected();
-    if (previousConnectionStatus !== null) {
-      if (previousConnectionStatus && !connected) {
-        addToast({
-          type: "warning",
-          message: "Connection to server lost",
-          persistent: true,
-        });
-      } else if (!previousConnectionStatus && connected) {
-        dismissByMessage("Connection to server lost");
-        addToast({ type: "success", message: "Connection restored" });
-      }
-    }
-    previousConnectionStatus = connected;
+    if (!data || !localNodeId || data.nodes[localNodeId]) return;
+    if (Date.now() - lastNodeIdRefresh < 5_000) return;
+    refreshLocalNodeId();
   });
+
+  // A lost connection to EXO is shown once, by ConnectionBanner (in the
+  // layout, so on every page); no toast as well
 
   const suggestedPrompts = [
     "Write a poem about the ocean",
@@ -3214,7 +3780,7 @@
       return instanceCount === 0 ? "Select a model to get started." : null;
     }
     if (hasExistingInstance(modelId)) return null;
-    const name = modelId.split("/").pop() ?? modelId;
+    const name = getModelDisplayName(modelId);
     const onDisk = getModelDownloadStatus(modelId).perNode.some(
       (node) => node.status === "completed",
     );
@@ -3326,7 +3892,7 @@
         addToast({
           type: "error",
           message: reason
-            ? `Can't launch ${modelId.split("/").pop() ?? modelId}: ${reason}`
+            ? `Can't start ${getModelDisplayName(modelId)}: ${reason}`
             : "No valid placement found for this model",
         });
         chatLaunchState = "idle";
@@ -3342,7 +3908,7 @@
       if (!launchRes.ok) {
         addToast({
           type: "error",
-          message: `Failed to launch: ${await readApiErrorMessage(launchRes)}`,
+          message: `Couldn't start ${getModelDisplayName(modelId)}: ${await readApiErrorMessage(launchRes)}`,
         });
         chatLaunchState = "idle";
         return false;
@@ -3393,13 +3959,17 @@
     }));
     const autoModel = chosenModelId
       ? (modelInfos.find((m) => m.id === chosenModelId) ?? null)
-      : pickAutoModel(modelInfos, totalMem);
+      : // Only models the devices have the disk space to download
+        pickAutoModel(
+          modelInfos.filter((m) => canDownloadModel(m)),
+          totalMem,
+        );
 
     if (!autoModel) {
       addToast({
         type: "error",
         message: chosenModelId
-          ? `${chosenModelId.split("/").pop()} is no longer available`
+          ? `${getModelDisplayName(chosenModelId)} is no longer available`
           : "No model fits in your available memory",
       });
       restoreChatDraft(content, files);
@@ -3460,7 +4030,7 @@
         addToast({
           type: "error",
           message: reason
-            ? `Can't launch ${autoModel.id.split("/").pop() ?? autoModel.id}: ${reason}`
+            ? `Can't start ${getModelDisplayName(autoModel.id)}: ${reason}`
             : "No valid placement found",
         });
         chatLaunchState = "idle";
@@ -3521,7 +4091,7 @@
       if (!launchRes.ok) {
         addToast({
           type: "error",
-          message: `Failed to launch: ${await readApiErrorMessage(launchRes)}`,
+          message: `Couldn't start ${getModelDisplayName(autoModel.id)}: ${await readApiErrorMessage(launchRes)}`,
         });
         chatLaunchState = "idle";
         return;
@@ -3589,7 +4159,7 @@
     );
     const formatGB = (gb: number) =>
       gb >= 10 ? `${Math.round(gb)}` : gb.toFixed(1);
-    const shortName = (id: string) => id.split("/").pop() ?? id;
+    const shortName = getModelDisplayName;
     return new Promise((resolve) => {
       downloadChoicePrompt = {
         modelName: shortName(modelId),
@@ -4082,7 +4652,7 @@
     saveLaunchDefaults();
   }
 
-  // Remembered non-default launch settings, shown while Advanced Options is closed
+  // Remembered non-default start settings, shown while Advanced Options is closed
   const customLaunchSettingsLabel = $derived.by(() => {
     if (
       selectedSharding === "Pipeline" &&
@@ -4141,8 +4711,79 @@
   });
 </script>
 
+{#snippet deploymentCards()}
+  <!-- Models users launched that have no running instance: exo says what it is doing -->
+  {#each pendingDeployments as deployment (deployment.id)}
+    {@const phase = deployment.phase}
+    <div
+      class="relative"
+      data-testid="deployment-card"
+      transition:slide={{ duration: 250, easing: cubicOut }}
+    >
+      <div
+        class="bg-exo-dark-gray/60 border border-l-2 p-3 {phase.kind ===
+        'paused'
+          ? 'border-gray-500/30 border-l-gray-400'
+          : 'border-orange-500/30 border-l-orange-400'}"
+      >
+        <div class="flex justify-between items-start mb-2 pl-2 gap-2">
+          <span
+            class="text-exo-yellow font-mono text-sm truncate"
+            title={deployment.modelId}
+            >{getModelDisplayName(deployment.modelId)}</span
+          >
+          <div class="flex flex-shrink-0 gap-1">
+            {#if phase.kind === "paused" || (phase.kind === "waiting" && phase.canStartNow)}
+              <button
+                title={phase.kind === "paused"
+                  ? "Load this model again"
+                  : "Don't wait for the device: load it on the devices that are here"}
+                onclick={() => resumeDeployment(deployment)}
+                class="text-xs px-2 py-1 font-mono tracking-wider uppercase border border-exo-yellow/30 text-exo-yellow hover:bg-exo-yellow/10 transition-all duration-200 cursor-pointer"
+              >
+                {phase.kind === "paused" ? "Resume" : "Start now"}
+              </button>
+            {/if}
+            <button
+              title="Stop this model. Downloaded files are kept."
+              onclick={() => stopDeployment(deployment)}
+              class="text-xs px-2 py-1 font-mono tracking-wider uppercase border border-red-500/30 text-red-400 hover:bg-red-500/20 transition-all duration-200 cursor-pointer"
+            >
+              Stop
+            </button>
+          </div>
+        </div>
+        <div class="pl-2">
+          <span
+            class="px-1.5 py-0.5 text-[10px] tracking-wider uppercase rounded font-mono {phase.kind ===
+            'paused'
+              ? 'bg-gray-500/15 text-gray-300'
+              : 'bg-orange-500/15 text-orange-400'}"
+          >
+            {phase.kind === "restarting"
+              ? "Restarting"
+              : phase.kind === "waiting"
+                ? "Waiting"
+                : "Paused"}
+          </span>
+          {#if phase.kind === "waiting" || phase.kind === "paused"}
+            <p class="mt-1 text-[11px] text-white/60 break-words">
+              {phase.reason}
+            </p>
+          {/if}
+          {#if deployment.note}
+            <p class="mt-1 text-[11px] text-white/50 break-words">
+              {deployment.note}
+            </p>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {/each}
+{/snippet}
+
 {#snippet clusterWarnings()}
-  {#if tbBridgeCycles.length > 0 || macosVersionMismatch || (tb5WithoutRdma && !tb5InfoDismissed) || (macStudioEn2RdmaWarning && !macStudioEn2Dismissed)}
+  {#if tbBridgeCycles.length > 0 || macosVersionMismatch || devicesOnOtherVersions.length > 0 || (tb5WithoutRdma && !tb5InfoDismissed) || (macStudioEn2RdmaWarning && !macStudioEn2Dismissed)}
     <div class="absolute top-4 left-4 flex flex-col gap-2 z-40">
       {#if tbBridgeCycles.length > 0}
         {@const cycle = tbBridgeCycles[0]}
@@ -4166,7 +4807,7 @@
               />
             </svg>
             <span class="text-sm font-mono text-yellow-200">
-              THUNDERBOLT BRIDGE CYCLE DETECTED
+              THUNDERBOLT BRIDGE LOOP DETECTED
             </span>
           </div>
 
@@ -4175,16 +4816,16 @@
             class="absolute top-full left-0 mt-2 w-80 p-3 rounded border border-yellow-500/30 bg-exo-dark-gray/95 backdrop-blur-sm opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-200 z-50 shadow-lg"
           >
             <p class="text-xs text-white/80 mb-2">
-              A network routing cycle was detected between nodes connected via
-              Thunderbolt Bridge. This can cause connectivity issues.
+              A Thunderbolt Bridge loop was detected between devices connected
+              with Thunderbolt. This can cause connectivity issues.
             </p>
             <p class="text-xs text-white/60 mb-2">
-              <span class="text-yellow-300">Affected nodes:</span>
+              <span class="text-yellow-300">Affected devices:</span>
               {cycle.map(getNodeName).join(" → ")}
             </p>
             <p class="text-xs text-white/60 mb-1">
-              <span class="text-yellow-300">To fix:</span> Disable the Thunderbolt
-              Bridge on one of the affected nodes:
+              <span class="text-yellow-300">To fix:</span> Turn off Thunderbolt Bridge
+              on one of the affected devices:
             </p>
             <button
               type="button"
@@ -4247,11 +4888,11 @@
             class="absolute top-full left-0 mt-2 w-80 p-3 rounded border border-yellow-500/30 bg-exo-dark-gray/95 backdrop-blur-sm opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-200 z-50 shadow-lg"
           >
             <p class="text-xs text-white/80 mb-2">
-              Nodes in this cluster are running different macOS versions. This
-              may cause inference compatibility issues.
+              Devices in this cluster are running different macOS versions. This
+              may cause compatibility issues when running models.
             </p>
             <div class="text-xs text-white/60 mb-2">
-              <span class="text-yellow-300">Node versions:</span>
+              <span class="text-yellow-300">macOS versions:</span>
               {#each macosVersionMismatch as node}
                 <div class="ml-2">
                   {node.friendlyName} — macOS {node.version} ({node.buildVersion})
@@ -4259,8 +4900,58 @@
               {/each}
             </div>
             <p class="text-xs text-white/60">
-              <span class="text-yellow-300">Suggested action:</span> Update all nodes
+              <span class="text-yellow-300">Suggested action:</span> Update all devices
               to the same macOS version for best compatibility.
+            </p>
+          </div>
+        </div>
+      {/if}
+
+      {#if devicesOnOtherVersions.length > 0}
+        <div class="group relative" role="alert">
+          <div
+            class="flex items-center gap-2 px-3 py-2 rounded border border-yellow-500/50 bg-yellow-500/10 backdrop-blur-sm cursor-help"
+          >
+            <svg
+              class="w-5 h-5 text-yellow-400 flex-shrink-0"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              stroke-width="2"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                d={warningIconPath}
+              />
+            </svg>
+            <span class="text-sm font-mono text-yellow-200">
+              DEVICE ON ANOTHER EXO VERSION
+            </span>
+          </div>
+
+          <!-- Tooltip on hover -->
+          <div
+            class="absolute top-full left-0 mt-2 w-80 p-3 rounded border border-yellow-500/30 bg-exo-dark-gray/95 backdrop-blur-sm opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-200 z-50 shadow-lg"
+          >
+            <p class="text-xs text-white/80 mb-2">
+              A device on your network uses this cluster's name but runs another
+              version or build of exo, so it can't join this cluster. Mixing
+              versions in one cluster isn't supported.
+            </p>
+            <div class="text-xs text-white/60 mb-2">
+              {#each devicesOnOtherVersions.slice(0, 4) as device}
+                <div class="ml-2 break-words">{describeDevice(device)}</div>
+              {/each}
+              {#if devicesOnOtherVersions.length > 4}
+                <div class="ml-2">
+                  and {devicesOnOtherVersions.length - 4} more devices
+                </div>
+              {/if}
+            </div>
+            <p class="text-xs text-white/60">
+              <span class="text-yellow-300">Suggested action:</span> Update both devices
+              to the same version of exo.
             </p>
           </div>
         </div>
@@ -4313,8 +5004,9 @@
             class="absolute top-full left-0 mt-2 w-80 p-3 rounded border border-yellow-500/30 bg-exo-dark-gray/95 backdrop-blur-sm opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-200 z-50 shadow-lg"
           >
             <p class="text-xs text-white/80 mb-2">
-              Thunderbolt 5 hardware detected on multiple nodes. Enable RDMA for
-              significantly faster inter-node communication.
+              Your devices are connected with Thunderbolt 5, but RDMA isn't
+              enabled on all of them. Enable it for much faster communication
+              between devices.
             </p>
             <p class="text-xs text-white/60 mb-1.5">
               <span class="text-yellow-300">To enable:</span>
@@ -4322,7 +5014,7 @@
             <ol
               class="text-xs text-white/60 list-decimal list-inside space-y-0.5 mb-1.5"
             >
-              <li>Connect nodes with TB5 cables</li>
+              <li>Connect devices with Thunderbolt 5 cables</li>
               <li>Boot to Recovery (hold power 10s → Options)</li>
               <li>Open Terminal from the Utilities menu</li>
               <li>
@@ -4592,12 +5284,12 @@
 {/snippet}
 
 {#snippet clusterWarningsCompact()}
-  {#if tbBridgeCycles.length > 0 || macosVersionMismatch || (tb5WithoutRdma && !tb5InfoDismissed) || (macStudioEn2RdmaWarning && !macStudioEn2Dismissed)}
+  {#if tbBridgeCycles.length > 0 || macosVersionMismatch || devicesOnOtherVersions.length > 0 || (tb5WithoutRdma && !tb5InfoDismissed) || (macStudioEn2RdmaWarning && !macStudioEn2Dismissed)}
     <div class="absolute top-2 left-2 flex flex-col gap-1">
       {#if tbBridgeCycles.length > 0}
         <div
           class="flex items-center gap-1.5 px-2 py-1 rounded border border-yellow-500/50 bg-yellow-500/10 backdrop-blur-sm"
-          title="Thunderbolt Bridge cycle detected"
+          title="Thunderbolt Bridge loop detected"
         >
           <svg
             class="w-3.5 h-3.5 text-yellow-400"
@@ -4612,7 +5304,7 @@
               d={warningIconPath}
             />
           </svg>
-          <span class="text-[10px] font-mono text-yellow-200">TB CYCLE</span>
+          <span class="text-[10px] font-mono text-yellow-200">TB LOOP</span>
         </div>
       {/if}
       {#if macosVersionMismatch}
@@ -4638,10 +5330,33 @@
           >
         </div>
       {/if}
+      {#if devicesOnOtherVersions.length > 0}
+        <div
+          class="flex items-center gap-1.5 px-2 py-1 rounded border border-yellow-500/50 bg-yellow-500/10 backdrop-blur-sm"
+          title="A device on your network runs another version of exo and can't join this cluster"
+        >
+          <svg
+            class="w-3.5 h-3.5 text-yellow-400"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+            stroke-width="2"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              d={warningIconPath}
+            />
+          </svg>
+          <span class="text-[10px] font-mono text-yellow-200"
+            >OTHER EXO VERSION</span
+          >
+        </div>
+      {/if}
       {#if tb5WithoutRdma && !tb5InfoDismissed}
         <div
           class="flex items-center gap-1.5 px-2 py-1 rounded border border-yellow-500/50 bg-yellow-500/10 backdrop-blur-sm"
-          title="Thunderbolt 5 detected — RDMA not enabled. Enable for faster inter-node communication."
+          title="Devices connected with Thunderbolt 5 — RDMA not enabled. Enable it for faster communication between devices."
         >
           <svg
             class="w-3.5 h-3.5 text-yellow-400"
@@ -4693,11 +5408,15 @@
   ontouchmove={handleSliderTouchMove}
   ontouchend={handleSliderTouchEnd}
   onkeydown={(e) => {
-    if (!showOnboardingOverlay || stepTransitioning) return;
-    if (e.key === "ArrowRight" || e.key === " " || e.key === "Enter") {
-      if (onboardingStep >= 1 && onboardingStep <= 4 && showContinueButton) {
+    if (!showOnboardingOverlay || stepTransitioning || explainerStep === 0)
+      return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeExplainer();
+    } else if (e.key === "ArrowRight" || e.key === " " || e.key === "Enter") {
+      if (showContinueButton) {
         e.preventDefault();
-        advanceStep(onboardingStep < 4 ? onboardingStep + 1 : 6);
+        advanceExplainer(explainerStep + 1);
       }
     }
   }}
@@ -4706,6 +5425,10 @@
 <div
   class="relative h-screen w-full flex flex-col bg-exo-dark-gray overflow-hidden"
 >
+  <!-- Says when a running model becomes unavailable, for screen readers -->
+  <div class="sr-only" role="status" aria-live="polite">
+    {healthAnnouncement}
+  </div>
   <!-- Scanline overlay -->
   <!-- Scanline overlay -->
   <div
@@ -4746,8 +5469,8 @@
         ? 0
         : 1};"
     >
-      {#if onboardingStep >= 1 && onboardingStep <= 4}
-        <!-- Steps 1-4: Cinematic SVG animation story -->
+      {#if explainerStep >= 1}
+        <!-- "How EXO works", steps 1-4: cinematic SVG animation story -->
         <div
           class="flex flex-col items-center w-full max-w-3xl px-8"
           style="transition: opacity 0.6s cubic-bezier(0.4, 0, 0.2, 1), transform 0.6s cubic-bezier(0.4, 0, 0.2, 1); opacity: {stepTransitioning
@@ -4761,7 +5484,7 @@
               style="opacity: {$logoOpacity}; max-height: {$logoOpacity *
                 80}px; overflow: hidden; transition: max-height 0.6s cubic-bezier(0.4, 0, 0.2, 1);"
             >
-              <img src="/exo-logo.png" alt="exo" class="w-36 mx-auto mb-10" />
+              <img src="/exo-logo.png" alt="EXO" class="w-36 mx-auto mb-10" />
             </div>
 
             <!-- Title — single element, text updates instantly -->
@@ -4769,8 +5492,8 @@
               class="text-2xl font-light text-white/90 tracking-wide"
               style="opacity: {$titleOpacity}; font-family: -apple-system, 'SF Pro Display', system-ui, sans-serif; letter-spacing: 0.02em;"
             >
-              {onboardingStep === 1
-                ? "EXO connects all your devices into an AI supercomputer."
+              {explainerStep === 1
+                ? "EXO connects your devices into one AI cluster."
                 : stepTitle}
             </h1>
 
@@ -4779,14 +5502,14 @@
               class="text-sm mt-2 text-white/40 max-w-md mx-auto"
               style="opacity: {$subtitleOpacity}; font-family: -apple-system, 'SF Pro Display', system-ui, sans-serif; font-weight: 300; min-height: 1.5em;"
             >
-              {#if onboardingStep === 2}
+              {#if explainerStep === 2}
                 &nbsp;
-              {:else if onboardingStep === 3}
+              {:else if explainerStep === 3}
                 The model is automatically distributed. Each device handles a
                 piece.
-              {:else if onboardingStep === 4}
-                {stepTitle === "Relaunch on the remaining devices"
-                  ? "Models using that device stop. You can relaunch them on the devices that are left."
+              {:else if explainerStep === 4}
+                {stepTitle === "Start it again on the remaining devices"
+                  ? "Models using that device stop. You can start them again on the devices that are left."
                   : "Devices can leave anytime. Laptops close, machines restart."}
               {:else}
                 &nbsp;
@@ -4801,17 +5524,14 @@
               class="absolute left-0 right-0 text-center text-lg text-white/50 font-light tracking-wide z-10"
               style="top: 20px; opacity: {$deviceCountOpacity}; font-family: -apple-system, 'SF Pro Display', system-ui, sans-serif; pointer-events: none;"
             >
-              Your EXO Network
+              Your cluster
             </p>
 
             <!-- Step 1: Real topology graph -->
-            {#if onboardingStep <= 1 || $topologyOpacity > 0.01}
+            {#if explainerStep <= 1 || $topologyOpacity > 0.01}
               <div
                 class="absolute inset-0 flex items-center justify-center"
-                style="opacity: {$topologyOpacity}; pointer-events: {onboardingStep <=
-                1
-                  ? 'none'
-                  : 'none'};"
+                style="opacity: {$topologyOpacity}; pointer-events: none;"
               >
                 <TopologyGraph class="w-full h-full" />
               </div>
@@ -4853,13 +5573,12 @@
                   text-anchor="middle"
                   style="font-size: 14px; font-family: 'SF Mono', ui-monospace, monospace;"
                 >
-                  <tspan fill="rgba(255,215,0,0.9)"
-                    >{userDeviceInfo.memoryGB}</tspan
+                  <tspan fill={exoYellow(0.9)}>{userDeviceInfo.memoryGB}</tspan
                   ><tspan fill="rgba(255,255,255,0.4)">{" "}GB</tspan>
                 </text>
               </g>
 
-              <!-- Device 2 (Mac Studio — simulated) -->
+              <!-- Device 2 (another Mac — an example) -->
               <g
                 transform="translate({$device2X}, 210)"
                 opacity={$device2Opacity}
@@ -4891,7 +5610,7 @@
                   fill="rgba(255,255,255,0.9)"
                   style="font-size: 15px; font-family: -apple-system, 'SF Pro Display', system-ui, sans-serif; font-weight: 500; letter-spacing: 0.01em;"
                 >
-                  Mac Studio
+                  Another Mac
                 </text>
                 <text
                   x="0"
@@ -4899,7 +5618,7 @@
                   text-anchor="middle"
                   style="font-size: 14px; font-family: 'SF Mono', ui-monospace, monospace;"
                 >
-                  <tspan fill="rgba(255,215,0,0.9)">{SIMULATED_STUDIO_GB}</tspan
+                  <tspan fill={exoYellow(0.9)}>{SIMULATED_STUDIO_GB}</tspan
                   ><tspan fill="rgba(255,255,255,0.4)">{" "}GB</tspan>
                 </text>
                 <text
@@ -4968,7 +5687,7 @@
                 x={($device1X + $device2X) / 2}
                 y={130}
                 text-anchor="middle"
-                fill="rgba(255,215,0,0.7)"
+                fill={exoYellow(0.7)}
                 style="font-size: 14px; font-family: 'SF Mono', ui-monospace, monospace; font-weight: 500; letter-spacing: 0.02em;"
                 opacity={$combinedLabelOpacity}
               >
@@ -5036,11 +5755,10 @@
                     0,
                     Math.min(1, $chipPhase - stagger),
                   )}
-                  {@const modelName = (
-                    model.name ||
-                    model.id.split("/").pop() ||
-                    ""
-                  ).slice(0, 18)}
+                  {@const modelName = getModelDisplayName(model.id).slice(
+                    0,
+                    18,
+                  )}
                   {@const modelSize = Math.round(getModelSizeGB(model))}
                   {@const slideY = 16 * (1 - progress)}
                   {@const chipScale = 0.85 + 0.15 * progress}
@@ -5125,7 +5843,7 @@
                       fill="rgba(220,180,40,0.9)"
                       style="font-size: 12px; font-family: -apple-system, system-ui, sans-serif; font-weight: 500;"
                     >
-                      LLM
+                      Model
                     </text>
                   </g>
                 {:else}
@@ -5157,7 +5875,7 @@
                       fill="rgba(220,180,40,0.75)"
                       style="font-size: 11px; font-family: -apple-system, system-ui, sans-serif;"
                     >
-                      Shard 1/2
+                      Part 1/2
                     </text>
                   </g>
 
@@ -5183,7 +5901,7 @@
                       fill="rgba(220,180,40,0.75)"
                       style="font-size: 11px; font-family: -apple-system, system-ui, sans-serif;"
                     >
-                      Shard 2/2
+                      Part 2/2
                     </text>
                   </g>
                 {/if}
@@ -5191,7 +5909,7 @@
             </svg>
           </div>
 
-          <!-- Continue button — smooth transition, only for steps 1 and 5 -->
+          <!-- Continue button — shown once each step's animation is done -->
           <div
             style="transition: opacity 0.4s ease, transform 0.4s cubic-bezier(0.4,0,0.2,1); opacity: {showContinueButton
               ? 1
@@ -5203,14 +5921,12 @@
           >
             <button
               type="button"
-              onclick={() =>
-                advanceStep(onboardingStep < 4 ? onboardingStep + 1 : 6)}
+              onclick={() => advanceExplainer(explainerStep + 1)}
               class="inline-flex items-center gap-2.5 px-10 py-3.5 bg-exo-yellow text-exo-black text-sm font-semibold rounded-full cursor-pointer"
               style="transition: transform 0.2s ease, box-shadow 0.3s ease, filter 0.2s ease; font-family: -apple-system, 'SF Pro Display', system-ui, sans-serif; letter-spacing: 0.02em;"
               onmouseenter={(e) => {
                 e.currentTarget.style.filter = "brightness(1.08)";
-                e.currentTarget.style.boxShadow =
-                  "0 0 30px rgba(255,215,0,0.2)";
+                e.currentTarget.style.boxShadow = `0 0 30px ${exoYellow(0.2)}`;
               }}
               onmouseleave={(e) => {
                 e.currentTarget.style.filter = "brightness(1)";
@@ -5235,21 +5951,22 @@
           </div>
         </div>
       {:else if onboardingStep === 6}
-        <!-- Step 6: Choose a Model -->
+        <!-- Pick a model: the recommended small one first, bigger ones after -->
         <div
-          class="flex flex-col items-center w-full max-w-2xl px-8"
+          class="flex flex-col items-center w-full max-w-xl px-8"
           style="opacity: 0; animation: onb-fade-in 0.5s ease forwards;"
         >
           <div class="text-center mb-8">
             <h1
               class="text-xl font-sans font-light text-white/90 mb-2 tracking-wide"
             >
-              Choose a model
+              Pick a model to start
             </h1>
             <p class="text-sm font-sans text-white/40">
-              Showing recommended models for your devices ({Math.round(
-                availableMemoryGB(),
-              )} GB memory available).
+              {nodeCount > 1
+                ? `Your ${nodeCount} devices have`
+                : `Your ${localDeviceIsMac ? "Mac" : "device"} has`}
+              {Math.round(availableMemoryGB())} GB of memory free.
             </p>
           </div>
 
@@ -5260,65 +5977,87 @@
             >
               {onboardingError}
             </div>
+          {:else if onboardingNote}
+            <div
+              class="w-full mb-6 px-4 py-3 rounded-lg border border-white/10 bg-white/5 text-sm font-sans text-white/60"
+              role="status"
+              in:fade={{ duration: 200 }}
+            >
+              {onboardingNote}
+            </div>
           {/if}
 
-          {#if onboardingModels.length === 0}
+          {#if !onboardingRecommendedModel && onboardingOtherModels.length === 0}
             <div class="text-center py-8">
               <div class="text-sm text-white/40 font-sans animate-pulse">
-                Loading models...
+                Loading models…
               </div>
             </div>
           {:else}
-            <div class="w-full space-y-3 mb-8">
-              {#each onboardingModels as model}
-                {@const sizeGB = getModelSizeGB(model)}
-                {@const fitsNow = hasEnoughMemory(model)}
-                {@const tags = modelTags()[model.id] || []}
-                <button
-                  type="button"
-                  onclick={() => onboardingLaunchModel(model.id)}
-                  class="w-full flex items-center justify-between gap-4 px-5 py-4 rounded-xl border transition-all duration-200 cursor-pointer {fitsNow
-                    ? 'border-white/10 bg-white/5 hover:border-exo-yellow/50 hover:bg-exo-yellow/5'
-                    : 'border-white/10 bg-white/[0.02] hover:border-white/20 opacity-60'}"
+            {#if onboardingRecommendedModel}
+              {@const model = onboardingRecommendedModel}
+              <button
+                type="button"
+                onclick={() => onboardingLaunchModel(model.id)}
+                title={model.id}
+                class="group w-full flex items-center justify-between gap-4 px-5 py-4 rounded-xl border border-exo-yellow/40 bg-exo-yellow/5 hover:border-exo-yellow/70 hover:bg-exo-yellow/10 transition-all duration-200 cursor-pointer text-left"
+              >
+                <div class="flex flex-col items-start gap-1 min-w-0">
+                  <div class="flex items-center gap-2 min-w-0">
+                    <span
+                      class="text-base font-sans font-medium text-white truncate"
+                      >{getModelDisplayName(model.id)}</span
+                    >
+                    <span
+                      class="flex-shrink-0 text-[10px] font-sans font-semibold px-2 py-0.5 rounded-full bg-exo-yellow text-exo-black"
+                      >Recommended</span
+                    >
+                  </div>
+                  <span class="text-xs font-sans text-white/50"
+                    >Quick to download, good for everyday chat</span
+                  >
+                  <span
+                    class="text-xs font-mono text-white/40"
+                    title="Download times are estimated for a 100 Mbit/s connection"
+                    >{describeOnboardingDownload(model)}</span
+                  >
+                </div>
+                <span
+                  class="flex-shrink-0 px-5 py-2 rounded-full bg-exo-yellow text-exo-black text-sm font-sans font-semibold group-hover:brightness-110"
+                  >Start</span
                 >
-                  <div class="flex flex-col items-start gap-1 min-w-0">
-                    <div class="flex items-center gap-2">
-                      <span
-                        class="text-sm font-sans font-medium text-white truncate"
-                        >{model.name || model.id}</span
-                      >
-                      {#each tags as tag}
-                        <span
-                          class="text-[10px] font-sans font-medium px-1.5 py-0.5 rounded-full bg-exo-yellow/10 text-exo-yellow/80"
-                          >{tag}</span
+              </button>
+            {/if}
+            {#if onboardingOtherModels.length > 0}
+              <p class="w-full text-xs font-sans text-white/40 mt-8 mb-3">
+                Bigger models
+              </p>
+              <div class="w-full space-y-2">
+                {#each onboardingOtherModels as model}
+                  <button
+                    type="button"
+                    onclick={() => onboardingLaunchModel(model.id)}
+                    title={model.id}
+                    class="w-full flex items-center justify-between gap-4 px-4 py-3 rounded-lg border border-white/10 bg-white/[0.03] hover:border-exo-yellow/50 hover:bg-exo-yellow/5 transition-all duration-200 cursor-pointer text-left"
+                  >
+                    <span
+                      class="min-w-0 truncate text-sm font-sans text-white/80"
+                    >
+                      {getModelDisplayName(model.id)}
+                      {#if model.quantization}
+                        <span class="text-white/40">· {model.quantization}</span
                         >
-                      {/each}
-                    </div>
-                    <span class="text-xs font-mono text-white/40 truncate"
-                      >{model.id}</span
+                      {/if}
+                    </span>
+                    <span
+                      class="flex-shrink-0 text-xs font-mono text-white/40"
+                      title="Download times are estimated for a 100 Mbit/s connection"
+                      >{describeOnboardingDownload(model)}</span
                     >
-                  </div>
-                  <div class="flex items-center gap-3 flex-shrink-0">
-                    <span class="text-xs font-mono text-white/50"
-                      >{sizeGB >= 1 ? sizeGB.toFixed(0) : sizeGB.toFixed(1)} GB</span
-                    >
-                    <svg
-                      class="w-4 h-4 text-white/40"
-                      fill="none"
-                      viewBox="0 0 24 24"
-                      stroke="currentColor"
-                      stroke-width="2"
-                    >
-                      <path
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        d="M9 5l7 7-7 7"
-                      />
-                    </svg>
-                  </div>
-                </button>
-              {/each}
-            </div>
+                  </button>
+                {/each}
+              </div>
+            {/if}
           {/if}
 
           <button
@@ -5327,64 +6066,47 @@
               modelPickerContext = "dashboard";
               isModelPickerOpen = true;
             }}
-            class="text-sm font-sans text-white/40 hover:text-exo-yellow transition-colors cursor-pointer underline underline-offset-4 decoration-white/20 hover:decoration-exo-yellow/50"
+            class="mt-6 text-sm font-sans text-white/40 hover:text-exo-yellow transition-colors cursor-pointer underline underline-offset-4 decoration-white/20 hover:decoration-exo-yellow/50"
           >
-            Browse all models
+            More models…
           </button>
+          <p class="mt-8 text-xs font-sans text-white/30 text-center">
+            Want bigger models? Add another {localDeviceIsMac
+              ? "Mac"
+              : "device"}, and EXO combines their memory.
+          </p>
         </div>
       {:else if onboardingStep === 7}
-        <!-- Step 7: Downloading -->
+        <!-- Getting the model ready: its download and loading, as one step -->
         <div
-          class="text-center max-w-lg px-8"
+          class="text-center w-full max-w-lg px-8"
           style="opacity: 0; animation: onb-fade-in 0.5s ease forwards;"
         >
-          <div class="mb-8">
-            <h1
-              class="text-xl font-sans font-light text-white/90 mb-2 tracking-wide"
-            >
-              {onboardingDownloadProgress ? "Downloading" : "Starting"}
-            </h1>
-            {#if onboardingModelId}
-              <p class="text-sm text-white/40 font-sans">
-                {onboardingModelId.split("/").pop() ?? onboardingModelId}
-              </p>
-            {/if}
-          </div>
+          <h1
+            class="text-xl font-sans font-light text-white/90 mb-8 tracking-wide"
+          >
+            Getting {onboardingModelId
+              ? getModelDisplayName(onboardingModelId)
+              : "your model"} ready
+          </h1>
 
-          {#if onboardingDownloadProgress}
-            <div class="w-full max-w-md mx-auto space-y-4">
-              <div
-                class="relative h-2 bg-white/10 rounded-full overflow-hidden"
-              >
+          <div class="w-full max-w-md mx-auto space-y-3">
+            <div class="relative h-2 bg-white/10 rounded-full overflow-hidden">
+              {#if onboardingReadiness.percentage !== null}
                 <div
                   class="absolute inset-y-0 left-0 bg-gradient-to-r from-exo-yellow to-exo-yellow-darker rounded-full transition-all duration-500"
-                  style="width: {onboardingDownloadProgress.percentage}%"
+                  style="width: {onboardingReadiness.percentage}%"
                 ></div>
-              </div>
-              <div class="flex justify-between text-xs font-mono text-white/50">
-                <span>{onboardingDownloadProgress.percentage.toFixed(1)}%</span>
-                <span
-                  >{formatBytes(onboardingDownloadProgress.downloadedBytes)} /
-                  {formatBytes(onboardingDownloadProgress.totalBytes)}</span
-                >
-              </div>
-              <div class="flex justify-between text-xs font-mono text-white/40">
-                <span>{formatSpeed(onboardingDownloadProgress.speed)}</span>
-                <span>ETA: {formatEta(onboardingDownloadProgress.etaMs)}</span>
-              </div>
-            </div>
-          {:else}
-            <div class="w-full max-w-md mx-auto">
-              <div
-                class="relative h-2 bg-white/10 rounded-full overflow-hidden"
-              >
+              {:else}
                 <div
                   class="absolute inset-y-0 left-0 w-1/3 bg-gradient-to-r from-exo-yellow to-exo-yellow-darker rounded-full animate-pulse"
                 ></div>
-              </div>
-              <p class="text-xs font-mono text-white/40 mt-4">Preparing…</p>
+              {/if}
             </div>
-          {/if}
+            <p class="text-xs font-mono text-white/50 text-left" role="status">
+              {onboardingReadiness.status}
+            </p>
+          </div>
 
           {#if onboardingRetryNote}
             <p class="text-xs font-mono text-yellow-400/80 mt-6">
@@ -5393,75 +6115,16 @@
           {/if}
 
           <p class="text-xs font-sans text-white/40 mt-8">
-            This may take a few minutes depending on your connection.
+            You can chat as soon as it has downloaded and loaded into memory.
           </p>
-        </div>
-      {:else if onboardingStep === 8}
-        <!-- Step 8: Loading into memory -->
-        <div
-          class="text-center max-w-lg px-8"
-          style="opacity: 0; animation: onb-fade-in 0.5s ease forwards;"
-        >
-          <div class="mb-6">
-            <h1
-              class="text-xl font-sans font-light text-white/90 mb-2 tracking-wide"
-            >
-              Loading into memory
-            </h1>
-            {#if onboardingModelId}
-              <p class="text-sm text-white/40 font-sans">
-                {onboardingModelId.split("/").pop() ?? onboardingModelId}
-              </p>
-            {/if}
-          </div>
 
-          <!-- Device icon -->
-          <div class="flex justify-center mb-6">
-            <svg
-              viewBox="0 0 200 200"
-              class="w-32 h-32"
-              xmlns="http://www.w3.org/2000/svg"
-            >
-              <DeviceIcon
-                deviceType={userDeviceInfo.deviceType}
-                cx={100}
-                cy={100}
-                size={80}
-                ramPercent={60}
-                uid="onb-loading"
-              />
-            </svg>
-          </div>
-
-          {#if onboardingLoadProgress}
-            <div class="w-full max-w-xs mx-auto space-y-3">
-              <div
-                class="relative h-2 bg-white/10 rounded-full overflow-hidden"
-              >
-                <div
-                  class="absolute inset-y-0 left-0 bg-gradient-to-r from-exo-yellow to-exo-yellow-darker rounded-full transition-all duration-500"
-                  style="width: {onboardingLoadProgress.percentage}%"
-                ></div>
-              </div>
-              <p class="text-xs text-white/40 font-mono text-center">
-                {onboardingLoadProgress.layersLoaded} / {onboardingLoadProgress.totalLayers}
-                layers loaded
-              </p>
-            </div>
-          {:else}
-            <div class="flex justify-center mb-4">
-              <div
-                class="w-8 h-8 border-2 border-exo-yellow/15 border-t-exo-yellow/70 rounded-full animate-spin"
-              ></div>
-            </div>
-            <p class="text-sm text-white/30 font-sans">Loading...</p>
-          {/if}
-
-          {#if onboardingRetryNote}
-            <p class="text-xs font-mono text-yellow-400/80 mt-6">
-              {onboardingRetryNote}
-            </p>
-          {/if}
+          <button
+            type="button"
+            onclick={pickDifferentOnboardingModel}
+            class="mt-8 px-5 py-2 rounded-full border border-white/20 text-sm font-sans text-white/70 hover:text-white hover:border-white/40 transition-colors cursor-pointer"
+          >
+            Pick a different model
+          </button>
         </div>
       {:else if onboardingStep === 9}
         <!-- Step 9: Ready — centered input with suggestion chips -->
@@ -5472,14 +6135,14 @@
         >
           <img
             src="/exo-logo.png"
-            alt="exo"
+            alt="EXO"
             class="w-28 mb-6"
             style="opacity: 0.8;"
           />
 
           {#if onboardingModelId}
             <p class="text-sm text-white/40 font-mono mb-6">
-              {onboardingModelId.split("/").pop() ?? onboardingModelId}
+              {getModelDisplayName(onboardingModelId)}
             </p>
           {/if}
 
@@ -5514,48 +6177,73 @@
         </div>
       {/if}
 
-      <!-- Replay / Skip — visible on all onboarding steps -->
-      <div class="absolute bottom-8 flex items-center gap-6">
-        <button
-          type="button"
-          onclick={() => {
-            onboardingStep = 0;
-            setTimeout(() => {
-              onboardingStep = 1;
-            }, 50);
-          }}
-          class="flex items-center gap-1.5 text-xs font-sans text-white/50 hover:text-white/80 transition-colors duration-300 cursor-pointer"
-        >
-          <svg
-            width="12"
-            height="12"
-            viewBox="0 0 16 16"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <path d="M2.5 2v5h5" />
-            <path d="M2.5 7a6.5 6.5 0 1 1 1.4-2.8" />
-          </svg>
-          Replay
-        </button>
-        <button
-          type="button"
-          onclick={completeOnboarding}
-          class="flex items-center gap-1.5 text-xs font-sans text-white/50 hover:text-white/80 transition-colors duration-300 cursor-pointer"
-        >
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
-            <path d="M3 2.5v11L9 8 3 2.5z" />
-            <rect x="10.5" y="2.5" width="2.5" height="11" rx="0.5" />
-          </svg>
-          Skip
-        </button>
-      </div>
+      <!-- Secondary actions: "How EXO works" and Skip, or Back from the story -->
+      {#if explainerStep >= 1 || onboardingStep > 0}
+        <div class="absolute bottom-8 flex items-center gap-6">
+          {#if explainerStep >= 1}
+            <button
+              type="button"
+              onclick={closeExplainer}
+              class="flex items-center gap-1.5 text-xs font-sans text-white/50 hover:text-white/80 transition-colors duration-300 cursor-pointer"
+            >
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M10 3L5 8l5 5" />
+              </svg>
+              Back
+            </button>
+          {:else}
+            {#if onboardingStep === 6 || onboardingStep === 7}
+              <button
+                type="button"
+                onclick={openExplainer}
+                class="flex items-center gap-1.5 text-xs font-sans text-white/50 hover:text-white/80 transition-colors duration-300 cursor-pointer"
+              >
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d={infoIconPath} />
+                </svg>
+                How EXO works
+              </button>
+            {/if}
+            <button
+              type="button"
+              onclick={completeOnboarding}
+              class="flex items-center gap-1.5 text-xs font-sans text-white/50 hover:text-white/80 transition-colors duration-300 cursor-pointer"
+            >
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 16 16"
+                fill="currentColor"
+              >
+                <path d="M3 2.5v11L9 8 3 2.5z" />
+                <rect x="10.5" y="2.5" width="2.5" height="11" rx="0.5" />
+              </svg>
+              {onboardingStep === 6 ? "Skip for now" : "Skip"}
+            </button>
+          {/if}
+        </div>
+      {/if}
     </div>
 
-    <!-- Model Picker Modal (available during onboarding step 4) -->
+    <!-- Model Picker Modal ("More models…" on the model list) -->
     {#if onboardingStep === 6}
       <ModelPickerModal
         isOpen={isModelPickerOpen}
@@ -5573,6 +6261,7 @@
           const model = models.find((m) => m.id === modelId);
           return model ? getModelMemoryFitStatus(model) : "too_large";
         }}
+        {getModelFitNote}
         onSelect={(modelId) => {
           isModelPickerOpen = false;
           onboardingLaunchModel(modelId);
@@ -5634,9 +6323,7 @@
             class="px-3 py-1.5 text-xs text-exo-yellow border border-exo-yellow/40 hover:bg-exo-yellow/10 rounded cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-exo-yellow"
           >
             Use {downloadChoicePrompt.alternativeName}
-            ({downloadChoicePrompt.alternativeRunning
-              ? "running"
-              : "downloaded"})
+            ({downloadChoicePrompt.alternativeRunning ? "ready" : "downloaded"})
           </button>
         {/if}
         <button
@@ -5835,9 +6522,9 @@
                 </svg>
                 <p class="flex-1 text-xs leading-relaxed text-white/60">
                   <span class="text-white/80">Only this device so far.</span>
-                  To add another, install exo on it and start it on the same network
+                  To add another, install EXO on it and start it on the same network
                   (or connect them with a Thunderbolt cable). Devices connect only
-                  when they run the same version of exo.
+                  when they run the same version of EXO.
                 </p>
                 <button
                   type="button"
@@ -5892,19 +6579,19 @@
           </div>
         </div>
 
-        <!-- Mobile Right Sidebar Drawer (Instances) -->
+        <!-- Mobile Right Sidebar Drawer (running models) -->
         {#if mobileRightOpen}
           <!-- Overlay backdrop -->
           <button
             type="button"
             class="fixed inset-0 bg-black/60 backdrop-blur-sm z-40 md:hidden"
             onclick={() => setMobileRightSidebarOpen(false)}
-            aria-label="Close instances panel"
+            aria-label="Close running models panel"
           ></button>
           <!-- Drawer panel -->
           <aside
             class="fixed right-0 top-0 bottom-0 w-80 bg-exo-dark-gray border-l border-exo-yellow/10 z-50 flex flex-col md:hidden overflow-y-auto"
-            aria-label="Instance controls mobile"
+            aria-label="Running models and start a model"
           >
             {@render rightSidebarContent()}
           </aside>
@@ -5913,24 +6600,24 @@
         <!-- Right Sidebar: Instance Controls (wider on welcome page for better visibility) - Desktop only -->
         <aside
           class="hidden md:flex w-80 border-l border-exo-yellow/10 bg-exo-dark-gray flex-col flex-shrink-0"
-          aria-label="Instance controls"
+          aria-label="Running models and start a model"
         >
           {@render rightSidebarContent()}
         </aside>
 
         {#snippet rightSidebarContent()}
           <!-- Running Instances Panel (only shown when instances exist) - Scrollable -->
-          {#if instanceCount > 0}
+          {#if instanceCount > 0 || pendingDeployments.length > 0}
             <div class="p-4 flex-shrink-0">
               <!-- Panel Header -->
               <div class="flex items-center gap-2 mb-4">
                 <div
-                  class="w-2 h-2 bg-exo-yellow rounded-full shadow-[0_0_8px_rgba(255,215,0,0.6)] animate-pulse"
+                  class="w-2 h-2 bg-exo-yellow rounded-full shadow-[0_0_8px_color-mix(in_srgb,var(--exo-yellow)_60%,transparent)] animate-pulse"
                 ></div>
                 <h3
                   class="text-xs text-exo-yellow font-mono tracking-[0.2em] uppercase"
                 >
-                  Instances
+                  Running models
                 </h3>
                 <div
                   class="flex-1 h-px bg-gradient-to-r from-exo-yellow/30 to-transparent"
@@ -5941,24 +6628,26 @@
                 bind:this={instancesContainerRef}
                 class="max-h-72 xl:max-h-96 space-y-3 overflow-y-auto overflow-x-hidden py-px"
               >
+                {@render deploymentCards()}
                 {#each Object.entries(instanceData) as [id, instance]}
                   {@const downloadInfo = getInstanceDownloadStatus(
                     id,
                     instance,
                   )}
-                  {@const statusText = downloadInfo.statusText}
+                  {@const healthNote = getInstanceHealthNote(
+                    instance,
+                    downloadInfo.statusText,
+                  )}
+                  {@const statusText =
+                    healthNote?.statusText ?? downloadInfo.statusText}
                   {@const statusLabel = getInstanceStatusLabel(statusText)}
-                  {@const isDownloading = downloadInfo.isDownloading}
-                  {@const isFailed = statusText === "FAILED"}
+                  {@const statusColors = STATUS_COLORS[statusLabel]}
                   {@const isLoading = statusText === "LOADING"}
                   {@const isWarmingUp = statusText === "WARMING UP"}
-                  {@const isReady =
-                    statusText === "READY" || statusText === "LOADED"}
-                  {@const isRunning = statusText === "RUNNING"}
                   <!-- Instance Card -->
                   {@const instanceModelId = getInstanceModelId(instance)}
                   {@const instanceModelName =
-                    instanceModelId.split("/").pop() || instanceModelId}
+                    getModelDisplayName(instanceModelId)}
                   {@const instanceInfo = getInstanceInfo(instance)}
                   {@const instanceConnections =
                     getInstanceConnections(instance)}
@@ -5993,78 +6682,36 @@
                   >
                     <!-- Corner accents -->
                     <div
-                      class="absolute -top-px -left-px w-2 h-2 border-l border-t {isDownloading
-                        ? 'border-blue-500/50'
-                        : isFailed
-                          ? 'border-red-500/50'
-                          : isLoading
-                            ? 'border-yellow-500/50'
-                            : isReady
-                              ? 'border-green-500/50'
-                              : 'border-teal-500/50'}"
+                      class="absolute -top-px -left-px w-2 h-2 border-l border-t {statusColors.corner}"
                     ></div>
                     <div
-                      class="absolute -top-px -right-px w-2 h-2 border-r border-t {isDownloading
-                        ? 'border-blue-500/50'
-                        : isFailed
-                          ? 'border-red-500/50'
-                          : isLoading
-                            ? 'border-yellow-500/50'
-                            : isReady
-                              ? 'border-green-500/50'
-                              : 'border-teal-500/50'}"
+                      class="absolute -top-px -right-px w-2 h-2 border-r border-t {statusColors.corner}"
                     ></div>
                     <div
-                      class="absolute -bottom-px -left-px w-2 h-2 border-l border-b {isDownloading
-                        ? 'border-blue-500/50'
-                        : isFailed
-                          ? 'border-red-500/50'
-                          : isLoading
-                            ? 'border-yellow-500/50'
-                            : isReady
-                              ? 'border-green-500/50'
-                              : 'border-teal-500/50'}"
+                      class="absolute -bottom-px -left-px w-2 h-2 border-l border-b {statusColors.corner}"
                     ></div>
                     <div
-                      class="absolute -bottom-px -right-px w-2 h-2 border-r border-b {isDownloading
-                        ? 'border-blue-500/50'
-                        : isFailed
-                          ? 'border-red-500/50'
-                          : isLoading
-                            ? 'border-yellow-500/50'
-                            : isReady
-                              ? 'border-green-500/50'
-                              : 'border-teal-500/50'}"
+                      class="absolute -bottom-px -right-px w-2 h-2 border-r border-b {statusColors.corner}"
                     ></div>
 
                     <div
-                      class="bg-exo-dark-gray/60 border border-l-2 transition-all duration-200 group-hover:bg-exo-dark-gray/80 {isDownloading
-                        ? 'border-blue-500/30 border-l-blue-400 group-hover:border-blue-500/50'
-                        : isFailed
-                          ? 'border-red-500/30 border-l-red-400 group-hover:border-red-500/50'
-                          : isLoading
-                            ? 'border-exo-yellow/30 border-l-yellow-400 group-hover:border-exo-yellow/50'
-                            : isReady
-                              ? 'border-green-500/30 border-l-green-400 group-hover:border-green-500/50'
-                              : 'border-teal-500/30 border-l-teal-400 group-hover:border-teal-500/50'} p-3"
+                      class="bg-exo-dark-gray/60 border border-l-2 transition-all duration-200 group-hover:bg-exo-dark-gray/80 {statusColors.card} p-3"
                     >
                       <div class="flex justify-between items-start mb-2 pl-2">
                         <div class="flex items-center gap-2 min-w-0">
                           <div
-                            class="w-1.5 h-1.5 flex-shrink-0 {isDownloading
-                              ? 'bg-blue-400 animate-pulse'
-                              : isFailed
-                                ? 'bg-red-400'
-                                : isLoading
-                                  ? 'bg-yellow-400 animate-pulse'
-                                  : isReady
-                                    ? 'bg-green-400'
-                                    : 'bg-teal-400'} rounded-full shadow-[0_0_6px_currentColor]"
+                            class="w-1.5 h-1.5 flex-shrink-0 {statusColors.dot} rounded-full shadow-[0_0_6px_currentColor]"
                           ></div>
                           <span
                             class="text-exo-yellow font-mono text-sm truncate"
                             title={instanceModelId}>{instanceModelName}</span
                           >
+                          {#if getModelQuantization(instanceModelId)}
+                            <span
+                              class="flex-shrink-0 text-white/40 font-mono text-[10px]"
+                              >{getModelQuantization(instanceModelId)}</span
+                            >
+                          {/if}
                         </div>
                         <button
                           title="Stop this model. Downloaded files are kept."
@@ -6081,25 +6728,22 @@
                       </div>
                       <div class="pl-2">
                         <div
-                          class="flex items-center gap-2 text-white/60 text-xs font-mono"
+                          class="flex flex-wrap items-center gap-x-2 gap-y-1 text-white/60 text-xs font-mono"
                         >
                           <span
                             >{instanceInfo.sharding} &middot; {instanceInfo.instanceType}</span
                           >
                           <span
-                            class="px-1.5 py-0.5 text-[10px] tracking-wider uppercase rounded transition-all duration-300 {isDownloading
-                              ? 'bg-blue-500/15 text-blue-400'
-                              : isFailed
-                                ? 'bg-red-500/15 text-red-400'
-                                : isLoading
-                                  ? 'bg-yellow-500/15 text-yellow-400'
-                                  : isReady
-                                    ? 'bg-green-500/15 text-green-400'
-                                    : 'bg-teal-500/15 text-teal-400'}"
+                            class="px-1.5 py-0.5 text-[10px] tracking-wider uppercase rounded transition-all duration-300 {statusColors.badge}"
                           >
                             {statusLabel}
                           </span>
                         </div>
+                        {#if runningNoteOf(instance)}
+                          <p class="mt-1 text-[11px] text-white/50 break-words">
+                            {runningNoteOf(instance)}
+                          </p>
+                        {/if}
                         {#if instanceModelId && instanceModelId !== "Unknown" && instanceModelId !== "Unknown Model"}
                           <a
                             class="inline-flex items-center gap-1 text-[11px] text-white/60 hover:text-exo-yellow transition-colors mt-1"
@@ -6186,20 +6830,25 @@
                               class="flex justify-between text-xs font-mono text-exo-light-gray"
                             >
                               <span
-                                >{formatSpeed(
-                                  downloadInfo.progress.speed,
+                                class={downloadInfo.progress.stalled
+                                  ? "text-orange-400"
+                                  : ""}
+                                >{downloadSpeedText(
+                                  downloadInfo.progress,
                                 )}</span
                               >
                               <span
-                                >ETA: {formatEta(
-                                  downloadInfo.progress.etaMs,
+                                >ETA: {downloadEtaText(
+                                  downloadInfo.progress,
                                 )}</span
                               >
-                              <span
-                                >{downloadInfo.progress
-                                  .completedFiles}/{downloadInfo.progress
-                                  .totalFiles} files</span
-                              >
+                              {#if !downloadInfo.progress.stalled}
+                                <span
+                                  >{downloadInfo.progress
+                                    .completedFiles}/{downloadInfo.progress
+                                    .totalFiles} files</span
+                                >
+                              {/if}
                             </div>
                           </div>
                           {#if downloadInfo.perNode.length > 0}
@@ -6272,10 +6921,11 @@
                                         )}</span
                                       >
                                       <span
-                                        >{formatSpeed(
-                                          nodeProg.progress?.speed ?? 0,
-                                        )} • ETA {formatEta(
-                                          nodeProg.progress?.etaMs ?? 0,
+                                        class={nodeProg.progress?.stalled
+                                          ? "text-orange-400"
+                                          : ""}
+                                        >{nodeDownloadText(
+                                          nodeProg.progress,
                                         )}</span
                                       >
                                     </div>
@@ -6352,24 +7002,21 @@
                           {/if}
                           <div class="mt-2 space-y-1">
                             <div
-                              class="text-xs text-blue-400 font-mono tracking-wider"
+                              class="text-xs text-blue-400 font-mono tracking-wider uppercase"
                             >
-                              DOWNLOADING
+                              Downloading
                             </div>
                             <p
                               class="text-[11px] text-white/50 leading-relaxed"
                             >
-                              Downloading model files. Model runs on your
-                              devices so needs to be downloaded before you can
-                              chat.
+                              EXO downloads the model to your devices before you
+                              can chat with it.
                             </p>
                           </div>
                         {:else}
                           <div class="mt-1 space-y-1">
                             <div
-                              class="text-xs {getStatusColor(
-                                downloadInfo.statusText,
-                              )} font-mono tracking-wider uppercase"
+                              class="text-xs {statusColors.text} font-mono tracking-wider uppercase"
                             >
                               {statusLabel}
                               {#if debugEnabled && statusText !== statusLabel.toUpperCase()}
@@ -6413,20 +7060,27 @@
                                 <p
                                   class="text-[11px] text-white/50 leading-relaxed"
                                 >
-                                  Loading model into memory...
+                                  Loading into memory…
                                 </p>
                               {/if}
                             {:else if isWarmingUp}
                               <p
                                 class="text-[11px] text-white/50 leading-relaxed"
                               >
-                                Warming up...
+                                Almost ready…
                               </p>
-                            {:else if isReady || isRunning}
+                            {:else if statusLabel === "Ready"}
                               <p
                                 class="text-[11px] text-green-400/70 leading-relaxed"
                               >
                                 Ready to chat!
+                              </p>
+                            {:else if healthNote}
+                              <p
+                                class="text-[11px] text-orange-300/80 leading-relaxed"
+                                data-testid="instance-health"
+                              >
+                                {healthNote.message}
                               </p>
                             {/if}
                           </div>
@@ -6457,7 +7111,7 @@
               <h3
                 class="text-xs text-exo-yellow font-mono tracking-[0.2em] uppercase"
               >
-                Load Model
+                Start a model
               </h3>
               <div
                 class="flex-1 h-px bg-gradient-to-r from-exo-yellow/30 to-transparent"
@@ -6490,7 +7144,11 @@
                         class="flex items-center gap-2 text-exo-light-gray truncate"
                       >
                         <span class="truncate"
-                          >{foundModel.name || foundModel.id}</span
+                          >{getModelDisplayName(
+                            foundModel.id,
+                          )}{foundModel.quantization
+                            ? ` · ${foundModel.quantization}`
+                            : ""}</span
                         >
                       </span>
                       <span class="text-white/50 text-xs flex-shrink-0"
@@ -6515,7 +7173,11 @@
                         class="flex items-center gap-2 text-exo-light-gray truncate"
                       >
                         <span class="truncate"
-                          >{runModel.name || runModel.id}</span
+                          >{getModelDisplayName(
+                            runModel.id,
+                          )}{runModel.quantization
+                            ? ` · ${runModel.quantization}`
+                            : ""}</span
                         >
                       </span>
                       <span class="text-white/50 text-xs flex-shrink-0"
@@ -6578,7 +7240,7 @@
                 {#if !showAdvancedOptions && customLaunchSettingsLabel}
                   <span
                     class="normal-case tracking-normal text-left text-exo-yellow/80 border border-exo-yellow/30 rounded px-1.5 py-0.5"
-                    title="Remembered launch settings"
+                    title="Your saved settings for starting a model"
                   >
                     {customLaunchSettingsLabel}
                   </span>
@@ -6587,10 +7249,10 @@
 
               {#if showAdvancedOptions}
                 <div class="mt-3 space-y-3 pl-1" in:fade={{ duration: 150 }}>
-                  <!-- Sharding Strategy -->
+                  <!-- Split by (sharding) -->
                   <div>
                     <div class="text-xs text-white/50 font-mono mb-2">
-                      Sharding Strategy:
+                      Split by:
                     </div>
                     <div class="flex gap-2">
                       <button
@@ -6642,12 +7304,12 @@
                     </div>
                   </div>
 
-                  <!-- Interconnect -->
+                  <!-- Connection (instance type) -->
                   <div>
                     <div class="text-xs text-white/50 font-mono mb-2">
-                      Interconnect:
+                      Connection:
                     </div>
-                    <div class="flex gap-2">
+                    <div class="flex flex-wrap gap-2 whitespace-nowrap">
                       <button
                         onclick={() => {
                           selectedInstanceType = "MlxRing";
@@ -6669,7 +7331,7 @@
                             ></span>
                           {/if}
                         </span>
-                        TCP/IP
+                        {RUNTIME_LABELS.MlxRing}
                       </button>
                       <button
                         onclick={() => {
@@ -6692,15 +7354,15 @@
                             ></span>
                           {/if}
                         </span>
-                        RDMA (Fast)
+                        {RUNTIME_LABELS.MlxJaccl}
                       </button>
                     </div>
                   </div>
 
-                  <!-- Minimum Devices -->
+                  <!-- Devices to use (minimum nodes) -->
                   <div>
                     <div class="text-xs text-white/50 font-mono mb-2">
-                      Minimum Devices:
+                      Devices to use:
                     </div>
                     <!-- Discrete slider track with drag support -->
                     <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -6737,7 +7399,7 @@
                         >
                           <span
                             class="rounded-full transition-all {isSelected
-                              ? 'w-6 h-6 bg-exo-yellow shadow-[0_0_10px_rgba(255,215,0,0.6)]'
+                              ? 'w-6 h-6 bg-exo-yellow shadow-[0_0_10px_color-mix(in_srgb,var(--exo-yellow)_60%,transparent)]'
                               : isValid
                                 ? 'w-4 h-4 bg-exo-light-gray/70 mt-1'
                                 : 'w-3 h-3 bg-exo-medium-gray/50 mt-1.5'}"
@@ -6868,8 +7530,7 @@
                 <!-- Model name -->
                 {#if pendingChatModelId}
                   <p class="text-sm text-white font-mono tracking-wide">
-                    {pendingChatModelId.split("/").pop()?.replace(/-/g, " ") ||
-                      pendingChatModelId}
+                    {getModelDisplayName(pendingChatModelId)}
                   </p>
                 {/if}
 
@@ -6881,7 +7542,7 @@
                     <p
                       class="text-xs text-exo-light-gray font-mono uppercase tracking-wider"
                     >
-                      Preparing to launch&hellip;
+                      Starting&hellip;
                     </p>
                   </div>
                 {:else if chatLaunchState === "downloading"}
@@ -6889,7 +7550,7 @@
                     <div
                       class="flex items-center justify-between text-xs font-mono"
                     >
-                      <span class="text-exo-yellow uppercase tracking-wider"
+                      <span class="text-blue-400 uppercase tracking-wider"
                         >Downloading</span
                       >
                       {#if chatLaunchDownload}
@@ -6902,7 +7563,7 @@
                       class="w-full h-2 bg-exo-dark-gray rounded-full overflow-hidden border border-exo-medium-gray/30"
                     >
                       <div
-                        class="h-full bg-gradient-to-r from-exo-yellow/80 to-exo-yellow rounded-full transition-all duration-300"
+                        class="h-full bg-gradient-to-r from-blue-500 to-blue-400 rounded-full transition-all duration-300"
                         style="width: {chatLaunchDownload?.percentage ?? 0}%"
                       ></div>
                     </div>
@@ -6916,11 +7577,15 @@
                           )}</span
                         >
                         <span>
-                          {#if chatLaunchDownload.speed > 0}
-                            {formatBytes(chatLaunchDownload.speed)}/s
-                          {/if}
-                          {#if chatLaunchDownload.etaMs > 0}
-                            &middot; {formatEta(chatLaunchDownload.etaMs)}
+                          {#if chatLaunchDownload.stalled}
+                            Stalled
+                          {:else}
+                            {#if chatLaunchDownload.speed > 0}
+                              {formatBytes(chatLaunchDownload.speed)}/s
+                            {/if}
+                            {#if chatLaunchDownload.etaMs > 0}
+                              &middot; {formatEta(chatLaunchDownload.etaMs)}
+                            {/if}
                           {/if}
                         </span>
                       </div>
@@ -6932,7 +7597,7 @@
                       class="flex items-center justify-between text-xs font-mono"
                     >
                       <span class="text-exo-yellow uppercase tracking-wider"
-                        >Loading model</span
+                        >Loading into memory</span
                       >
                       {#if chatLaunchLoadProgress}
                         <span class="text-exo-light-gray tabular-nums">
@@ -7073,7 +7738,7 @@
               class="flex-1 overflow-y-auto flex items-center justify-center px-8 py-6"
             >
               <ChatModelSelector
-                models={models.map((m) => ({
+                models={models.filter(canDownloadModel).map((m) => ({
                   id: m.id,
                   name: m.name ?? "",
                   base_model: m.base_model ?? "",
@@ -7134,9 +7799,16 @@
                   TOPOLOGY
                 </div>
                 <span class="text-xs text-white/70 tabular-nums"
-                  >{nodeCount} {nodeCount === 1 ? "NODE" : "NODES"}</span
+                  >{nodeCount} {nodeCount === 1 ? "DEVICE" : "DEVICES"}</span
                 >
               </div>
+              {#if notRespondingCount > 0}
+                <div
+                  class="-mt-2 mb-2 text-right text-[11px] text-orange-400 tabular-nums"
+                >
+                  {notRespondingCount} not responding
+                </div>
+              {/if}
 
               <div
                 class="relative aspect-square bg-exo-dark-gray rounded-lg overflow-hidden pointer-events-none"
@@ -7151,17 +7823,17 @@
             </button>
 
             <!-- Instances Section (only shown when instances exist) -->
-            {#if instanceCount > 0}
+            {#if instanceCount > 0 || pendingDeployments.length > 0}
               <div class="p-4 flex-1">
                 <!-- Panel Header -->
                 <div class="flex items-center gap-2 mb-4">
                   <div
-                    class="w-2 h-2 bg-exo-yellow rounded-full shadow-[0_0_8px_rgba(255,215,0,0.6)] animate-pulse"
+                    class="w-2 h-2 bg-exo-yellow rounded-full shadow-[0_0_8px_color-mix(in_srgb,var(--exo-yellow)_60%,transparent)] animate-pulse"
                   ></div>
                   <h3
                     class="text-xs text-exo-yellow font-mono tracking-[0.2em] uppercase"
                   >
-                    Instances
+                    Running models
                   </h3>
                   <div
                     class="flex-1 h-px bg-gradient-to-r from-exo-yellow/30 to-transparent"
@@ -7170,24 +7842,26 @@
                 <div
                   class="space-y-3 max-h-72 xl:max-h-96 overflow-y-auto overflow-x-hidden py-px pr-1"
                 >
+                  {@render deploymentCards()}
                   {#each Object.entries(instanceData) as [id, instance]}
                     {@const downloadInfo = getInstanceDownloadStatus(
                       id,
                       instance,
                     )}
-                    {@const statusText = downloadInfo.statusText}
+                    {@const healthNote = getInstanceHealthNote(
+                      instance,
+                      downloadInfo.statusText,
+                    )}
+                    {@const statusText =
+                      healthNote?.statusText ?? downloadInfo.statusText}
                     {@const statusLabel = getInstanceStatusLabel(statusText)}
-                    {@const isDownloading = downloadInfo.isDownloading}
-                    {@const isFailed = statusText === "FAILED"}
+                    {@const statusColors = STATUS_COLORS[statusLabel]}
                     {@const isLoading = statusText === "LOADING"}
                     {@const isWarmingUp = statusText === "WARMING UP"}
-                    {@const isReady =
-                      statusText === "READY" || statusText === "LOADED"}
-                    {@const isRunning = statusText === "RUNNING"}
                     <!-- Instance Card -->
                     {@const instanceModelId = getInstanceModelId(instance)}
                     {@const instanceModelName =
-                      instanceModelId.split("/").pop() || instanceModelId}
+                      getModelDisplayName(instanceModelId)}
                     {@const instanceInfo = getInstanceInfo(instance)}
                     {@const instanceConnections =
                       getInstanceConnections(instance)}
@@ -7221,78 +7895,36 @@
                     >
                       <!-- Corner accents -->
                       <div
-                        class="absolute -top-px -left-px w-2 h-2 border-l border-t {isDownloading
-                          ? 'border-blue-500/50'
-                          : isFailed
-                            ? 'border-red-500/50'
-                            : isLoading
-                              ? 'border-yellow-500/50'
-                              : isReady
-                                ? 'border-green-500/50'
-                                : 'border-teal-500/50'}"
+                        class="absolute -top-px -left-px w-2 h-2 border-l border-t {statusColors.corner}"
                       ></div>
                       <div
-                        class="absolute -top-px -right-px w-2 h-2 border-r border-t {isDownloading
-                          ? 'border-blue-500/50'
-                          : isFailed
-                            ? 'border-red-500/50'
-                            : isLoading
-                              ? 'border-yellow-500/50'
-                              : isReady
-                                ? 'border-green-500/50'
-                                : 'border-teal-500/50'}"
+                        class="absolute -top-px -right-px w-2 h-2 border-r border-t {statusColors.corner}"
                       ></div>
                       <div
-                        class="absolute -bottom-px -left-px w-2 h-2 border-l border-b {isDownloading
-                          ? 'border-blue-500/50'
-                          : isFailed
-                            ? 'border-red-500/50'
-                            : isLoading
-                              ? 'border-yellow-500/50'
-                              : isReady
-                                ? 'border-green-500/50'
-                                : 'border-teal-500/50'}"
+                        class="absolute -bottom-px -left-px w-2 h-2 border-l border-b {statusColors.corner}"
                       ></div>
                       <div
-                        class="absolute -bottom-px -right-px w-2 h-2 border-r border-b {isDownloading
-                          ? 'border-blue-500/50'
-                          : isFailed
-                            ? 'border-red-500/50'
-                            : isLoading
-                              ? 'border-yellow-500/50'
-                              : isReady
-                                ? 'border-green-500/50'
-                                : 'border-teal-500/50'}"
+                        class="absolute -bottom-px -right-px w-2 h-2 border-r border-b {statusColors.corner}"
                       ></div>
 
                       <div
-                        class="bg-exo-dark-gray/60 border border-l-2 {isDownloading
-                          ? 'border-blue-500/30 border-l-blue-400'
-                          : isFailed
-                            ? 'border-red-500/30 border-l-red-400'
-                            : isLoading
-                              ? 'border-exo-yellow/30 border-l-yellow-400'
-                              : isReady
-                                ? 'border-green-500/30 border-l-green-400'
-                                : 'border-teal-500/30 border-l-teal-400'} p-3"
+                        class="bg-exo-dark-gray/60 border border-l-2 {statusColors.card} p-3"
                       >
                         <div class="flex justify-between items-start mb-2 pl-2">
                           <div class="flex items-center gap-2 min-w-0">
                             <div
-                              class="w-1.5 h-1.5 flex-shrink-0 {isDownloading
-                                ? 'bg-blue-400 animate-pulse'
-                                : isFailed
-                                  ? 'bg-red-400'
-                                  : isLoading
-                                    ? 'bg-yellow-400 animate-pulse'
-                                    : isReady
-                                      ? 'bg-green-400'
-                                      : 'bg-teal-400'} rounded-full shadow-[0_0_6px_currentColor]"
+                              class="w-1.5 h-1.5 flex-shrink-0 {statusColors.dot} rounded-full shadow-[0_0_6px_currentColor]"
                             ></div>
                             <span
                               class="text-exo-yellow font-mono text-sm truncate"
                               title={instanceModelId}>{instanceModelName}</span
                             >
+                            {#if getModelQuantization(instanceModelId)}
+                              <span
+                                class="flex-shrink-0 text-white/40 font-mono text-[10px]"
+                                >{getModelQuantization(instanceModelId)}</span
+                              >
+                            {/if}
                           </div>
                           <button
                             title="Stop this model. Downloaded files are kept."
@@ -7309,25 +7941,24 @@
                         </div>
                         <div class="pl-2">
                           <div
-                            class="flex items-center gap-2 text-white/60 text-xs font-mono"
+                            class="flex flex-wrap items-center gap-x-2 gap-y-1 text-white/60 text-xs font-mono"
                           >
                             <span
                               >{instanceInfo.sharding} &middot; {instanceInfo.instanceType}</span
                             >
                             <span
-                              class="px-1.5 py-0.5 text-[10px] tracking-wider uppercase rounded transition-all duration-300 {isDownloading
-                                ? 'bg-blue-500/15 text-blue-400'
-                                : isFailed
-                                  ? 'bg-red-500/15 text-red-400'
-                                  : isLoading
-                                    ? 'bg-yellow-500/15 text-yellow-400'
-                                    : isReady
-                                      ? 'bg-green-500/15 text-green-400'
-                                      : 'bg-teal-500/15 text-teal-400'}"
+                              class="px-1.5 py-0.5 text-[10px] tracking-wider uppercase rounded transition-all duration-300 {statusColors.badge}"
                             >
                               {statusLabel}
                             </span>
                           </div>
+                          {#if runningNoteOf(instance)}
+                            <p
+                              class="mt-1 text-[11px] text-white/50 break-words"
+                            >
+                              {runningNoteOf(instance)}
+                            </p>
+                          {/if}
                           {#if instanceModelId && instanceModelId !== "Unknown" && instanceModelId !== "Unknown Model"}
                             <a
                               class="inline-flex items-center gap-1 text-[11px] text-white/60 hover:text-exo-yellow transition-colors mt-1"
@@ -7418,20 +8049,25 @@
                                 class="flex justify-between text-xs font-mono text-exo-light-gray"
                               >
                                 <span
-                                  >{formatSpeed(
-                                    downloadInfo.progress.speed,
+                                  class={downloadInfo.progress.stalled
+                                    ? "text-orange-400"
+                                    : ""}
+                                  >{downloadSpeedText(
+                                    downloadInfo.progress,
                                   )}</span
                                 >
                                 <span
-                                  >ETA: {formatEta(
-                                    downloadInfo.progress.etaMs,
+                                  >ETA: {downloadEtaText(
+                                    downloadInfo.progress,
                                   )}</span
                                 >
-                                <span
-                                  >{downloadInfo.progress
-                                    .completedFiles}/{downloadInfo.progress
-                                    .totalFiles} files</span
-                                >
+                                {#if !downloadInfo.progress.stalled}
+                                  <span
+                                    >{downloadInfo.progress
+                                      .completedFiles}/{downloadInfo.progress
+                                      .totalFiles} files</span
+                                  >
+                                {/if}
                               </div>
                             </div>
                             {#if downloadInfo.perNode.length > 0}
@@ -7507,10 +8143,11 @@
                                           )}</span
                                         >
                                         <span
-                                          >{formatSpeed(
-                                            nodeProg.progress?.speed ?? 0,
-                                          )} • ETA {formatEta(
-                                            nodeProg.progress?.etaMs ?? 0,
+                                          class={nodeProg.progress?.stalled
+                                            ? "text-orange-400"
+                                            : ""}
+                                          >{nodeDownloadText(
+                                            nodeProg.progress,
                                           )}</span
                                         >
                                       </div>
@@ -7588,24 +8225,21 @@
                             {/if}
                             <div class="mt-2 space-y-1">
                               <div
-                                class="text-xs text-blue-400 font-mono tracking-wider"
+                                class="text-xs text-blue-400 font-mono tracking-wider uppercase"
                               >
-                                DOWNLOADING
+                                Downloading
                               </div>
                               <p
                                 class="text-[11px] text-white/50 leading-relaxed"
                               >
-                                Downloading model files. Model runs on your
-                                devices so needs to be downloaded before you can
-                                chat.
+                                EXO downloads the model to your devices before
+                                you can chat with it.
                               </p>
                             </div>
                           {:else}
                             <div class="mt-1 space-y-1">
                               <div
-                                class="text-xs {getStatusColor(
-                                  downloadInfo.statusText,
-                                )} font-mono tracking-wider uppercase"
+                                class="text-xs {statusColors.text} font-mono tracking-wider uppercase"
                               >
                                 {statusLabel}
                                 {#if debugEnabled && statusText !== statusLabel.toUpperCase()}
@@ -7650,20 +8284,27 @@
                                   <p
                                     class="text-[11px] text-white/50 leading-relaxed"
                                   >
-                                    Loading model into memory...
+                                    Loading into memory…
                                   </p>
                                 {/if}
                               {:else if isWarmingUp}
                                 <p
                                   class="text-[11px] text-white/50 leading-relaxed"
                                 >
-                                  Warming up...
+                                  Almost ready…
                                 </p>
-                              {:else if isReady || isRunning}
+                              {:else if statusLabel === "Ready"}
                                 <p
                                   class="text-[11px] text-green-400/70 leading-relaxed"
                                 >
                                   Ready to chat!
+                                </p>
+                              {:else if healthNote}
+                                <p
+                                  class="text-[11px] text-orange-300/80 leading-relaxed"
+                                  data-testid="instance-health"
+                                >
+                                  {healthNote.message}
                                 </p>
                               {/if}
                             </div>
@@ -7709,6 +8350,7 @@
       const model = models.find((m) => m.id === modelId);
       return model ? getModelMemoryFitStatus(model) : "too_large";
     }}
+    {getModelFitNote}
     onSelect={(modelId) => {
       if (modelPickerContext === "chat") {
         handleChatPickerSelect(modelId);

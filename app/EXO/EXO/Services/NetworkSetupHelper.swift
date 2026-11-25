@@ -96,45 +96,97 @@ enum NetworkSetupHelper {
         } || true
         """
 
-    /// Prompts user and installs the LaunchDaemon if not already installed.
-    /// Shows an alert explaining what will be installed before requesting admin privileges.
-    static func promptAndInstallIfNeeded() {
-        // Use .utility priority to match NSAppleScript's internal QoS and avoid priority inversion
-        Task.detached(priority: .utility) {
-            // If already correctly installed, skip
-            if daemonAlreadyInstalled() {
-                return
-            }
+    /// Whether this Mac has EXO's Thunderbolt networking service, and whether
+    /// it is the current version.
+    enum SetupState: Equatable {
+        case notInstalled
+        /// Installed by an older EXO. It keeps working, but should be
+        /// replaced.
+        case outdated
+        case current
+    }
 
-            let isUpdate = hasInstalledComponents()
+    /// Reads the installed service's files: cheap enough to check when a menu
+    /// opens.
+    static var setupState: SetupState {
+        if daemonAlreadyInstalled() { return .current }
+        return hasInstalledComponents() ? .outdated : .notInstalled
+    }
 
-            // Show alert on main thread
-            let shouldInstall = await MainActor.run {
-                let alert = NSAlert()
-                alert.messageText = "EXO Network Configuration"
-                alert.informativeText =
-                    isUpdate
-                    ? "EXO needs to update its system service for local networking. It keeps Thunderbolt Bridge disabled as before, and now removes itself if EXO is deleted.\n\nYou will be prompted for your password."
-                    : "EXO needs to install a system service to configure local networking. This will disable Thunderbolt Bridge (preventing packet storms) and install a Network Location.\n\nYou will be prompted for your password."
-                alert.alertStyle = .informational
-                alert.addButton(withTitle: "Install")
-                alert.addButton(withTitle: "Not Now")
-                return alert.runModalInFront() == .alertFirstButtonReturn
-            }
+    /// Whether the service is missing or out of date. It only matters for
+    /// Macs connected to each other by Thunderbolt, so it is offered in that
+    /// context (or from Settings), never when the app starts.
+    static var needsSetup: Bool {
+        setupState != .current
+    }
 
-            guard shouldInstall else {
-                logger.info("User deferred network setup daemon installation")
-                return
-            }
+    static let setupDeclinedKey = "EXONetworkSetupDeclined"
 
+    /// Whether the user chose Not Now when the service was offered. The app
+    /// then stops offering it on its own; Settings still can.
+    static func setupWasDeclined(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: setupDeclinedKey)
+    }
+
+    static func recordSetupDeclined(_ declined: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(declined, forKey: setupDeclinedKey)
+    }
+
+    enum SetupOutcome: Equatable {
+        case installed
+        /// The user cancelled the administrator password prompt.
+        case cancelled
+    }
+
+    /// Installs (or updates) the service; macOS asks for an administrator
+    /// password. Throws if the installer itself fails.
+    static func setUp() async throws -> SetupOutcome {
+        // NSAppleScript's administrator prompt blocks, and its script runs at
+        // .utility; matching that avoids a priority inversion.
+        try await Task.detached(priority: .utility) {
             do {
                 try installLaunchDaemon()
                 logger.info("Network setup launch daemon installed and started")
-            } catch {
-                logger.error(
-                    "Network setup launch daemon failed: \(error.localizedDescription, privacy: .public)"
-                )
+                return SetupOutcome.installed
+            } catch NetworkSetupError.cancelled {
+                logger.info("Network setup cancelled at the password prompt")
+                return SetupOutcome.cancelled
             }
+        }.value
+    }
+
+    /// Says what setting up Thunderbolt networking changes, then sets it up
+    /// if the user agrees. "Not Now" is remembered. A cancelled password
+    /// prompt does nothing; a real failure is shown.
+    @MainActor
+    static func offerSetUp() async {
+        let isUpdate = setupState == .outdated
+        let alert = NSAlert()
+        alert.messageText =
+            isUpdate ? "Update Thunderbolt Networking?" : "Set Up Thunderbolt Networking?"
+        alert.informativeText =
+            isUpdate
+            ? "EXO's network service needs an update. It keeps Thunderbolt Bridge off as before, and now removes itself if EXO is deleted. You'll be asked for an administrator password."
+            : "Macs connected by Thunderbolt can then talk to each other directly. EXO installs a small system service that turns off Thunderbolt Bridge, gives each Thunderbolt port its own connection, and keeps this Mac on a network location named “exo”. You'll be asked for an administrator password."
+        alert.addButton(withTitle: isUpdate ? "Update" : "Set Up")
+        alert.addButton(withTitle: "Not Now")
+        guard alert.runModalInFront() == .alertFirstButtonReturn else {
+            recordSetupDeclined(true)
+            return
+        }
+        recordSetupDeclined(false)
+        do {
+            _ = try await setUp()
+        } catch {
+            logger.error(
+                "Network setup launch daemon failed: \(error.localizedDescription, privacy: .public)"
+            )
+            let failure = NSAlert()
+            failure.messageText = "Couldn't Set Up Thunderbolt Networking"
+            failure.informativeText = error.localizedDescription
+            failure.alertStyle = .warning
+            failure.addButton(withTitle: "OK")
+            failure.runModalInFront()
         }
     }
 
@@ -305,7 +357,7 @@ enum NetworkSetupHelper {
             .joined(separator: "\n")
     }
 
-    private static func makeUninstallScript() -> String {
+    static func makeUninstallScript() -> String {
         """
         set -euo pipefail
 
@@ -338,42 +390,72 @@ enum NetworkSetupHelper {
           networksetup -deletelocation exo >/dev/null 2>&1 || true
         } || true
 
-        # Re-enable any Thunderbolt Bridge service if it exists
-        # We find it dynamically by looking for bridges containing Thunderbolt interfaces
-        find_and_enable_thunderbolt_bridge() {
-          # Get Thunderbolt interface devices from hardware ports
-          tb_devices=$(networksetup -listallhardwareports 2>/dev/null | awk '
-            /^Hardware Port:/ { port = tolower(substr($0, 16)) }
-            /^Device:/ { if (port ~ /thunderbolt/) print substr($0, 9) }
-          ') || true
-          [ -z "$tb_devices" ] && return 0
-
-          # For each bridge device, check if it contains Thunderbolt interfaces
-          for bridge in bridge0 bridge1 bridge2; do
-            members=$(ifconfig "$bridge" 2>/dev/null | awk '/member:/ {print $2}') || true
-            [ -z "$members" ] && continue
-
-            for tb_dev in $tb_devices; do
-              if echo "$members" | grep -qx "$tb_dev"; then
-                # Find the service name for this bridge device
-                service_name=$(networksetup -listnetworkserviceorder 2>/dev/null | awk -v dev="$bridge" '
-                  /^\\([0-9*]/ { gsub(/^\\([0-9*]+\\) /, ""); svc = $0 }
-                  /Device:/ && $0 ~ dev { print svc; exit }
-                ') || true
-                if [ -n "$service_name" ]; then
-                  networksetup -setnetworkserviceenabled "$service_name" on 2>/dev/null || true
-                  return 0
-                fi
-              fi
-            done
-          done
-          return 0
-        }
-        find_and_enable_thunderbolt_bridge || true
+        \(restoreThunderboltBridgeScript)
 
         echo "EXO network components removed successfully"
         """
     }
+
+    /// Puts Thunderbolt Bridge back once the Mac is on Automatic again; part
+    /// of the uninstall script. macOS bridges the Mac's Thunderbolt ports as
+    /// bridge0, and the setup script deletes that interface (not just the
+    /// service), so the "Thunderbolt Bridge" service is left with no
+    /// interface. This recreates the interface the way macOS defines it (the
+    /// Thunderbolt ports, with `__AUTO__ = thunderbolt-bridge`) and enables
+    /// the service. A failure here doesn't stop the rest of the uninstall.
+    static let restoreThunderboltBridgeScript = """
+        BRIDGE_DEVICE="bridge0"
+        NETWORK_PREFS="/Library/Preferences/SystemConfiguration/preferences.plist"
+
+        # The service in the current location that uses bridge0, found by
+        # device so a renamed or localised service is found too.
+        bridge_service() {
+          networksetup -listnetworkserviceorder 2>/dev/null | awk -v device="Device: $BRIDGE_DEVICE)" '
+            /^\\([0-9*]+\\) / { service = $0; sub(/^\\([0-9*]+\\) /, "", service) }
+            index($0, device) { print service; exit }
+          '
+        }
+
+        # The Mac's Thunderbolt ports (en2, en3, ...), not counting bridges.
+        thunderbolt_ports() {
+          networksetup -listallhardwareports 2>/dev/null | awk '
+            /^Hardware Port:/ { port = tolower(substr($0, 16)) }
+            /^Device:/ { device = substr($0, 9); if (port ~ /thunderbolt/ && device !~ /^bridge/) print device }
+          '
+        }
+
+        TB_BRIDGE_SERVICE="$(bridge_service)" || TB_BRIDGE_SERVICE=""
+        if [ -n "$TB_BRIDGE_SERVICE" ] &&
+          ! /usr/libexec/PlistBuddy -c "Print :VirtualNetworkInterfaces:Bridge:$BRIDGE_DEVICE" "$NETWORK_PREFS" >/dev/null 2>&1; then
+          TB_PORTS="$(thunderbolt_ports | tr '\\n' ' ')" || TB_PORTS=""
+          if [ -n "$(printf '%s' "$TB_PORTS" | tr -d ' ')" ]; then
+            # Leaving the exo location leaves the Thunderbolt ports down, and
+            # a port that is down can't join a bridge.
+            for port in $TB_PORTS; do
+              ifconfig "$port" up 2>/dev/null || true
+            done
+            scutil --prefs >/dev/null <<EOF_BRIDGE || true
+        d.init
+        d.add Interfaces * $TB_PORTS
+        set /VirtualNetworkInterfaces/Bridge/$BRIDGE_DEVICE
+        d.init
+        d.add __AUTO__ thunderbolt-bridge
+        set /VirtualNetworkInterfaces/Bridge/$BRIDGE_DEVICE/Options
+        commit
+        apply
+        quit
+        EOF_BRIDGE
+          fi
+        fi
+        # Disabled services are listed with a leading "*".
+        if [ -z "$TB_BRIDGE_SERVICE" ] &&
+          networksetup -listallnetworkservices 2>/dev/null | sed 's/^\\*//' | grep -x "Thunderbolt Bridge" >/dev/null; then
+          TB_BRIDGE_SERVICE="Thunderbolt Bridge"
+        fi
+        if [ -n "$TB_BRIDGE_SERVICE" ]; then
+          networksetup -setnetworkserviceenabled "$TB_BRIDGE_SERVICE" on 2>/dev/null || true
+        fi
+        """
 
     /// Direct install without GUI (requires root).
     /// Returns true on success, false on failure.
@@ -430,15 +512,19 @@ enum NetworkSetupHelper {
         }
     }
 
-    private static func runShellAsAdmin(_ script: String) throws {
+    /// AppleScript that runs `script` with `do shell script`, which hands it
+    /// to /bin/sh.
+    static func appleScriptSource(running script: String, asAdministrator: Bool) -> String {
         let escapedScript =
             script
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
+        return "do shell script \"\(escapedScript)\""
+            + (asAdministrator ? " with administrator privileges" : "")
+    }
 
-        let appleScriptSource = """
-            do shell script "\(escapedScript)" with administrator privileges
-            """
+    private static func runShellAsAdmin(_ script: String) throws {
+        let appleScriptSource = appleScriptSource(running: script, asAdministrator: true)
 
         guard let appleScript = NSAppleScript(source: appleScriptSource) else {
             throw NetworkSetupError.scriptCreationFailed
@@ -448,20 +534,37 @@ enum NetworkSetupHelper {
         appleScript.executeAndReturnError(&errorInfo)
 
         if let errorInfo {
-            let message = errorInfo[NSAppleScript.errorMessage] as? String ?? "Unknown error"
-            throw NetworkSetupError.executionFailed(message)
+            throw NetworkSetupError(
+                appleScriptErrorNumber: errorInfo[NSAppleScript.errorNumber] as? Int,
+                message: errorInfo[NSAppleScript.errorMessage] as? String)
         }
     }
 }
 
-enum NetworkSetupError: LocalizedError {
+enum NetworkSetupError: LocalizedError, Equatable {
     case scriptCreationFailed
+    /// The user cancelled the administrator password prompt. Not a failure:
+    /// callers should do nothing.
+    case cancelled
     case executionFailed(String)
+
+    /// AppleScript's "User canceled." (`userCanceledErr`).
+    static let userCancelledErrorNumber = -128
+
+    init(appleScriptErrorNumber: Int?, message: String?) {
+        if appleScriptErrorNumber == Self.userCancelledErrorNumber {
+            self = .cancelled
+        } else {
+            self = .executionFailed(message ?? "Unknown error")
+        }
+    }
 
     var errorDescription: String? {
         switch self {
         case .scriptCreationFailed:
             return "Failed to create AppleScript for network setup"
+        case .cancelled:
+            return "The administrator password prompt was cancelled."
         case .executionFailed(let message):
             return "Network setup script failed: \(message)"
         }

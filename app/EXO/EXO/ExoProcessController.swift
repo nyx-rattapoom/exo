@@ -4,14 +4,10 @@ import Foundation
 import os.log
 
 private let customNamespaceKey = "EXOCustomNamespace"
-private let hfTokenKey = "EXOHFToken"
 private let hfEndpointKey = "EXOHFEndpoint"
 private let enableImageModelsKey = "EXOEnableImageModels"
 private let offlineModeKey = "EXOOfflineMode"
-private let fastSynchEnabledKey = "EXOFastSynchEnabled"
 private let defaultModelsDirKey = "EXODefaultModelsDir"
-private let additionalModelsDirsKey = "EXOAdditionalModelsDirs"
-private let readOnlyModelsDirsKey = "EXOReadOnlyModelsDirs"
 private let customEnvironmentVariablesKey = "EXOCustomEnvironmentVariables"
 
 @MainActor
@@ -38,114 +34,129 @@ final class ExoProcessController: ObservableObject {
         }
     }
 
-    static let exoDirectoryURL: URL = {
+    nonisolated static let exoDirectoryURL: URL = {
         URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".exo")
     }()
 
     /// exo's stdout and stderr. Kept apart from exo's own log directory,
     /// ~/.exo/exo_log, which exo rotates and prunes itself.
-    static let logFile = ExoLogFile(url: exoDirectoryURL.appendingPathComponent("exo_app.log"))
+    nonisolated static let logFile = ExoLogFile(
+        url: exoDirectoryURL.appendingPathComponent("exo_app.log"))
 
     /// How often the log's size is checked while exo runs.
     private static let logRotationInterval: UInt64 = 30_000_000_000
 
     @Published private(set) var status: Status = .stopped
     @Published private(set) var lastError: String?
-    @Published private(set) var launchCountdownSeconds: Int?
-    @Published var customNamespace: String = {
-        return UserDefaults.standard.string(forKey: customNamespaceKey) ?? ""
-    }()
-    {
+    /// Whether the exo that failed had been running (answering) first: a
+    /// crash, rather than a failed start. Set before `status` changes.
+    private(set) var failedAfterRunning = false
+    /// Whether the current exo has answered since it was started.
+    private var hasAnsweredSinceLaunch = false
+    // MARK: Settings that exo reads when it starts
+
+    private let defaults: UserDefaults
+    /// Where the Hugging Face token is kept; see `HuggingFaceToken`.
+    private let tokenKeychain: KeychainPassword
+
+    @Published var customNamespace: String {
         didSet {
-            UserDefaults.standard.set(customNamespace, forKey: customNamespaceKey)
+            defaults.set(customNamespace, forKey: customNamespaceKey)
+            settingsDidChange()
         }
     }
-    @Published var hfToken: String = {
-        return UserDefaults.standard.string(forKey: hfTokenKey) ?? ""
-    }()
-    {
+    @Published var hfToken: String {
         didSet {
-            UserDefaults.standard.set(hfToken, forKey: hfTokenKey)
-        }
-    }
-    @Published var hfEndpoint: String = {
-        return UserDefaults.standard.string(forKey: hfEndpointKey) ?? ""
-    }()
-    {
-        didSet {
-            UserDefaults.standard.set(hfEndpoint, forKey: hfEndpointKey)
-        }
-    }
-    @Published var enableImageModels: Bool = {
-        return UserDefaults.standard.bool(forKey: enableImageModelsKey)
-    }()
-    {
-        didSet {
-            UserDefaults.standard.set(enableImageModels, forKey: enableImageModelsKey)
-        }
-    }
-    @Published var offlineMode: Bool = {
-        return UserDefaults.standard.bool(forKey: offlineModeKey)
-    }()
-    {
-        didSet {
-            UserDefaults.standard.set(offlineMode, forKey: offlineModeKey)
-        }
-    }
-    @Published var fastSynchEnabled: Bool = {
-        if UserDefaults.standard.object(forKey: fastSynchEnabledKey) == nil {
-            return true
-        }
-        return UserDefaults.standard.bool(forKey: fastSynchEnabledKey)
-    }()
-    {
-        didSet {
-            UserDefaults.standard.set(fastSynchEnabled, forKey: fastSynchEnabledKey)
-        }
-    }
-    @Published var defaultModelsDir: String = {
-        return UserDefaults.standard.string(forKey: defaultModelsDirKey) ?? ""
-    }()
-    {
-        didSet {
-            UserDefaults.standard.set(defaultModelsDir, forKey: defaultModelsDirKey)
-        }
-    }
-    @Published var additionalModelsDirs: String = {
-        return UserDefaults.standard.string(forKey: additionalModelsDirsKey) ?? ""
-    }()
-    {
-        didSet {
-            UserDefaults.standard.set(additionalModelsDirs, forKey: additionalModelsDirsKey)
-        }
-    }
-    @Published var readOnlyModelsDirs: String = {
-        return UserDefaults.standard.string(forKey: readOnlyModelsDirsKey) ?? ""
-    }()
-    {
-        didSet {
-            UserDefaults.standard.set(readOnlyModelsDirs, forKey: readOnlyModelsDirsKey)
-        }
-    }
-    @Published var customEnvironmentVariables: [CustomEnvironmentVariable] = {
-        guard
-            let data = UserDefaults.standard.data(forKey: customEnvironmentVariablesKey),
-            let decoded = try? JSONDecoder().decode(
-                [CustomEnvironmentVariable].self, from: data
-            )
-        else {
-            return []
-        }
-        return decoded
-    }()
-    {
-        didSet {
-            guard let data = try? JSONEncoder().encode(customEnvironmentVariables) else {
-                return
+            do {
+                try HuggingFaceToken.save(hfToken, to: tokenKeychain)
+            } catch {
+                Self.logger.error(
+                    "Couldn't save the Hugging Face token: \(error.localizedDescription, privacy: .public)"
+                )
             }
-            UserDefaults.standard.set(data, forKey: customEnvironmentVariablesKey)
+            settingsDidChange()
         }
     }
+    @Published var hfEndpoint: String {
+        didSet {
+            defaults.set(hfEndpoint, forKey: hfEndpointKey)
+            settingsDidChange()
+        }
+    }
+    @Published var enableImageModels: Bool {
+        didSet {
+            defaults.set(enableImageModels, forKey: enableImageModelsKey)
+            settingsDidChange()
+        }
+    }
+    @Published var offlineMode: Bool {
+        didSet {
+            defaults.set(offlineMode, forKey: offlineModeKey)
+            settingsDidChange()
+        }
+    }
+    @Published var fastSynch: FastSynchSetting {
+        didSet {
+            defaults.set(fastSynch.rawValue, forKey: FastSynchSetting.storageKey)
+            settingsDidChange()
+        }
+    }
+    /// Where exo downloads models. Empty means its default, ~/.exo/models.
+    @Published var defaultModelsDir: String {
+        didSet {
+            defaults.set(defaultModelsDir, forKey: defaultModelsDirKey)
+            settingsDidChange()
+        }
+    }
+    @Published var otherModelFolders: [ModelFolder] {
+        didSet {
+            ModelFolder.save(otherModelFolders, to: defaults)
+            settingsDidChange()
+        }
+    }
+    @Published var customEnvironmentVariables: [CustomEnvironmentVariable] {
+        didSet {
+            if let data = try? JSONEncoder().encode(customEnvironmentVariables) {
+                defaults.set(data, forKey: customEnvironmentVariablesKey)
+            }
+            settingsDidChange()
+        }
+    }
+
+    /// The settings as exo would get them if it started now.
+    var launchSettings: ExoLaunchSettings {
+        ExoLaunchSettings(
+            clusterName: customNamespace,
+            huggingFaceToken: hfToken,
+            huggingFaceEndpoint: hfEndpoint,
+            showImageModels: enableImageModels,
+            offline: offlineMode,
+            fastSynch: fastSynch,
+            downloadFolder: defaultModelsDir,
+            otherModelFolders: otherModelFolders,
+            customEnvironmentVariables: customEnvironmentVariables
+        )
+    }
+
+    /// Whether exo runs with older settings than these and restarting it
+    /// would stop models running on this Mac, so the user is asked first.
+    /// When nothing on this Mac would stop, a change restarts exo by itself.
+    @Published private(set) var needsRestart = false
+
+    /// Whether a model has a part running on this Mac, or nil if that isn't
+    /// known. The app sets it from the cluster state.
+    var modelsRunningOnThisMac: () -> Bool? = { nil }
+
+    /// How long settings must stay unchanged before they are applied, so
+    /// that several quick changes restart exo once.
+    static let settingsApplyDelay: Duration = .seconds(1)
+
+    /// The settings environment the running exo was started with.
+    private var runningSettingsEnvironment: [String: String]?
+    private var applySettingsTask: Task<Void, Never>?
+    /// Settings text fields being edited. Changes are applied once the user
+    /// has left them, so exo doesn't restart between two fields.
+    private var settingsFieldsBeingEdited = Set<UUID>()
 
     private var process: Process?
     private var runtimeDirectoryURL: URL?
@@ -154,11 +165,33 @@ final class ExoProcessController: ObservableObject {
 
     private var readinessTask: Task<Void, Never>?
     private let readinessProbe: () async -> Bool
+    private let previousExoIsRunning: () -> Bool
 
     /// `readinessProbe` says whether a started exo is up yet. Until it does,
-    /// the status is `.starting`.
-    init(readinessProbe: @escaping () async -> Bool = { await ExoReadiness.answers() }) {
+    /// the status is `.starting`. `previousExoIsRunning` says whether an exo
+    /// this app didn't start still holds exo's PID lock.
+    init(
+        readinessProbe: @escaping () async -> Bool = { await ExoReadiness.answers() },
+        previousExoIsRunning: @escaping () -> Bool = { ExoPidLock.isHeld() },
+        defaults: UserDefaults = .standard,
+        tokenKeychain: KeychainPassword = HuggingFaceToken.keychain
+    ) {
         self.readinessProbe = readinessProbe
+        self.previousExoIsRunning = previousExoIsRunning
+        self.defaults = defaults
+        self.tokenKeychain = tokenKeychain
+        customNamespace = defaults.string(forKey: customNamespaceKey) ?? ""
+        hfToken = HuggingFaceToken.load(from: tokenKeychain, migrating: defaults)
+        hfEndpoint = defaults.string(forKey: hfEndpointKey) ?? ""
+        enableImageModels = defaults.bool(forKey: enableImageModelsKey)
+        offlineMode = defaults.bool(forKey: offlineModeKey)
+        fastSynch = FastSynchSetting.load(from: defaults)
+        defaultModelsDir = defaults.string(forKey: defaultModelsDirKey) ?? ""
+        otherModelFolders = ModelFolder.load(from: defaults)
+        customEnvironmentVariables =
+            defaults.data(forKey: customEnvironmentVariablesKey).flatMap {
+                try? JSONDecoder().decode([CustomEnvironmentVariable].self, from: $0)
+            } ?? []
     }
 
     /// Finishes once the exo that was last stopped has exited.
@@ -197,6 +230,7 @@ final class ExoProcessController: ObservableObject {
             cancelPendingLaunch()
             status = .starting
             lastError = nil
+            hasAnsweredSinceLaunch = false
             let runtimeURL = try resolveRuntimeDirectory()
             runtimeDirectoryURL = runtimeURL
 
@@ -209,7 +243,16 @@ final class ExoProcessController: ObservableObject {
                 at: exoHomeURL, withIntermediateDirectories: true
             )
             child.currentDirectoryURL = exoHomeURL
-            child.environment = makeEnvironment(for: runtimeURL)
+            let settingsEnvironment = launchSettings.environment(buildID: Self.buildID)
+            for variable in customEnvironmentVariables where variable.hasInvalidName {
+                Self.logger.warning(
+                    "Not passing custom environment variable with invalid name \"\(variable.trimmedKey, privacy: .public)\" to exo"
+                )
+            }
+            child.environment = Self.makeEnvironment(
+                base: ProcessInfo.processInfo.environment,
+                runtimeURL: runtimeURL,
+                settingsEnvironment: settingsEnvironment)
 
             // exo's output goes to the log so a failure can be explained. If
             // the log can't be opened, exo still runs, without it.
@@ -242,18 +285,22 @@ final class ExoProcessController: ObservableObject {
                             status: proc.terminationStatus,
                             output: logFile.text(from: logOffset)
                         )
+                        self.failedAfterRunning = self.hasAnsweredSinceLaunch
                         self.status = .failed(message: reason.message)
                         self.lastError = reason.message
                     }
+                    self.runningWithSettings(nil)
                 }
             }
 
             try child.run()
             process = child
+            runningWithSettings(settingsEnvironment)
             markRunningOnceReady(child)
             startLogRotation()
         } catch {
             process = nil
+            failedAfterRunning = false
             status = .failed(message: "Couldn't start exo: \(error.localizedDescription)")
             lastError = error.localizedDescription
         }
@@ -316,11 +363,14 @@ final class ExoProcessController: ObservableObject {
             guard ready, let self, self.process === child, self.status == .starting else {
                 return
             }
+            self.hasAnsweredSinceLaunch = true
             self.status = .running
         }
     }
 
     func stop() {
+        cancelPendingLaunch()
+        runningWithSettings(nil)
         readinessTask?.cancel()
         readinessTask = nil
         launchAfterStopTask?.cancel()
@@ -355,6 +405,12 @@ final class ExoProcessController: ObservableObject {
         }
     }
 
+    /// Stops exo, and returns once it has exited (or been killed).
+    func stopAndWaitForExit() async {
+        stop()
+        await stoppingTask?.value
+    }
+
     /// Waits up to `seconds` for `process` to exit, and says whether it has.
     /// Uses a deadline rather than counting sleeps, which take longer than
     /// asked on a busy Mac.
@@ -374,35 +430,85 @@ final class ExoProcessController: ObservableObject {
         launch()
     }
 
-    func scheduleLaunch(after seconds: TimeInterval) {
+    // MARK: Applying settings
+
+    /// Restarts exo so it uses the current settings. Running models stop.
+    func restartToApplySettings() {
+        restart()
+    }
+
+    /// Tells the controller that a settings text field started or stopped
+    /// being edited.
+    func settingsField(_ field: UUID, isEditing: Bool) {
+        if isEditing {
+            settingsFieldsBeingEdited.insert(field)
+        } else if settingsFieldsBeingEdited.remove(field) != nil {
+            settingsDidChange()
+        }
+    }
+
+    private func settingsDidChange() {
+        applySettingsTask?.cancel()
+        applySettingsTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.settingsApplyDelay)
+            guard !Task.isCancelled else { return }
+            self?.applySettings()
+        }
+    }
+
+    /// Restarts exo with the changed settings if nothing on this Mac would
+    /// stop; otherwise asks first, through `needsRestart`.
+    private func applySettings() {
+        guard settingsFieldsBeingEdited.isEmpty else { return }
+        let decision = SettingsRestartPolicy.decide(
+            status: status,
+            runningEnvironment: runningSettingsEnvironment,
+            settingsEnvironment: launchSettings.environment(buildID: Self.buildID),
+            modelsRunningOnThisMac: modelsRunningOnThisMac()
+        )
+        switch decision {
+        case .nothing:
+            needsRestart = false
+        case .restartNow:
+            Self.logger.info("Restarting exo to apply changed settings")
+            restart()
+        case .ask:
+            needsRestart = true
+        }
+    }
+
+    /// Records the settings exo was started with, or nil once it has stopped.
+    private func runningWithSettings(_ environment: [String: String]?) {
+        runningSettingsEnvironment = environment
+        needsRestart = false
+    }
+
+    /// Starts exo as the app starts, saying "Starting…" straight away. An exo
+    /// from the previous run of the app, stopped just before the app quit
+    /// (e.g. to install an update), can still hold exo's PID lock while it
+    /// shuts down, and a new exo quits at once while it does. So this waits
+    /// for that exo first, for up to `timeout`; usually there is none and exo
+    /// starts immediately.
+    func launchWhenPreviousExoHasExited(
+        timeout: Duration = .seconds(10), every interval: Duration = .milliseconds(250)
+    ) {
+        guard process?.isRunning != true else { return }
         cancelPendingLaunch()
-        let start = max(1, Int(ceil(seconds)))
+        status = .starting
+        lastError = nil
+        let previousExoIsRunning = previousExoIsRunning
         pendingLaunchTask = Task { [weak self] in
-            guard let self else { return }
-            await MainActor.run {
-                self.launchCountdownSeconds = start
-            }
-            var remaining = start
-            while remaining > 0 {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                remaining -= 1
-                if Task.isCancelled { return }
-                await MainActor.run {
-                    if remaining > 0 {
-                        self.launchCountdownSeconds = remaining
-                    } else {
-                        self.launchCountdownSeconds = nil
-                        self.launchIfNeeded()
-                    }
-                }
-            }
+            _ = await ExoPidLock.waitUntilReleased(
+                timeout: timeout, every: interval, isHeld: previousExoIsRunning)
+            guard let self, !Task.isCancelled else { return }
+            self.pendingLaunchTask = nil
+            self.launch()
         }
     }
 
     func cancelPendingLaunch() {
         pendingLaunchTask?.cancel()
         pendingLaunchTask = nil
-        launchCountdownSeconds = nil
     }
 
     func revealRuntimeDirectory() {
@@ -436,25 +542,15 @@ final class ExoProcessController: ObservableObject {
         throw RuntimeError("Unable to locate the packaged EXO runtime.")
     }
 
-    private func makeEnvironment(for runtimeURL: URL) -> [String: String] {
-        var environment = ProcessInfo.processInfo.environment
+    /// exo's environment: the app's own, with the runtime's folders first on
+    /// PATH, and `settingsEnvironment` (see `ExoLaunchSettings`) over it.
+    nonisolated static func makeEnvironment(
+        base: [String: String],
+        runtimeURL: URL,
+        settingsEnvironment: [String: String]
+    ) -> [String: String] {
+        var environment = base
         environment["EXO_RUNTIME_DIR"] = runtimeURL.path
-        environment["EXO_ZENOH_NAMESPACE"] = computeNamespace()
-        if !hfToken.isEmpty {
-            environment["HF_TOKEN"] = hfToken
-        }
-        // Also fixes up a value saved before Settings normalised it.
-        let endpoint = HuggingFaceEndpoint.normalized(hfEndpoint)
-        if !endpoint.isEmpty {
-            environment["HF_ENDPOINT"] = endpoint
-        }
-        if enableImageModels {
-            environment["EXO_ENABLE_IMAGE_MODELS"] = "true"
-        }
-        if offlineMode {
-            environment["EXO_OFFLINE"] = "true"
-        }
-        environment["EXO_FAST_SYNCH"] = fastSynchEnabled ? "true" : "false"
 
         var paths: [String] = []
         if let existing = environment["PATH"], !existing.isEmpty {
@@ -480,36 +576,31 @@ final class ExoProcessController: ObservableObject {
 
         environment["PATH"] = paths.joined(separator: ":")
 
-        let trimmedDefaultModelsDir = defaultModelsDir.trimmingCharacters(in: .whitespaces)
-        if !trimmedDefaultModelsDir.isEmpty {
-            environment["EXO_DEFAULT_MODELS_DIR"] = trimmedDefaultModelsDir
-        }
-        let trimmedAdditionalModelsDirs = additionalModelsDirs.trimmingCharacters(in: .whitespaces)
-        if !trimmedAdditionalModelsDirs.isEmpty {
-            environment["EXO_MODELS_DIRS"] = trimmedAdditionalModelsDirs
-        }
-        let trimmedReadOnlyModelsDirs = readOnlyModelsDirs.trimmingCharacters(in: .whitespaces)
-        if !trimmedReadOnlyModelsDirs.isEmpty {
-            environment["EXO_MODELS_READ_ONLY_DIRS"] = trimmedReadOnlyModelsDirs
-        }
-
-        // Apply user-defined arbitrary environment variables last so that
-        // power users can override any of the typed fields above when
-        // necessary. Empty or invalid names (e.g. stored by an older version)
-        // are never passed to exo.
-        for variable in customEnvironmentVariables where variable.hasInvalidName {
-            Self.logger.warning(
-                "Not passing custom environment variable with invalid name \"\(variable.trimmedKey, privacy: .public)\" to exo"
-            )
-        }
-        for variable in CustomEnvironmentVariable.sanitized(customEnvironmentVariables) {
-            environment[variable.key] = variable.value
-        }
-
+        // Last, so that custom variables can override anything above.
+        environment.merge(settingsEnvironment) { _, setting in setting }
         return environment
     }
 
     private func buildTag() -> String {
+        Self.buildTag
+    }
+
+    /// What exo calls this build: it connects only to devices running the same
+    /// one. The release and, when known, the commit: alpha and test builds of
+    /// different commits share one release.
+    nonisolated static var buildID: String {
+        buildID(
+            tag: buildTag,
+            commit: Bundle.main.infoDictionary?["EXOBuildCommit"] as? String)
+    }
+
+    nonisolated static func buildID(tag: String, commit: String?) -> String {
+        let commit = commit?.trimmingCharacters(in: .whitespaces) ?? ""
+        return commit.isEmpty ? tag : "\(tag) (\(commit))"
+    }
+
+    /// This build's version, as the app shows it.
+    nonisolated static var buildTag: String {
         if let tag = Bundle.main.infoDictionary?["EXOBuildTag"] as? String, !tag.isEmpty {
             return tag
         }
@@ -519,12 +610,6 @@ final class ExoProcessController: ObservableObject {
             return short
         }
         return "dev"
-    }
-
-    private func computeNamespace() -> String {
-        let base = buildTag()
-        let custom = customNamespace.trimmingCharacters(in: .whitespaces)
-        return custom.isEmpty ? base : custom
     }
 }
 

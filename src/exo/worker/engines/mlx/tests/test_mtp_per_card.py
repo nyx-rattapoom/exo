@@ -3,7 +3,7 @@
 import mlx.nn as nn
 import pytest
 
-from exo.worker.engines.mlx.builder import use_sequential_generator
+from exo.worker.engines.mlx.builder import generates_in_batches
 from exo.worker.engines.mlx.mtp.config import resolve_mtp_settings
 from exo.worker.engines.mlx.mtp.decode import MtpRuntime, attach_runtime, get_runtime
 
@@ -61,18 +61,18 @@ def _runtime(model: nn.Module) -> MtpRuntime:
 def test_plain_model_uses_batch_generator() -> None:
     model = nn.Linear(4, 4)
     assert get_runtime(model) is None
-    assert use_sequential_generator(model) is False
+    assert generates_in_batches(model) is True
 
 
 def test_mtp_instance_uses_sequential_generator() -> None:
     model = nn.Linear(4, 4)
     attach_runtime(model, _runtime(model))
     assert get_runtime(model) is not None
-    assert use_sequential_generator(model) is True
+    assert generates_in_batches(model) is False
     # another instance's model in the same process is unaffected
-    assert use_sequential_generator(nn.Linear(4, 4)) is False
+    assert generates_in_batches(nn.Linear(4, 4)) is True
 
 
 def test_no_batch_env_forces_sequential(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("EXO_NO_BATCH", "1")
-    assert use_sequential_generator(nn.Linear(4, 4)) is True
+    assert generates_in_batches(nn.Linear(4, 4)) is False
