@@ -10,15 +10,15 @@ run on a two-node Apple M4 cluster as a pipeline-parallel inference server. It i
 | Upstream commits not yet merged | 0 as of 2026-11-26 (`git rev-list --count internal-use..upstream/main`) |
 | Upstream PRs merged ahead of `main` | exo#2611 (tool-call heartbeat, head `22144ec0`); see below |
 | mlx-lm | [`nyx-rattapoom/mlx-lm`](https://github.com/nyx-rattapoom/mlx-lm) **branch `internal-use`**, `uv.lock` at `6b431f1fa88047a0fb117889e1121f47db12be48`: upstream's own pin `ml-explore/mlx-lm` `6b572ab1` plus three patches |
-| mlx (darwin) | **stock PyPI `mlx==0.32.4`** + `mlx-metal==0.32.4` (upstream: builds `ml-explore/mlx` `v0.32.4` @ `36969c09` from source; not taken, see below) |
-| mlx (linux) | unchanged from upstream: `mlx-cuda-1{2,3}==0.32.4` |
+| mlx (darwin) | **stock PyPI `mlx==0.32.5`** + `mlx-metal==0.32.5`, one release ahead of upstream (upstream: builds `ml-explore/mlx` `v0.32.4` @ `36969c09` from source; not taken, see below) |
+| mlx (linux) | upstream's packages, bumped with darwin: `mlx-cpu`, `mlx-cuda-1{2,3}==0.32.5` (upstream: 0.32.4) |
 | mlx-vlm | PyPI, **`>=0.7.4` on darwin** (locked 0.7.4), upstream's `>=0.3.11` elsewhere (locked 0.4.4) |
 
 Upstream exo pins stock `ml-explore/mlx-lm` `6b572ab1` and, on darwin, builds `mlx` from source.
 This branch replaces both: `mlx-lm` with our fork, which is that same rev merged with three patches
 (force_fused SDPA for head_dim 192/256, f32 GDN gate/beta, two batch-cache fixes; see its
 [`FORK.md`](https://github.com/nyx-rattapoom/mlx-lm/blob/internal-use/FORK.md)), and `mlx` with the
-PyPI wheel of the same version. Everything else here is a fix or feature upstream does not have.
+PyPI wheel, one release newer (0.32.5 vs upstream's 0.32.4; see the dependencies entry below). Everything else here is a fix or feature upstream does not have.
 
 ## The mlx-lm pin is load-bearing
 
@@ -53,8 +53,9 @@ in parentheses where it differs.
 
 - **Dependencies** (`pyproject.toml`, `uv.lock`, `python/parts.nix`; `0012375c`, `0a3bac20`, `1611a885`,
   repinned in `8f57e725`) — mlx-lm from our fork, darwin mlx from PyPI. `parts.nix` skips the source
-  build for a wheel and merges `mlx-metal`'s dylibs into `mlx`. Upstream builds the same mlx version
-  (`v0.32.4`) from source; the wheel keeps the C++ build out of the closure and is what every number
+  build for a wheel and merges `mlx-metal`'s dylibs into `mlx`. Upstream builds mlx `v0.32.4` from source;
+  we take PyPI `0.32.5` (bumped 2026-12-01 for mlx#4737, the ring backend `SocketThread` data race behind
+  `EFAULT`/deadlocks in multi-node pipelines; the lock change is the four pins plus `mlx-metal`); the wheel keeps the C++ build out of the closure and is what every number
   here was measured on. Measured 2026-08-30 (wheel vs the then rltakashige source build): decode tie,
   32k prefill +1.8 %, 128k fits. `0a3bac20`/`1611a885` (`645a9f04`/`504c672e`) still say "EXPERIMENT
   BRANCH ONLY — never merge"; the messages are stale, the code is production.
