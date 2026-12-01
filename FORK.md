@@ -8,6 +8,7 @@ run on a two-node Apple M4 cluster as a pipeline-parallel inference server. It i
 |---|---|
 | Base | the 2026-10-14 rebase onto `exo-explore/exo` `main` @ `bc412e22`, then **merged** with `main` @ `a60b95698ca81737d367443674dd5563cbc9559b` (2026-11-06) on 2026-11-26 (`8f57e725`) |
 | Upstream commits not yet merged | 0 as of 2026-11-26 (`git rev-list --count internal-use..upstream/main`) |
+| Upstream PRs merged ahead of `main` | exo#2611 (tool-call heartbeat, head `22144ec0`); see below |
 | mlx-lm | [`nyx-rattapoom/mlx-lm`](https://github.com/nyx-rattapoom/mlx-lm) **branch `internal-use`**, `uv.lock` at `6b431f1fa88047a0fb117889e1121f47db12be48`: upstream's own pin `ml-explore/mlx-lm` `6b572ab1` plus three patches |
 | mlx (darwin) | **stock PyPI `mlx==0.32.4`** + `mlx-metal==0.32.4` (upstream: builds `ml-explore/mlx` `v0.32.4` @ `36969c09` from source; not taken, see below) |
 | mlx (linux) | unchanged from upstream: `mlx-cuda-1{2,3}==0.32.4` |
@@ -135,6 +136,15 @@ carries `mtp` and `weightsRepo`, which upstream's wire-schema snapshot and app-s
 `WIRE_VERSION` is deliberately not bumped: upstream's `build_id` gate (exo + mlx + mlx-lm versions)
 already keeps our nodes from joining an upstream cluster, and both of our nodes run the same build.
 `test_event_ordering.py` can time out under full-suite load; it passes on its own.
+
+## Upstream PRs merged before they land on `main`
+
+Each one is a **merge commit of the PR head**, so upstream's SHAs stay in our history and a later merge of
+`upstream/main` after the PR lands is a no-op for those files. Drop the row once upstream merges the PR.
+
+| PR | Head | What it fixes for us |
+|---|---|---|
+| [exo#2611](https://github.com/exo-explore/exo/pull/2611) | `22144ec0` | Tool-call heartbeat. Upstream's stall watchdog (#2370, `RUNNER_STALL_TIMEOUT = 90 s`) kills a runner that sends nothing for 90 s. A tool call is held back until it is complete, so any tool call longer than ~90 s of decode (~3k tokens at 32k, ~1.85k at 128k) was killed mid-generation. Now the generator yields `HeldResponse` for each held-back token, and the runner sends `RunnerProgressed` at most every 5 s. That is a `RunnerEvent`, so it never goes on the wire or into the event log, and it refreshes the supervisor's last-heard time. The 90 s timeout is unchanged. It covers our MTP path too: `mtp_stream_generate` yields one response per committed token into the same loop. There is no cap on heartbeats, so a model looping inside a tool call runs to `max_tokens` instead of tripping the watchdog. Gated by `test_held_tool_call_progress.py` and `test_runner_supervisor.py` |
 
 ## Taken from upstream on the 2026-11-26 merge
 
