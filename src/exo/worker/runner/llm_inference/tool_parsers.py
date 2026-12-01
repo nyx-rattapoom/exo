@@ -1,3 +1,4 @@
+import ast
 import json
 import math
 import re
@@ -285,6 +286,8 @@ def _parse_xml_lenient(text: str) -> dict[str, Any] | None:
 
 _xml_function_open_regex = re.compile(r"<function=([^>\n]+)>")
 _xml_parameter_close_regex = re.compile(r"\n?</param[a-z]*>\s*$")
+_xml_parameter_open_regex = re.compile(r'<parameter(?:=|\s+name=)"?([^">\n]+?)"?>')
+_xml_value_boundary_regex = re.compile(r"</param[a-z]*>$")
 
 
 def _parse_xml_with_schema(
@@ -326,14 +329,19 @@ def _parse_xml_with_schema(
     if not parameter_names:
         return None
 
-    names_pattern = "|".join(
-        re.escape(parameter_name)
-        for parameter_name in sorted(parameter_names, key=len, reverse=True)
-    )
-    opening_tags = list(
-        re.finditer(rf'<parameter(?:=|\s+name=)"?({names_pattern})"?>', body)
-    )
-    if not opening_tags:
+    # A tag for one of the tool's own parameters always starts a value. A tag for any
+    # other name starts one only where a well-formed call would put it: at the start of
+    # the body or right after a close tag. Elsewhere it is part of the value.
+    known_names = set(parameter_names)
+    opening_tags = [
+        tag
+        for tag in _xml_parameter_open_regex.finditer(body)
+        if tag.group(1).strip() in known_names
+        or _xml_value_boundary_regex.search(body[: tag.start()].rstrip()[-16:])
+        is not None
+        or not body[: tag.start()].strip()
+    ]
+    if not any(tag.group(1).strip() in known_names for tag in opening_tags):
         return None
 
     arguments: dict[str, str] = {}
@@ -348,10 +356,81 @@ def _parse_xml_with_schema(
         if closed_value == value:
             # No close tag: the newline before the next tag is not part of the value
             closed_value = value.rstrip(" \t").removesuffix("\n")
-        arguments[opening_tag.group(1)] = closed_value.removeprefix("\n")
+        arguments[opening_tag.group(1).strip()] = closed_value.removeprefix("\n")
+    properties = _tool_properties(name, tools)
+    try:
+        typed_arguments = {
+            key: _convert_qwen3_coder_value(value, properties.get(key))
+            for key, value in arguments.items()
+        }
+    except Exception:
+        # qwen3_coder raises on the same value (ValueError, OverflowError, TypeError,
+        # RecursionError, ...); hand the call to the strict parser, whose wrapper
+        # catches everything, rather than let it escape into the generator.
+        return None
     return [
-        ToolCallItem.model_validate({"name": name, "arguments": json.dumps(arguments)})
+        ToolCallItem.model_validate(
+            {"name": name, "arguments": json.dumps(typed_arguments)}
+        )
     ]
+
+
+def _tool_properties(name: str, tools: list[dict[str, Any]]) -> dict[str, Any]:
+    for tool in tools:
+        function = cast(object, tool.get("function"))
+        if isinstance(function, dict) and cast(dict[str, object], function).get("name") == name:
+            parameters = cast(dict[str, object], function).get("parameters")
+            if isinstance(parameters, dict):
+                properties = cast(dict[str, object], parameters).get("properties")
+                if isinstance(properties, dict):
+                    return cast(dict[str, Any], properties)
+    return {}
+
+
+_string_types = {"string", "str", "text", "varchar", "char", "enum"}
+_bool_types = {"boolean", "bool", "binary"}
+_object_types = {"object", "array", "arr"}
+
+
+def _convert_qwen3_coder_value(value: str, schema: Any) -> Any:  # pyright: ignore[reportAny]
+    """Type a parameter value exactly as mlx-lm's qwen3_coder parser does
+    (`mlx_lm/tool_parsers/qwen3_coder.py:_convert_param_value`), so a call that both
+    parsers split the same way gets the same arguments."""
+    if value.lower() == "null":
+        return None
+    if not isinstance(schema, dict) or not schema:
+        return value
+    schema_dict = cast(dict[str, object], schema)
+    if "type" not in schema_dict:
+        try:
+            decoded = json.loads(value)  # pyright: ignore[reportAny]
+        except json.JSONDecodeError:
+            return value
+        return decoded if isinstance(decoded, (dict, list)) else value  # pyright: ignore[reportUnknownVariableType]
+    value_type = str(schema_dict["type"]).strip().lower()
+    if value_type in _string_types:
+        return value
+    if value_type.startswith(("int", "uint", "long", "short", "unsigned")):
+        as_float = float(value)
+        as_int = int(as_float)
+        if as_float - as_int != 0:
+            raise ValueError(f"Invalid integer literal {value!r}")
+        return as_int
+    if value_type.startswith(("num", "float")):
+        as_float = float(value)
+        as_int = int(as_float)
+        return as_float if as_float - as_int != 0 else as_int
+    if value_type in _bool_types:
+        return value.lower() == "true"
+    if value_type in _object_types or value_type.startswith(("dict", "list")):
+        try:
+            return json.loads(value, strict=False)  # pyright: ignore[reportAny]
+        except json.JSONDecodeError:
+            pass
+    try:
+        return ast.literal_eval(value)  # pyright: ignore[reportAny]
+    except (ValueError, SyntaxError):
+        return value
 
 
 def make_mlx_parser(

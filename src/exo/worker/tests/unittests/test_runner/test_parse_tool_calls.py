@@ -501,3 +501,102 @@ class TestQwenToolCallsSplitOnSchemaParameters:
             "oldString": "<parameter=foo>bar</parameter>",
             "newString": "ok",
         }
+
+
+class TestQwenSchemaPathMatchesStrictTyping:
+    """Fork follow-up to exo#2504: a well-formed call parsed by the schema-aware path gets
+    the same arguments as mlx-lm's strict qwen3_coder parser (which types values from the
+    schema), and a parameter the schema doesn't name is not folded into its neighbour."""
+
+    _tools: list[dict[str, Any]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "run",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "timeout": {"type": "integer"},
+                        "notify": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "operations": {"type": "array", "items": {"type": "object"}},
+                        "settings": {"type": "object"},
+                    },
+                    "required": ["command"],
+                },
+            },
+        }
+    ]
+
+    def _both(self, body: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        from mlx_lm.tool_parsers.qwen3_coder import parse_tool_call
+
+        text = f"<tool_call>\n<function=run>\n{body}\n</function>\n</tool_call>"
+        parsed = make_mlx_parser(
+            "<tool_call>", "</tool_call>", parse_tool_call
+        ).parse(text, tools=self._tools)
+        assert parsed is not None
+        strict: dict[str, Any] = parse_tool_call(  # pyright: ignore[reportAssignmentType]
+            text.removeprefix("<tool_call>").removesuffix("</tool_call>"), self._tools
+        )["arguments"]
+        arguments: dict[str, Any] = json.loads(parsed[0].arguments)  # pyright: ignore[reportAny]
+        return arguments, strict
+
+    def test_array_of_objects_with_a_raw_newline(self):
+        arguments, strict = self._both(
+            '<parameter=command>\nx\n</parameter>\n<parameter=operations>\n[{"content": "a\nb"}]\n</parameter>'
+        )
+        assert arguments == strict
+        assert arguments["operations"] == [{"content": "a\nb"}]
+
+    def test_object_as_python_literal(self):
+        arguments, strict = self._both(
+            "<parameter=command>\nx\n</parameter>\n<parameter=settings>\n{'k': True}\n</parameter>"
+        )
+        assert arguments == strict == {"command": "x", "settings": {"k": True}}
+
+    def test_null_for_a_nullable_parameter(self):
+        arguments, strict = self._both(
+            "<parameter=command>\nx\n</parameter>\n<parameter=notify>\nnull\n</parameter>"
+        )
+        assert arguments == strict == {"command": "x", "notify": None}
+
+    def test_integer_written_as_a_float(self):
+        arguments, strict = self._both(
+            "<parameter=command>\nx\n</parameter>\n<parameter=timeout>\n3.0\n</parameter>"
+        )
+        assert arguments == strict == {"command": "x", "timeout": 3}
+
+    def test_unknown_parameter_after_a_close_tag_is_its_own_argument(self):
+        arguments, strict = self._both(
+            "<parameter=command>\nls\n</parameter>\n<parameter=zz>\nextra\n</parameter>"
+        )
+        assert arguments == strict == {"command": "ls", "zz": "extra"}
+
+    def test_unknown_parameter_first_is_its_own_argument(self):
+        arguments, strict = self._both(
+            "<parameter=zz>\nextra\n</parameter>\n<parameter=command>\nls\n</parameter>"
+        )
+        assert arguments == strict == {"zz": "extra", "command": "ls"}
+
+    def test_unconvertible_value_does_not_raise(self):
+        from mlx_lm.tool_parsers.qwen3_coder import parse_tool_call
+
+        parser = make_mlx_parser("<tool_call>", "</tool_call>", parse_tool_call)
+        for value in ("inf", "1e999"):
+            text = f"<tool_call>\n<function=run>\n<parameter=command>\nx\n</parameter>\n<parameter=timeout>\n{value}\n</parameter>\n</function>\n</tool_call>"
+            parser.parse(text, tools=self._tools)  # must not raise
+        text = "<tool_call>\n<function=run>\n<parameter=command>\nx\n</parameter>\n<parameter=operations>\n{[1]: 2}\n</parameter>\n</function>\n</tool_call>"
+        parser.parse(text, tools=self._tools)
+
+    def test_space_inside_a_known_tag(self):
+        arguments, strict = self._both(
+            "<parameter=command>\nx\n</parameter>\n<parameter= timeout>\n5\n</parameter>"
+        )
+        assert arguments == strict == {"command": "x", "timeout": 5}
+
+    def test_unknown_parameter_after_a_long_gap(self):
+        arguments, strict = self._both(
+            "<parameter=command>\nls\n</parameter>" + "\n" * 100 + "<parameter=zz>\nextra\n</parameter>"
+        )
+        assert arguments == strict == {"command": "ls", "zz": "extra"}
