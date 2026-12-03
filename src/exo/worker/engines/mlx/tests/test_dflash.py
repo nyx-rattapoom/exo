@@ -343,6 +343,24 @@ def test_sliding_ctx_cache_sees_exactly_the_window() -> None:
         assert got[n_ctx:] == [1000.0, 1001.0]
 
 
+def test_sliding_ctx_cache_segmented_prime() -> None:
+    """Prime as _prime does it: a short sink segment, then a tail segment
+    longer than the window (regression: the regrown buffer was too short)."""
+    c = CtxCache(head=0, tail=5, slack=4)
+    c.append(_rows(0, 2), _rows(0, 2))
+    c.append(_rows(30, 12), _rows(30, 12))
+    keys, _, n_ctx = c.with_block(_rows(1000, 3), _rows(1000, 3))
+    got = cast(list[float], keys[0, 0, :, 0].tolist())
+    assert got == [37.0, 38.0, 39.0, 40.0, 41.0, 1000.0, 1001.0, 1002.0]
+    assert n_ctx == 5
+    full = CtxCache(head=2, tail=5, slack=4)
+    full.append(_rows(0, 2), _rows(0, 2))
+    full.append(_rows(30, 12), _rows(30, 12))
+    keys, _, n_ctx = full.with_block(_rows(1000, 1), _rows(1000, 1))
+    got = cast(list[float], keys[0, 0, :, 0].tolist())
+    assert got[:2] == [0.0, 1.0] and got[-6:] == [37.0, 38.0, 39.0, 40.0, 41.0, 1000.0]
+
+
 def _ref_block_hidden(
     d: DraftModel,
     block_ids: mx.array,

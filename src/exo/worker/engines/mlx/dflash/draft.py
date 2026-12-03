@@ -151,10 +151,12 @@ class CtxCache:
                 self.n = self.cap
             need = self.n + extra + self.slack
             if need > keys.shape[2]:
-                pad_k = mx.zeros((*keys.shape[:2], need - keys.shape[2], keys.shape[3]), dtype=keys.dtype)
-                pad_v = mx.zeros((*values.shape[:2], need - values.shape[2], values.shape[3]), dtype=values.dtype)
-                keys = mx.concatenate([keys[..., : self.n, :], pad_k[..., : need - self.n, :]], axis=2)
-                values = mx.concatenate([values[..., : self.n, :], pad_v[..., : need - self.n, :]], axis=2)
+                # keep the n live rows, then zeros up to ``need`` (n can be
+                # below the buffer length, e.g. after a long sliding append)
+                pad_k = mx.zeros((*keys.shape[:2], need - self.n, keys.shape[3]), dtype=keys.dtype)
+                pad_v = mx.zeros((*values.shape[:2], need - self.n, values.shape[3]), dtype=values.dtype)
+                keys = mx.concatenate([keys[..., : self.n, :], pad_k], axis=2)
+                values = mx.concatenate([values[..., : self.n, :], pad_v], axis=2)
             self.keys, self.values = keys, values
         return keys, values
 
