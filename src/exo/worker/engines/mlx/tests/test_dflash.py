@@ -327,3 +327,76 @@ def test_ctx_cache_keeps_head_and_recent_tail() -> None:
         assert got[n_ctx:] == [1000.0, 1001.0]  # uncommitted block right after the context
         assert cast(list[float], values[0, 0, :, 1].tolist()) == got
     assert c.n <= c.cap + c.slack
+
+
+def test_sliding_ctx_cache_sees_exactly_the_window() -> None:
+    c = CtxCache(head=0, tail=5, slack=4)
+    c.append(_rows(0, 40), _rows(0, 40))  # long prime keeps only what is attendable
+    pos = 40
+    for t in [0, 1, 3, 2, 4, 1, 1, 6, 2]:
+        if t:
+            c.append(_rows(pos, t), _rows(pos, t))
+            pos += t
+        keys, _, n_ctx = c.with_block(_rows(1000, 2), _rows(1000, 2))
+        got = cast(list[float], keys[0, 0, :, 0].tolist())
+        assert got[:n_ctx] == [float(p) for p in range(pos - 5, pos)]
+        assert got[n_ctx:] == [1000.0, 1001.0]
+
+
+def _ref_block_hidden(
+    d: DraftModel,
+    block_ids: mx.array,
+    ctx_all: mx.array,
+    embed: nn.Module,
+) -> mx.array:
+    """Straight transcription of z-lab's DFlashAttention semantics with an
+    unbounded context: context rows at absolute positions 0..P-1, block at
+    P..P+L-1; sliding layers see context keys with query - key < window,
+    full layers see all context; block keys causal iff is_causal."""
+    p = ctx_all.shape[1]
+    rope = d._rope  # pyright: ignore[reportPrivateUsage]
+    h = embed(block_ids)
+    length = h.shape[1]
+    for layer in d.layers:
+        a = layer.self_attn
+        x = layer.input_layernorm(h)
+        q = a.q_norm(a.q_proj(x).reshape(1, length, a.n_heads, -1)).transpose(0, 2, 1, 3)
+        q = rope(q, offset=p)
+        ck = a.k_norm(a.k_proj(ctx_all).reshape(1, p, a.n_kv_heads, -1)).transpose(0, 2, 1, 3)
+        cv = a.v_proj(ctx_all).reshape(1, p, a.n_kv_heads, -1).transpose(0, 2, 1, 3)
+        bk = a.k_norm(a.k_proj(x).reshape(1, length, a.n_kv_heads, -1)).transpose(0, 2, 1, 3)
+        bv = a.v_proj(x).reshape(1, length, a.n_kv_heads, -1).transpose(0, 2, 1, 3)
+        keys = mx.concatenate([rope(ck, offset=0), rope(bk, offset=p)], axis=2)
+        values = mx.concatenate([cv, bv], axis=2)
+        qpos = p + mx.arange(length)[:, None]
+        kpos = mx.arange(p + length)[None]
+        ctx = kpos < p
+        if a.is_sliding:
+            ctx = ctx & (qpos - kpos < d.cfg.sliding_window)
+        blk = kpos >= p
+        if a.is_causal:
+            blk = blk & (kpos <= qpos)
+        out = mx.fast.scaled_dot_product_attention(q, keys, values, scale=a.scale, mask=ctx | blk)
+        h = h + a.o_proj(out.transpose(0, 2, 1, 3).reshape(1, length, -1))
+        h = h + layer.mlp(layer.post_attention_layernorm(h))
+    return d.norm(h[:, 1:, :])
+
+
+def test_draft_matches_reference_over_long_context() -> None:
+    """Prime far beyond the sliding window (16), then several rounds: the
+    capped caches must give the same hidden as the unbounded reference."""
+    d = _draft(4)
+    target = _target(5)
+    embed = target.model.embed_tokens
+    mx.random.seed(6)
+    caches = d.make_cache(window=1000, sink=4)
+    ctx_all = d.context(mx.random.normal((1, 40, H)))
+    d.prime(ctx_all, 0, caches)
+    for r, n_new in enumerate([1, 3, 2, 5, 1, 4]):
+        new = d.context(mx.random.normal((1, n_new, H)))
+        ctx_pos = ctx_all.shape[1]
+        ctx_all = mx.concatenate([ctx_all, new], axis=1)
+        ids = mx.array([[7 + r, MASK, MASK, MASK, MASK]])
+        got = d.block_hidden(ids, new, ctx_pos, caches, embed)
+        want = _ref_block_hidden(d, ids, ctx_all, embed)
+        assert mx.allclose(got, want, atol=1e-4, rtol=1e-4), f"round {r}: max diff {mx.abs(got - want).max().item()}"

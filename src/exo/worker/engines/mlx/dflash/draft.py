@@ -114,6 +114,12 @@ class CtxCache:
     most recent rows) is enforced by compacting only when the buffer is full,
     i.e. once per ``slack`` appended rows, so the per-round cost does not grow
     with context length. Rows keep the RoPE of their absolute position.
+
+    ``head == 0`` is a sliding cache: attention sees EXACTLY the newest
+    ``tail`` rows (the trained window), never the up-to-``slack`` extra rows
+    that wait for compaction, and a long ``append`` (prime) stores only the
+    rows that can still be attended. With ``head > 0`` (full attention) the
+    rows awaiting compaction stay visible, which only adds context.
     """
 
     def __init__(self, head: int, tail: int, slack: int = 256):
@@ -152,8 +158,16 @@ class CtxCache:
             self.keys, self.values = keys, values
         return keys, values
 
+    def _view_start(self) -> int:
+        return max(0, self.n - self.tail) if self.head == 0 else 0
+
     def append(self, k: mx.array, v: mx.array) -> None:
         t = k.shape[2]
+        if self.head == 0 and t >= self.tail:
+            # everything older than the newest ``tail`` rows is out of window
+            k, v = k[..., t - self.tail :, :], v[..., t - self.tail :, :]
+            t = self.tail
+            self.n = 0
         keys, values = self._reserve(t, k, v)
         keys[..., self.n : self.n + t, :] = k
         values[..., self.n : self.n + t, :] = v
@@ -166,7 +180,8 @@ class CtxCache:
         keys, values = self._reserve(t, k, v)
         keys[..., self.n : self.n + t, :] = k
         values[..., self.n : self.n + t, :] = v
-        return keys[..., : self.n + t, :], values[..., : self.n + t, :], self.n
+        lo = self._view_start()
+        return keys[..., lo : self.n + t, :], values[..., lo : self.n + t, :], self.n - lo
 
 
 class DraftAttention(nn.Module):
@@ -179,6 +194,7 @@ class DraftAttention(nn.Module):
         self.scale: float = 1.0 / math.sqrt(cfg.head_dim)
         self.is_sliding = cfg.layer_types[layer_idx] == "sliding_attention"
         self.is_causal = self.is_sliding if cfg.is_causal is None else cfg.is_causal
+        self.sliding_window: int | None = cfg.sliding_window if self.is_sliding and cfg.sliding_window else None
         self.q_proj = nn.Linear(d, self.n_heads * cfg.head_dim, bias=False)
         self.k_proj = nn.Linear(d, self.n_kv_heads * cfg.head_dim, bias=False)
         self.v_proj = nn.Linear(d, self.n_kv_heads * cfg.head_dim, bias=False)
@@ -212,10 +228,19 @@ class DraftAttention(nn.Module):
         blk_k, blk_v = self._kv(x, rope, block_pos)
         keys, values, n_ctx = cache.with_block(blk_k, blk_v)
         mask: mx.array | None = None
-        if self.is_causal and length > 1:
+        if self.sliding_window is not None or (self.is_causal and length > 1):
+            # matches the reference: block query i sits at view position
+            # n_ctx + i; a sliding layer sees context keys with
+            # query - key < sliding_window; block keys are causal if is_causal
             qi = mx.arange(length)[:, None]
             kj = mx.arange(n_ctx + length)[None]
-            mask = (kj < n_ctx) | (kj - n_ctx <= qi)
+            ctx = kj < n_ctx
+            if self.sliding_window is not None:
+                ctx = ctx & (n_ctx + qi - kj < self.sliding_window)
+            blk = kj >= n_ctx
+            if self.is_causal:
+                blk = blk & (kj - n_ctx <= qi)
+            mask = ctx | blk
         out = mx.fast.scaled_dot_product_attention(q, keys, values, scale=self.scale, mask=mask)
         return self.o_proj(out.transpose(0, 2, 1, 3).reshape(b, length, -1))
 
@@ -299,12 +324,23 @@ class DraftModel(nn.Module):
         absolute positions ``ctx_pos + n_ctx ...``; ``h_ctx`` [1, n_ctx, H] are
         the (normed) features of the newly committed positions starting at
         ``ctx_pos``. Returns argmax ids for block positions 1..T-1, [1, T-1]."""
+        h = self.block_hidden(block_ids, h_ctx, ctx_pos, caches, embed)
+        return mx.argmax(lm_head(h), axis=-1)
+
+    def block_hidden(
+        self,
+        block_ids: mx.array,
+        h_ctx: mx.array,
+        ctx_pos: int,
+        caches: list[CtxCache],
+        embed: Callable[[mx.array], mx.array],
+    ) -> mx.array:
+        """Final-normed hidden of block positions 1..T-1 (commits ``h_ctx``)."""
         block_pos = ctx_pos + h_ctx.shape[1]
         h = embed(block_ids)
         for layer, c in zip(self.layers, caches, strict=True):
             h = layer(h, h_ctx, ctx_pos, block_pos, self._rope, c)
-        h = self.norm(h[:, 1:, :])
-        return mx.argmax(lm_head(h), axis=-1)
+        return self.norm(h[:, 1:, :])
 
 
 def load_draft(path: Path, bits: int, group_size: int = 64) -> DraftModel:
