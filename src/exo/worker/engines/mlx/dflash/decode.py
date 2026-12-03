@@ -40,11 +40,11 @@ from typing import cast
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.generate import GenerationResponse, generation_stream, wired_limit
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models.cache import KVCache
 from mlx_lm.models.qwen3_5 import Qwen3_5TextModel
 from mlx_lm.tokenizer_utils import StreamingDetokenizer, TokenizerWrapper
 
-from exo.worker.engines.mlx.dflash.draft import DraftModel
+from exo.worker.engines.mlx.dflash.draft import CtxCache, DraftModel
 from exo.worker.engines.mlx.dflash.taps import TapSink
 from exo.worker.engines.mlx.mtp.decode import broadcast_drafts
 from exo.worker.engines.mlx.mtp.gdn_rollback import GdnCaptureSet
@@ -201,7 +201,7 @@ class DflashStats:
 def _prime(
     rt: DflashRuntime,
     rec: PrefillTapRecorder | None,
-    caches: list[RotatingKVCache] | None,
+    caches: list[CtxCache] | None,
     stats: DflashStats,
 ) -> None:
     """One all_sum of the recorded prefill partials; the drafting rank appends

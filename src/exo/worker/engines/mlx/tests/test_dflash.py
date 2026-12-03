@@ -19,7 +19,6 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 from mlx.utils import tree_flatten
-from mlx_lm.models.cache import RotatingKVCache
 from mlx_lm.models.qwen3_5 import TextModel, TextModelArgs
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
@@ -29,7 +28,7 @@ from exo.worker.engines.mlx.dflash.decode import (
     dflash_stream_generate,
     record_during_prefill,
 )
-from exo.worker.engines.mlx.dflash.draft import DraftConfig, DraftModel, load_draft
+from exo.worker.engines.mlx.dflash.draft import CtxCache, DraftConfig, DraftModel, load_draft
 from exo.worker.engines.mlx.dflash.taps import install_taps
 from exo.worker.engines.mlx.mtp.gdn_rollback import install_gdn_capture
 from exo.worker.engines.mlx.types import Model
@@ -193,7 +192,7 @@ def test_draft_loads_and_proposes(tmp_path: Path, bits: int) -> None:
     d = load_draft(tmp_path, bits=bits, group_size=32)
     target = _target(3)
     caches = d.make_cache(window=8, sink=2)
-    assert [c.max_size for c in caches] == [7, 10]
+    assert [c.cap for c in caches] == [7, 10]
     d.prime(d.context(mx.random.normal((1, 12, H)).astype(mx.bfloat16)), 0, caches)
     ids = d.propose(
         mx.array([[5, MASK, MASK, MASK]]),
@@ -204,7 +203,7 @@ def test_draft_loads_and_proposes(tmp_path: Path, bits: int) -> None:
         target.lm_head,
     )
     assert ids.shape == (1, 3)
-    assert all(isinstance(c, RotatingKVCache) for c in caches)
+    assert all(isinstance(c, CtxCache) for c in caches)
 
 
 class _Detok:
@@ -301,3 +300,30 @@ def test_greedy_dflash_matches_plain_decode(block: int) -> None:
         got.append(resp.token)
     assert got == ref[n : n + n_new]
     assert draft.round > 0
+
+
+def _rows(start: int, n: int) -> mx.array:
+    # [1, 1, n, 2] whose rows encode their absolute position
+    return mx.broadcast_to(mx.arange(start, start + n, dtype=mx.float32)[None, None, :, None], (1, 1, n, 2))
+
+
+def test_ctx_cache_keeps_head_and_recent_tail() -> None:
+    c = CtxCache(head=3, tail=5, slack=4)
+    pos = 0
+    for t in [2, 1, 3, 4, 1, 2, 5, 1, 1, 3]:
+        c.append(_rows(pos, t), _rows(pos, t))
+        pos += t
+        keys, values, n_ctx = c.with_block(_rows(1000, 2), _rows(1000, 2))
+        got = cast(list[float], keys[0, 0, :, 0].tolist())
+        ctx = got[:n_ctx]
+        # head rows first, then a contiguous run ending at the newest position
+        if pos <= 3:
+            assert ctx == [float(p) for p in range(pos)]
+        else:
+            assert ctx[:3] == [0.0, 1.0, 2.0]
+            run = ctx[3:]
+            assert run == [float(p) for p in range(pos - len(run), pos)]
+            assert len(run) >= min(5, pos - 3)
+        assert got[n_ctx:] == [1000.0, 1001.0]  # uncommitted block right after the context
+        assert cast(list[float], values[0, 0, :, 1].tolist()) == got
+    assert c.n <= c.cap + c.slack

@@ -36,7 +36,6 @@ from typing import cast
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models.cache import RotatingKVCache
 from mlx_lm.models.qwen3 import MLP
 from mlx_lm.models.rope_utils import initialize_rope
 
@@ -106,6 +105,70 @@ class DraftConfig:
 RopeFn = Callable[..., mx.array]
 
 
+class CtxCache:
+    """Context K/V of one draft layer in a preallocated buffer.
+
+    Committed context rows are appended in place; a draft call writes its block
+    K/V right after them WITHOUT committing, so attention reads one slice and
+    nothing is concatenated per round. The cap (``head`` first rows + ``tail``
+    most recent rows) is enforced by compacting only when the buffer is full,
+    i.e. once per ``slack`` appended rows, so the per-round cost does not grow
+    with context length. Rows keep the RoPE of their absolute position.
+    """
+
+    def __init__(self, head: int, tail: int, slack: int = 256):
+        self.head = head
+        self.tail = tail
+        self.slack = slack
+        self.keys: mx.array | None = None
+        self.values: mx.array | None = None
+        self.n = 0
+
+    @property
+    def cap(self) -> int:
+        return self.head + self.tail
+
+    def _reserve(self, extra: int, k: mx.array, v: mx.array) -> tuple[mx.array, mx.array]:
+        if self.keys is None or self.values is None:
+            b, h, _, dk = k.shape
+            dv = v.shape[-1]
+            alloc = self.n + extra + self.slack
+            self.keys = mx.zeros((b, h, alloc, dk), dtype=k.dtype)
+            self.values = mx.zeros((b, h, alloc, dv), dtype=v.dtype)
+            return self.keys, self.values
+        keys, values = self.keys, self.values
+        if self.n + extra > keys.shape[2]:
+            if self.n > self.cap:
+                lo, hi = self.n - self.tail, self.n
+                keys = mx.concatenate([keys[..., : self.head, :], keys[..., lo:hi, :]], axis=2)
+                values = mx.concatenate([values[..., : self.head, :], values[..., lo:hi, :]], axis=2)
+                self.n = self.cap
+            need = self.n + extra + self.slack
+            if need > keys.shape[2]:
+                pad_k = mx.zeros((*keys.shape[:2], need - keys.shape[2], keys.shape[3]), dtype=keys.dtype)
+                pad_v = mx.zeros((*values.shape[:2], need - values.shape[2], values.shape[3]), dtype=values.dtype)
+                keys = mx.concatenate([keys[..., : self.n, :], pad_k[..., : need - self.n, :]], axis=2)
+                values = mx.concatenate([values[..., : self.n, :], pad_v[..., : need - self.n, :]], axis=2)
+            self.keys, self.values = keys, values
+        return keys, values
+
+    def append(self, k: mx.array, v: mx.array) -> None:
+        t = k.shape[2]
+        keys, values = self._reserve(t, k, v)
+        keys[..., self.n : self.n + t, :] = k
+        values[..., self.n : self.n + t, :] = v
+        self.n += t
+
+    def with_block(self, k: mx.array, v: mx.array) -> tuple[mx.array, mx.array, int]:
+        """Write the (uncommitted) block after the context; return the views
+        over context + block and the number of context rows."""
+        t = k.shape[2]
+        keys, values = self._reserve(t, k, v)
+        keys[..., self.n : self.n + t, :] = k
+        values[..., self.n : self.n + t, :] = v
+        return keys[..., : self.n + t, :], values[..., : self.n + t, :], self.n
+
+
 class DraftAttention(nn.Module):
     def __init__(self, cfg: DraftConfig, layer_idx: int):
         super().__init__()
@@ -129,12 +192,9 @@ class DraftAttention(nn.Module):
         v = self.v_proj(x).reshape(b, n, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
         return rope(k, offset=pos), v
 
-    def append_context(
-        self, h_ctx: mx.array, ctx_pos: int, rope: RopeFn, cache: RotatingKVCache
-    ) -> tuple[mx.array, mx.array]:
+    def append_context(self, h_ctx: mx.array, ctx_pos: int, rope: RopeFn, cache: CtxCache) -> None:
         k, v = self._kv(h_ctx, rope, ctx_pos)
-        update = cast(Callable[[mx.array, mx.array], tuple[mx.array, mx.array]], cache.update_and_fetch)
-        return update(k, v)
+        cache.append(k, v)
 
     def __call__(
         self,
@@ -143,18 +203,16 @@ class DraftAttention(nn.Module):
         ctx_pos: int,
         block_pos: int,
         rope: RopeFn,
-        cache: RotatingKVCache,
+        cache: CtxCache,
     ) -> mx.array:
         b, length, _ = x.shape
-        ctx_k, ctx_v = self.append_context(h_ctx, ctx_pos, rope, cache)
+        self.append_context(h_ctx, ctx_pos, rope, cache)
         q = self.q_norm(self.q_proj(x).reshape(b, length, self.n_heads, -1)).transpose(0, 2, 1, 3)
         q = rope(q, offset=block_pos)
         blk_k, blk_v = self._kv(x, rope, block_pos)
-        keys = mx.concatenate([ctx_k, blk_k], axis=2)
-        values = mx.concatenate([ctx_v, blk_v], axis=2)
+        keys, values, n_ctx = cache.with_block(blk_k, blk_v)
         mask: mx.array | None = None
         if self.is_causal and length > 1:
-            n_ctx = ctx_k.shape[2]
             qi = mx.arange(length)[:, None]
             kj = mx.arange(n_ctx + length)[None]
             mask = (kj < n_ctx) | (kj - n_ctx <= qi)
@@ -177,7 +235,7 @@ class DraftLayer(nn.Module):
         ctx_pos: int,
         block_pos: int,
         rope: RopeFn,
-        cache: RotatingKVCache,
+        cache: CtxCache,
     ) -> mx.array:
         h = x + self.self_attn(self.input_layernorm(x), h_ctx, ctx_pos, block_pos, rope, cache)
         return h + self.mlp(self.post_attention_layernorm(h))
@@ -203,36 +261,37 @@ class DraftModel(nn.Module):
             ),
         )
 
-    def make_cache(self, window: int, sink: int) -> list[RotatingKVCache]:
+    def make_cache(self, window: int, sink: int) -> list[CtxCache]:
         """Capped context caches: sliding layers keep ``min(window,
         sliding_window) - 1`` positions, full-attention layers ``sink`` +
         ``window``."""
-        caches: list[RotatingKVCache] = []
+        caches: list[CtxCache] = []
         for t in self.cfg.layer_types:
             if t == "sliding_attention":
                 w = min(window, self.cfg.sliding_window) if self.cfg.sliding_window else window
-                caches.append(RotatingKVCache(max_size=max(1, w - 1), keep=0))
+                caches.append(CtxCache(0, max(1, w - 1)))
             else:
-                caches.append(RotatingKVCache(max_size=sink + window, keep=sink))
+                caches.append(CtxCache(sink, window))
         return caches
 
     def context(self, fc_out: mx.array) -> mx.array:
         """``hidden_norm`` over the summed per-rank ``fc`` partials."""
         return self.hidden_norm(fc_out)
 
-    def prime(self, h_ctx: mx.array, ctx_pos: int, caches: list[RotatingKVCache]) -> None:
+    def prime(self, h_ctx: mx.array, ctx_pos: int, caches: list[CtxCache]) -> None:
         """Append context features for positions ``[ctx_pos, ctx_pos + n)``
         without drafting (used once after prefill)."""
         for layer, c in zip(self.layers, caches, strict=True):
-            keys, values = layer.self_attn.append_context(h_ctx, ctx_pos, self._rope, c)
-            mx.eval(keys, values)
+            layer.self_attn.append_context(h_ctx, ctx_pos, self._rope, c)
+            assert c.keys is not None and c.values is not None
+            mx.eval(c.keys, c.values)
 
     def propose(
         self,
         block_ids: mx.array,
         h_ctx: mx.array,
         ctx_pos: int,
-        caches: list[RotatingKVCache],
+        caches: list[CtxCache],
         embed: Callable[[mx.array], mx.array],
         lm_head: Callable[[mx.array], mx.array],
     ) -> mx.array:
