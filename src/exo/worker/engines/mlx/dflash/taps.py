@@ -79,14 +79,19 @@ class TapSink:
         return p
 
 
+def _hidden_of(out: object) -> mx.array:
+    if isinstance(out, tuple):
+        return cast(mx.array, cast(tuple[object, ...], out)[0])
+    return cast(mx.array, out)
+
+
 def _tap_class(base: type[nn.Module]) -> type[nn.Module]:
     def __call__(self: nn.Module, *args: object, **kwargs: object) -> object:
-        out = cast(Callable[..., object], base.__call__)(self, *args, **kwargs)
+        out: object = cast(Callable[..., object], base.__call__)(self, *args, **kwargs)
         attrs = cast(dict[str, object], self.__dict__)
         sink = cast(TapSink | None, attrs.get("_dflash_sink"))
         if sink is not None and sink.armed:
-            h = out[0] if isinstance(out, tuple) else out
-            sink.record(cast(int, attrs["_dflash_layer_id"]), cast(mx.array, h))
+            sink.record(cast(int, attrs["_dflash_layer_id"]), _hidden_of(out))
         return out
 
     return type(f"DFlashTap{base.__name__}", (base,), {"__call__": __call__})

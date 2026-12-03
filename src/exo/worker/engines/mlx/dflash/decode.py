@@ -126,7 +126,7 @@ class PrefillTapRecorder:
             self._tail_parts.append(partial[:, a - lo :])
         kept = [p for p in (self._sink_parts[-1:] + self._tail_parts[-1:])]
         if kept:
-            mx.eval(kept)
+            mx.eval(*kept)
         self.offset = hi
 
     def segments(self) -> list[tuple[int, int]]:

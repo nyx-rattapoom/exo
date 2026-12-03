@@ -28,6 +28,7 @@ MIT), all deliberate:
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -112,7 +113,7 @@ class DraftAttention(nn.Module):
         self.n_heads = cfg.num_attention_heads
         self.n_kv_heads = cfg.num_key_value_heads
         self.head_dim = cfg.head_dim
-        self.scale = cfg.head_dim**-0.5
+        self.scale: float = 1.0 / math.sqrt(cfg.head_dim)
         self.is_sliding = cfg.layer_types[layer_idx] == "sliding_attention"
         self.is_causal = self.is_sliding if cfg.is_causal is None else cfg.is_causal
         self.q_proj = nn.Linear(d, self.n_heads * cfg.head_dim, bias=False)
@@ -132,8 +133,8 @@ class DraftAttention(nn.Module):
         self, h_ctx: mx.array, ctx_pos: int, rope: RopeFn, cache: RotatingKVCache
     ) -> tuple[mx.array, mx.array]:
         k, v = self._kv(h_ctx, rope, ctx_pos)
-        keys, values = cache.update_and_fetch(k, v)
-        return keys, values
+        update = cast(Callable[[mx.array, mx.array], tuple[mx.array, mx.array]], cache.update_and_fetch)
+        return update(k, v)
 
     def __call__(
         self,

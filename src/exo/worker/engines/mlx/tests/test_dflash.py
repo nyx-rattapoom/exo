@@ -18,6 +18,7 @@ from typing import cast
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+from mlx.utils import tree_flatten
 from mlx_lm.models.cache import RotatingKVCache
 from mlx_lm.models.qwen3_5 import TextModel, TextModelArgs
 from mlx_lm.tokenizer_utils import TokenizerWrapper
@@ -107,7 +108,7 @@ def _layer_outputs(model: TextModel, tokens: mx.array) -> list[mx.array]:
     ssm_mask = create_ssm_mask(h, cache[inner.ssm_idx])
     for layer, c in zip(inner.layers, cache, strict=True):
         mask = ssm_mask if layer.is_linear else fa_mask
-        h = layer(h, mask=mask, cache=c)
+        h = layer(h, mask=cast(mx.array | None, mask), cache=c)
         outs.append(h)
     return outs
 
@@ -132,7 +133,7 @@ def test_split_tap_partials_sum_to_fc() -> None:
 
 
 def _rt_for_recorder(sink: int, window: int) -> DflashRuntime:
-    return cast(DflashRuntime, type("R", (), {"sink": sink, "window": window})())
+    return cast(DflashRuntime, cast(object, type("R", (), {"sink": sink, "window": window})()))
 
 
 @pytest.mark.parametrize(
@@ -187,8 +188,8 @@ def test_draft_loads_and_proposes(tmp_path: Path, bits: int) -> None:
         "dflash_config": {"block_size": 16, "mask_token_id": MASK, "target_layer_ids": list(TAPS)},
     }
     (tmp_path / "config.json").write_text(json.dumps(cfg))
-    flat = dict(cast(list[tuple[str, mx.array]], nn.utils.tree_flatten(src.parameters())))
-    mx.save_safetensors(str(tmp_path / "model.safetensors"), flat)
+    flat = dict(cast(list[tuple[str, mx.array]], tree_flatten(src.parameters())))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), flat)  # pyright: ignore[reportUnknownMemberType]
     d = load_draft(tmp_path, bits=bits, group_size=32)
     target = _target(3)
     caches = d.make_cache(window=8, sink=2)
@@ -262,7 +263,7 @@ def _greedy(model: TextModel, prompt: list[int], n: int) -> list[int]:
 @pytest.mark.parametrize("block", [2, 4, 8])
 def test_greedy_dflash_matches_plain_decode(block: int) -> None:
     model = _target(7)
-    prompt = [int(x) for x in mx.random.randint(0, VOCAB - 1, (37,)).tolist()]
+    prompt = cast(list[int], mx.random.randint(0, VOCAB - 1, (37,)).tolist())
     n_new = 40
     ref = prompt + _greedy(model, prompt, n_new + block)
     cfg = _draft_cfg(block)
@@ -286,8 +287,8 @@ def test_greedy_dflash_matches_plain_decode(block: int) -> None:
 
     got: list[int] = []
     for resp in dflash_stream_generate(
-        model=cast(Model, model),
-        tokenizer=cast(TokenizerWrapper, _Tok()),
+        model=cast(Model, cast(object, model)),
+        tokenizer=cast(TokenizerWrapper, cast(object, _Tok())),
         rt=rt,
         last_tokens=mx.array(prompt[-2:]),
         max_tokens=n_new,
