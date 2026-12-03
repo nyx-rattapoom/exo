@@ -50,6 +50,11 @@ from exo.worker.engines.mlx.constants import (
 )
 from exo.worker.engines.mlx.generator.remote_prefill import remote_prefill
 from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
+from exo.worker.engines.mlx.dflash.decode import (
+    dflash_stream_generate,
+    get_dflash_runtime,
+    record_during_prefill,
+)
 from exo.worker.engines.mlx.mtp.decode import (
     get_runtime,
     mtp_stream_generate,
@@ -668,7 +673,16 @@ def mlx_generate(
         if mtp_rt is not None and mtp_rt.head is not None
         else None
     )
-    with maybe_vision_ctx, prime_during_prefill(mtp_rt, prompt_tokens, mtp_head_cache):
+    dflash_rt = get_dflash_runtime(model)
+    if dflash_rt is not None and (vision is not None or use_remote):
+        dflash_rt = None
+    with (
+        maybe_vision_ctx,
+        prime_during_prefill(mtp_rt, prompt_tokens, mtp_head_cache),
+        record_during_prefill(
+            dflash_rt, prefix_hit_length, len(all_prompt_tokens)
+        ) as dflash_recorder,
+    ):
         if use_remote and task.prefill_endpoint is not None:
             try:
                 prefill_tps, prefill_tokens, ssm_snapshots_list = remote_prefill(
@@ -740,7 +754,20 @@ def mlx_generate(
     logger.info("Starting decode")
     mx_barrier(group)
 
-    if mtp_rt is not None:
+    if dflash_rt is not None:
+        token_stream = dflash_stream_generate(
+            model=model,
+            tokenizer=tokenizer,
+            rt=dflash_rt,
+            last_tokens=last_token,
+            max_tokens=max_tokens,
+            sampler=sampler,
+            logits_processors=logits_processors,
+            cache=caches,
+            recorder=dflash_recorder,
+            prompt_tokens_total=len(all_prompt_tokens),
+        )
+    elif mtp_rt is not None:
         token_stream = mtp_stream_generate(
             model=model,
             tokenizer=tokenizer,

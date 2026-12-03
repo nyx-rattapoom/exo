@@ -1,0 +1,268 @@
+"""DFlash block-diffusion draft model (z-lab ``DFlashDraftModel``) for MLX.
+
+The draft is a small Qwen3-style stack (6 layers for Qwen3.6-35B-A3B) that
+proposes a whole block in ONE forward: its input is ``[anchor, MASK x (T-1)]``
+and every block position cross-attends to *context features* - the target's
+hidden states at a few fixed layers (``target_layer_ids``), concatenated and
+projected by ``fc`` then ``hidden_norm``. The draft has no embedding or LM head
+of its own; it borrows the target's ``embed_tokens`` and ``lm_head``.
+
+Context features are cached per draft layer as projected K/V (only committed
+positions are ever appended; block K/V are concatenated per call and never
+cached), so a decode round only feeds the features of the positions the last
+verify committed.
+
+Differences from the reference implementation (z-lab/dflash ``model_mlx.py``,
+MIT), all deliberate:
+  * explicit absolute positions instead of cache offsets, because the context
+    cache is capped (sliding layers keep ``window - 1`` positions, the
+    full-attention layer keeps ``sink`` + ``window`` positions) so 128k prompts
+    stay flat in memory;
+  * the context part of the attention mask is all-visible (the reference masks
+    the oldest <= T-1 of 4095 keys in sliding layers, by ring index, not by
+    position);
+  * ``fc`` is applied by the caller in per-rank column slices (see ``taps.py``):
+    under pipeline parallelism each rank owns half of the tapped layers.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import cast
+
+import mlx.core as mx
+import mlx.nn as nn
+from mlx_lm.models.cache import RotatingKVCache
+from mlx_lm.models.qwen3 import MLP
+from mlx_lm.models.rope_utils import initialize_rope
+
+
+@dataclass(frozen=True)
+class DraftConfig:
+    hidden_size: int
+    num_hidden_layers: int
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    intermediate_size: int
+    rms_norm_eps: float
+    rope_theta: float
+    rope_scaling: dict[str, object] | None
+    max_position_embeddings: int
+    block_size: int
+    target_layer_ids: tuple[int, ...]
+    mask_token_id: int
+    layer_types: tuple[str, ...]
+    sliding_window: int
+    is_causal: bool | None
+
+    @staticmethod
+    def from_dir(path: Path) -> DraftConfig:
+        with open(path / "config.json") as f:
+            cfg = cast(dict[str, object], json.load(f))
+        dflash = cast(dict[str, object], cfg.get("dflash_config") or {})
+        rope = cast(
+            dict[str, object] | None, cfg.get("rope_parameters") or cfg.get("rope_scaling")
+        )
+        n_layers = int(cast(int, cfg["num_hidden_layers"]))
+        layer_types = tuple(
+            cast(list[str], cfg.get("layer_types") or ["full_attention"] * n_layers)
+        )
+        if len(layer_types) != n_layers:
+            raise ValueError("draft layer_types length must match num_hidden_layers")
+        unknown = set(layer_types) - {"full_attention", "sliding_attention"}
+        if unknown:
+            raise ValueError(f"unsupported draft layer types {sorted(unknown)}")
+        archs = cast(list[str], cfg.get("architectures") or [])
+        if "DFlashDraftModel" not in archs:
+            raise ValueError(f"not a DFlash (v1) draft: architectures={archs}")
+        rope_theta = cfg.get("rope_theta")
+        if rope_theta is None and rope is not None:
+            rope_theta = rope.get("rope_theta")
+        return DraftConfig(
+            hidden_size=int(cast(int, cfg["hidden_size"])),
+            num_hidden_layers=n_layers,
+            num_attention_heads=int(cast(int, cfg["num_attention_heads"])),
+            num_key_value_heads=int(cast(int, cfg["num_key_value_heads"])),
+            head_dim=int(cast(int, cfg["head_dim"])),
+            intermediate_size=int(cast(int, cfg["intermediate_size"])),
+            rms_norm_eps=float(cast(float, cfg["rms_norm_eps"])),
+            rope_theta=float(cast(float, rope_theta if rope_theta is not None else 10000.0)),
+            rope_scaling=rope,
+            max_position_embeddings=int(cast(int, cfg["max_position_embeddings"])),
+            block_size=int(cast(int, dflash.get("block_size", cfg.get("block_size", 16)))),
+            target_layer_ids=tuple(int(i) for i in cast(list[int], dflash["target_layer_ids"])),
+            mask_token_id=int(cast(int, dflash["mask_token_id"])),
+            layer_types=layer_types,
+            sliding_window=int(cast(int, cfg.get("sliding_window") or 0)),
+            is_causal=cast(bool | None, cfg.get("is_causal")),
+        )
+
+
+RopeFn = Callable[..., mx.array]
+
+
+class DraftAttention(nn.Module):
+    def __init__(self, cfg: DraftConfig, layer_idx: int):
+        super().__init__()
+        d = cfg.hidden_size
+        self.n_heads = cfg.num_attention_heads
+        self.n_kv_heads = cfg.num_key_value_heads
+        self.head_dim = cfg.head_dim
+        self.scale = cfg.head_dim**-0.5
+        self.is_sliding = cfg.layer_types[layer_idx] == "sliding_attention"
+        self.is_causal = self.is_sliding if cfg.is_causal is None else cfg.is_causal
+        self.q_proj = nn.Linear(d, self.n_heads * cfg.head_dim, bias=False)
+        self.k_proj = nn.Linear(d, self.n_kv_heads * cfg.head_dim, bias=False)
+        self.v_proj = nn.Linear(d, self.n_kv_heads * cfg.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.n_heads * cfg.head_dim, d, bias=False)
+        self.q_norm = nn.RMSNorm(cfg.head_dim, eps=cfg.rms_norm_eps)
+        self.k_norm = nn.RMSNorm(cfg.head_dim, eps=cfg.rms_norm_eps)
+
+    def _kv(self, x: mx.array, rope: RopeFn, pos: int) -> tuple[mx.array, mx.array]:
+        b, n, _ = x.shape
+        k = self.k_norm(self.k_proj(x).reshape(b, n, self.n_kv_heads, -1)).transpose(0, 2, 1, 3)
+        v = self.v_proj(x).reshape(b, n, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
+        return rope(k, offset=pos), v
+
+    def append_context(
+        self, h_ctx: mx.array, ctx_pos: int, rope: RopeFn, cache: RotatingKVCache
+    ) -> tuple[mx.array, mx.array]:
+        k, v = self._kv(h_ctx, rope, ctx_pos)
+        keys, values = cache.update_and_fetch(k, v)
+        return keys, values
+
+    def __call__(
+        self,
+        x: mx.array,
+        h_ctx: mx.array,
+        ctx_pos: int,
+        block_pos: int,
+        rope: RopeFn,
+        cache: RotatingKVCache,
+    ) -> mx.array:
+        b, length, _ = x.shape
+        ctx_k, ctx_v = self.append_context(h_ctx, ctx_pos, rope, cache)
+        q = self.q_norm(self.q_proj(x).reshape(b, length, self.n_heads, -1)).transpose(0, 2, 1, 3)
+        q = rope(q, offset=block_pos)
+        blk_k, blk_v = self._kv(x, rope, block_pos)
+        keys = mx.concatenate([ctx_k, blk_k], axis=2)
+        values = mx.concatenate([ctx_v, blk_v], axis=2)
+        mask: mx.array | None = None
+        if self.is_causal and length > 1:
+            n_ctx = ctx_k.shape[2]
+            qi = mx.arange(length)[:, None]
+            kj = mx.arange(n_ctx + length)[None]
+            mask = (kj < n_ctx) | (kj - n_ctx <= qi)
+        out = mx.fast.scaled_dot_product_attention(q, keys, values, scale=self.scale, mask=mask)
+        return self.o_proj(out.transpose(0, 2, 1, 3).reshape(b, length, -1))
+
+
+class DraftLayer(nn.Module):
+    def __init__(self, cfg: DraftConfig, layer_idx: int):
+        super().__init__()
+        self.self_attn = DraftAttention(cfg, layer_idx)
+        self.mlp = MLP(cfg.hidden_size, cfg.intermediate_size)
+        self.input_layernorm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.post_attention_layernorm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+
+    def __call__(
+        self,
+        x: mx.array,
+        h_ctx: mx.array,
+        ctx_pos: int,
+        block_pos: int,
+        rope: RopeFn,
+        cache: RotatingKVCache,
+    ) -> mx.array:
+        h = x + self.self_attn(self.input_layernorm(x), h_ctx, ctx_pos, block_pos, rope, cache)
+        return h + self.mlp(self.post_attention_layernorm(h))
+
+
+class DraftModel(nn.Module):
+    def __init__(self, cfg: DraftConfig):
+        super().__init__()
+        self.cfg = cfg
+        concat_dim = len(cfg.target_layer_ids) * cfg.hidden_size
+        self.fc = nn.Linear(concat_dim, cfg.hidden_size, bias=False)
+        self.hidden_norm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.layers = [DraftLayer(cfg, i) for i in range(cfg.num_hidden_layers)]
+        self.norm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self._rope = cast(
+            RopeFn,
+            initialize_rope(
+                dims=cfg.head_dim,
+                base=cfg.rope_theta,
+                traditional=False,
+                scaling_config=cfg.rope_scaling,
+                max_position_embeddings=cfg.max_position_embeddings,
+            ),
+        )
+
+    def make_cache(self, window: int, sink: int) -> list[RotatingKVCache]:
+        """Capped context caches: sliding layers keep ``min(window,
+        sliding_window) - 1`` positions, full-attention layers ``sink`` +
+        ``window``."""
+        caches: list[RotatingKVCache] = []
+        for t in self.cfg.layer_types:
+            if t == "sliding_attention":
+                w = min(window, self.cfg.sliding_window) if self.cfg.sliding_window else window
+                caches.append(RotatingKVCache(max_size=max(1, w - 1), keep=0))
+            else:
+                caches.append(RotatingKVCache(max_size=sink + window, keep=sink))
+        return caches
+
+    def context(self, fc_out: mx.array) -> mx.array:
+        """``hidden_norm`` over the summed per-rank ``fc`` partials."""
+        return self.hidden_norm(fc_out)
+
+    def prime(self, h_ctx: mx.array, ctx_pos: int, caches: list[RotatingKVCache]) -> None:
+        """Append context features for positions ``[ctx_pos, ctx_pos + n)``
+        without drafting (used once after prefill)."""
+        for layer, c in zip(self.layers, caches, strict=True):
+            keys, values = layer.self_attn.append_context(h_ctx, ctx_pos, self._rope, c)
+            mx.eval(keys, values)
+
+    def propose(
+        self,
+        block_ids: mx.array,
+        h_ctx: mx.array,
+        ctx_pos: int,
+        caches: list[RotatingKVCache],
+        embed: Callable[[mx.array], mx.array],
+        lm_head: Callable[[mx.array], mx.array],
+    ) -> mx.array:
+        """One draft forward. ``block_ids`` = ``[[anchor, MASK, ...]]`` sits at
+        absolute positions ``ctx_pos + n_ctx ...``; ``h_ctx`` [1, n_ctx, H] are
+        the (normed) features of the newly committed positions starting at
+        ``ctx_pos``. Returns argmax ids for block positions 1..T-1, [1, T-1]."""
+        block_pos = ctx_pos + h_ctx.shape[1]
+        h = embed(block_ids)
+        for layer, c in zip(self.layers, caches, strict=True):
+            h = layer(h, h_ctx, ctx_pos, block_pos, self._rope, c)
+        h = self.norm(h[:, 1:, :])
+        return mx.argmax(lm_head(h), axis=-1)
+
+
+def load_draft(path: Path, bits: int, group_size: int = 64) -> DraftModel:
+    """Load the draft from a directory with ``config.json`` + ``*.safetensors``.
+    ``bits`` in {0, 4, 8}: 0 keeps bf16. ``fc`` is never quantised (the caller
+    slices its columns per tapped layer)."""
+    cfg = DraftConfig.from_dir(path)
+    model = DraftModel(cfg)
+    weights: dict[str, mx.array] = {}
+    for f in sorted(path.glob("*.safetensors")):
+        weights.update(cast(dict[str, mx.array], mx.load(str(f))))
+    model.load_weights(list(weights.items()), strict=True)
+    if bits:
+
+        def predicate(p: str, m: nn.Module) -> bool:
+            return isinstance(m, nn.Linear) and p != "fc"
+
+        nn.quantize(model, group_size=group_size, bits=bits, class_predicate=predicate)
+    model.eval()
+    mx.eval(model.parameters())
+    return model

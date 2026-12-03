@@ -25,6 +25,7 @@ from exo.worker.runner.llm_inference.batch_generator import (
 from exo.worker.runner.llm_inference.tool_parsers import make_mlx_parser
 
 from .cache import KVPrefixCache
+from .dflash.decode import get_dflash_runtime
 from .mtp.decode import get_runtime
 from .types import Model
 from .utils_mlx import (
@@ -42,7 +43,7 @@ def generates_in_batches(model: nn.Module) -> bool:
     family whose cache can't be batched."""
     if os.environ.get("EXO_NO_BATCH"):
         return False
-    if get_runtime(model) is not None:
+    if get_runtime(model) is not None or get_dflash_runtime(model) is not None:
         return False
     architecture = architecture_for_model(model)
     return architecture is None or architecture.batched_generation

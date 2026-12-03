@@ -76,6 +76,7 @@ from exo.worker.engines.mlx.auto_parallel import (
     pipeline_auto_parallel,
     tensor_auto_parallel,
 )
+from exo.worker.engines.mlx.dflash.attach import maybe_attach_dflash
 from exo.worker.engines.mlx.mtp.attach import maybe_attach_mtp
 from exo.worker.engines.mlx.sharding.pipeline import get_inner_model, get_layers
 from exo.worker.engines.mlx.types import Model
@@ -273,13 +274,14 @@ def load_mlx_items(
         end_time = time.perf_counter()
         logger.info(f"Time taken to load model: {(end_time - start_time):.2f}s")
         tokenizer = get_tokenizer(model_path, bound_instance.bound_shard)
-        maybe_attach_mtp(
-            model,
-            model_path,
-            group=None,
-            is_last_rank=True,
-            card_mtp=bound_instance.bound_shard.model_card.mtp,
-        )
+        if not maybe_attach_dflash(model, group=None, is_last_rank=True, start_layer=0):
+            maybe_attach_mtp(
+                model,
+                model_path,
+                group=None,
+                is_last_rank=True,
+                card_mtp=bound_instance.bound_shard.model_card.mtp,
+            )
 
     else:
         logger.info("Starting distributed init")
@@ -366,13 +368,20 @@ def shard_and_load(
             logger.info(f"loading model from {model_path} with pipeline parallelism")
             model = yield from pipeline_auto_parallel(model, group, shard_metadata)
             mx.eval(model.parameters())
-            maybe_attach_mtp(
+            is_last_rank = shard_metadata.device_rank == shard_metadata.world_size - 1
+            if not maybe_attach_dflash(
                 model,
-                model_path,
                 group=group,
-                is_last_rank=shard_metadata.device_rank == shard_metadata.world_size - 1,
-                card_mtp=shard_metadata.model_card.mtp,
-            )
+                is_last_rank=is_last_rank,
+                start_layer=shard_metadata.start_layer,
+            ):
+                maybe_attach_mtp(
+                    model,
+                    model_path,
+                    group=group,
+                    is_last_rank=is_last_rank,
+                    card_mtp=shard_metadata.model_card.mtp,
+                )
         case CfgShardMetadata():
             raise ValueError(
                 "CfgShardMetadata is not supported for text model loading - "
