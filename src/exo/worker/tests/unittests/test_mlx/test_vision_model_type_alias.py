@@ -3,7 +3,6 @@
 Qwen3.5's, and mlx-vlm's Qwen3.5 vision model refuses any other type name, so exo gives an
 aliased model's vision config its alias's name (models/qwen3/spec.py)."""
 
-import pytest
 from mlx_vlm.models.qwen3_5.config import VisionConfig
 from mlx_vlm.models.qwen3_5.vision import VisionModel
 
@@ -29,9 +28,21 @@ CHECKPOINT_VISION_CONFIG: dict[str, object] = {
 
 def test_qwen4_exp_vision_config_loads_as_qwen3_5() -> None:
     config = VisionConfig(**_filter_config(VisionConfig, CHECKPOINT_VISION_CONFIG))
-    with pytest.raises(ValueError, match="Unsupported model type"):
-        VisionModel(config)
+    # Newer mlx-vlm refuses the name ("Unsupported model type"); 0.7.4, which this fork
+    # pins on darwin, accepts it. Either way the alias gives it Qwen3.5's.
     _alias_vision_model_type(config, "qwen4_exp")
+    assert config.model_type == "qwen3_5"
+    VisionModel(config)
+
+
+def test_qwen4_moe_vision_config_loads_as_qwen3_5() -> None:
+    """Qwen4 MoE's vision config says qwen4_moe_vision (the model's type is qwen4_moe)."""
+    config = VisionConfig(
+        **_filter_config(
+            VisionConfig, {**CHECKPOINT_VISION_CONFIG, "model_type": "qwen4_moe_vision"}
+        )
+    )
+    _alias_vision_model_type(config, "qwen4_moe")
     assert config.model_type == "qwen3_5"
     VisionModel(config)
 

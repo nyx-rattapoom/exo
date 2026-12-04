@@ -158,7 +158,11 @@ def _alias_vision_model_type(vision_config: object, model_type: str) -> None:
     models accept only the type names they were written for (Qwen3.5's rejects
     ``qwen4_exp``, the type Qwen3.8-Flash-Next's checkpoint gives its vision config)."""
     aliased = _MLX_VLM_MODEL_TYPE_ALIASES.get(model_type)
-    if aliased is not None and getattr(vision_config, "model_type", None) == model_type:
+    # Qwen4 MoE's vision config says ``qwen4_moe_vision``
+    if aliased is not None and getattr(vision_config, "model_type", None) in (
+        model_type,
+        f"{model_type}_vision",
+    ):
         setattr(vision_config, "model_type", aliased)  # noqa: B010
 
 
@@ -444,12 +448,37 @@ class VisionEncoder:
             + (f", projector: {n_proj / 1e6:.1f}M params" if n_proj else "")
         )
 
+    def _unflatten_patch_embedding(self, vision_weights: dict[str, mx.array]) -> None:
+        """mlx-community's Qwen4 MoE conversions store the Conv3d patch embedding as a
+        Linear: the torch kernel (out, C, T, P, P) flattened. mlx-vlm's Qwen3.5 tower takes
+        the MLX Conv3d layout (out, T, P, P, C)."""
+        key = "patch_embed.proj.weight"
+        weight = vision_weights.get(key)
+        if weight is None or weight.ndim != 2:
+            return
+        try:
+            target = cast(mx.array, self._vision_tower.patch_embed.proj.weight)  # type: ignore
+        except AttributeError:
+            return
+        if target.ndim != 5:
+            return
+        out, frames, height, width, channels = tuple(target.shape)
+        if weight.shape != (out, channels * frames * height * width):
+            raise ValueError(
+                f"Vision patch embedding of shape {tuple(weight.shape)} does not fit the "
+                f"tower's {tuple(target.shape)}"
+            )
+        vision_weights[key] = weight.reshape(
+            out, channels, frames, height, width
+        ).transpose(0, 2, 3, 4, 1)
+
     def _load_weights_from_model_repo(self) -> None:
         safetensors_files = sorted(self._model_path.glob("*.safetensors"))
         if not safetensors_files:
             raise FileNotFoundError(f"No safetensors files found in {self._model_path}")
 
-        vision_prefixes = ["vision_tower.", "model.visual."]
+        # model.vision_tower.: mlx-community's Qwen4 MoE conversions
+        vision_prefixes = ["vision_tower.", "model.vision_tower.", "model.visual."]
         projector_prefixes = [
             "embed_vision.",
             "multi_modal_projector.",
@@ -492,6 +521,7 @@ class VisionEncoder:
             )
 
         assert self._vision_tower is not None
+        self._unflatten_patch_embedding(vision_weights)
         if needs_sanitize:
             sanitize: Callable[[dict[str, mx.array]], dict[str, mx.array]] | None = (
                 getattr(self._vision_tower, "sanitize", None)

@@ -1,4 +1,5 @@
-"""Qwen3.8-Flash-Next (config model_type ``qwen4_exp``), text only: MLX model definition.
+"""Qwen3.8-Flash-Next (config model_type ``qwen4_exp``) and Qwen4 MoE (``qwen4_moe``, e.g.
+Qwen4-35B-A3B: the same architecture), text only: MLX model definition.
 
 Provenance:
 - Ported from ``mlx_lm/models/qwen4_exp.py`` in rltakashige/mlx-lm at commit
@@ -178,6 +179,11 @@ class TextArgs(BaseModelArgs):
                 "full_attention" if (i + 1) % interval == 0 else "linear_attention"
                 for i in range(self.num_hidden_layers)
             ]
+        # transformers saves the QSA layers as "indexed_attention" (Qwen4 MoE configs)
+        self.layer_types = [
+            "full_attention" if kind == "indexed_attention" else kind
+            for kind in self.layer_types
+        ]
         # A truncated config keeps the first num_hidden_layers entries
         self.layer_types = self.layer_types[: self.num_hidden_layers]
         self.ple_layer_ids = sorted(set(self.ple_layer_ids))
@@ -453,7 +459,7 @@ class NGramHasher:
 
 
 _SHARD_KEY = re.compile(
-    r"^(?P<prefix>.*\.ple\.ple_embedding\.ngram_embedding)\.(?:shards\.|shard_)"
+    r"^(?P<prefix>.*\.ple\.ple_embedding\.ngram_embedding)\.(?:shards\.|shard_)?"
     r"(?P<shard>\d+)\.(?P<name>weight|scales|biases)$"
 )
 _FLOAT_DTYPES: dict[str, np.dtype[np.generic]] = {
@@ -629,7 +635,12 @@ class NGramEmbedding(nn.Module):
         return self._table
 
     def attach(self, table: NGramTable) -> None:
-        if table.rows != self.hasher.rows or table.width != self.width:
+        # The table's rows are the heads' tables back to back, padded to a multiple of
+        # make_ngram_vocab_size_divisible_by (the official and Qwen3.8 mlx-community
+        # layouts) or not (mlx-community's Qwen4 MoE conversions: one shard per head, of
+        # exactly its size). Row ids never reach the padding.
+        unpadded = cast(int, self.hasher.sizes.sum())
+        if table.rows not in (self.hasher.rows, unpadded) or table.width != self.width:
             raise ValueError(
                 f"qwen4_exp: the n-gram table has {table.rows} rows of width "
                 f"{table.width}, the config gives {self.hasher.rows} of {self.width}"
@@ -1173,7 +1184,9 @@ class Attention(nn.Module):
         outs: list[mx.array] = []
         for start in range(0, length, rows):
             stop = min(length, start + rows)
-            visible = offset + stop  # keys these rows can see; later ones are masked anyway
+            visible = (
+                offset + stop
+            )  # keys these rows can see; later ones are masked anyway
             selected = (
                 idx.select_rows(
                     idx_queries[:, start:stop], pooled, offset + start, visible
@@ -1510,7 +1523,13 @@ def _rename(key: str) -> str:
     return "language_model.model." + key.removeprefix("model.")
 
 
-_DROPPED_PREFIXES = ("vision_tower.", "model.visual.", "visual.", "mtp.")
+_DROPPED_PREFIXES = (
+    "vision_tower.",
+    "model.vision_tower.",
+    "model.visual.",
+    "visual.",
+    "mtp.",
+)
 _PER_EXPERT_KEY = re.compile(
     r"^(?P<mlp>.*\.mlp)\.experts\.(?P<expert>\d+)\.(?P<proj>gate_proj|up_proj|down_proj)\.weight$"
 )
@@ -1801,3 +1820,9 @@ class Model(nn.Module):
             return not path.endswith("A_log")
 
         return predicate
+
+
+class Qwen4MoeModel(Model):
+    """Qwen4 MoE (config model_type ``qwen4_moe``, e.g. Qwen4-35B-A3B): the qwen4_exp
+    architecture under another name. A class of its own because exo registers each model
+    class for one model_type."""
