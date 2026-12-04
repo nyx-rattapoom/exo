@@ -57,6 +57,7 @@ import os
 import re
 import struct
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -583,6 +584,54 @@ class NGramTable:
                 for key in names.values()
             }
         )
+        self._packed: npt.NDArray[np.uint8] | None = None
+        self._cache: _RowCache | None = None
+        self._words = 0
+        self._groups = 0
+        self._scale_numpy: np.dtype[np.generic] = np.dtype("<u2")
+        self._stats = os.environ.get("EXO_NGRAM_STATS", "0") == "1"
+        if self.bits:
+            self._words = int(np.size(first.weight, 1))
+            self._groups = width // self.group_size
+            self._scale_numpy = cast(npt.NDArray[np.generic], first.scales).dtype
+            if _env_flag("EXO_NGRAM_PACKED"):
+                self._packed = self._open_packed(packed_table_path(model_path, prefix))
+                self.files = [packed_table_path(model_path, prefix)]
+            cache_mb = int(os.environ.get("EXO_NGRAM_CACHE_MB", "0") or 0)
+            if cache_mb > 0:
+                self._cache = _RowCache(
+                    cache_mb, self._words, self._groups, self._scale_numpy
+                )
+
+    @property
+    def row_bytes(self) -> int:
+        """Bytes of one quantised row in the packed layout: its weight words, then its
+        scales, then its biases."""
+        return 4 * self._words + 2 * self._groups * self._scale_numpy.itemsize
+
+    def _open_packed(self, path: Path) -> npt.NDArray[np.uint8]:
+        meta_path = path.with_suffix(".json")
+        if not path.exists() or not meta_path.exists():
+            raise ValueError(
+                f"qwen4_exp: EXO_NGRAM_PACKED is set but {path} is missing "
+                "(scripts/pack_ngram_table.py writes it)"
+            )
+        meta = cast(dict[str, object], json.loads(meta_path.read_text()))
+        expected = {
+            "rows": self.rows,
+            "row_bytes": self.row_bytes,
+            "starts": cast(list[int], self.starts.tolist()),
+        }
+        if any(meta.get(key) != value for key, value in expected.items()):
+            raise ValueError(f"qwen4_exp: {path} does not match this checkpoint")
+        if path.stat().st_size != self.rows * self.row_bytes:
+            raise ValueError(f"qwen4_exp: {path} is truncated")
+        return cast(
+            npt.NDArray[np.uint8],
+            np.memmap(
+                path, dtype=np.uint8, mode="r", shape=(self.rows, self.row_bytes)
+            ),
+        )
 
     def prewarm(self) -> None:
         """Read the table's files once so that row reads hit the page cache (a cold row
@@ -593,31 +642,189 @@ class NGramTable:
                 while fh.readinto(buffer):
                     pass
 
+    def read_raw(
+        self, rows: IntArray
+    ) -> tuple[
+        npt.NDArray[np.uint32], npt.NDArray[np.generic], npt.NDArray[np.generic]
+    ]:
+        """The quantised rows ``rows`` (sorted global row ids) as stored: weight words,
+        scales and biases, from the packed copy when it is open."""
+        if self._packed is not None:
+            block = np.asarray(self._packed[rows])
+            w_end = 4 * self._words
+            s_end = w_end + self._groups * self._scale_numpy.itemsize
+            weight = np.ascontiguousarray(block[:, :w_end]).view(np.uint32)
+            scales = np.ascontiguousarray(block[:, w_end:s_end]).view(self._scale_numpy)
+            biases = np.ascontiguousarray(block[:, s_end:]).view(self._scale_numpy)
+            return weight, scales, biases
+        weight = np.empty((len(rows), self._words), dtype=np.uint32)
+        scales = np.empty((len(rows), self._groups), dtype=self._scale_numpy)
+        biases = np.empty((len(rows), self._groups), dtype=self._scale_numpy)
+        shard_of = np.searchsorted(self.starts, rows, side="right") - 1
+        starts = cast(list[int], self.starts.tolist())
+        for shard in cast(list[int], np.unique(shard_of).tolist()):
+            selected = np.flatnonzero(np.equal(shard_of, shard))
+            local: IntArray = np.take(rows, selected) - np.int64(starts[shard])
+            table = self.shards[shard]
+            assert table.scales is not None and table.biases is not None
+            weight[selected] = table.weight[local]
+            scales[selected] = table.scales[local]
+            biases[selected] = table.biases[local]
+        return weight, scales, biases
+
+    def _dequantize_raw(
+        self,
+        weight: npt.NDArray[np.uint32],
+        scales: npt.NDArray[np.generic],
+        biases: npt.NDArray[np.generic],
+    ) -> FloatArray:
+        scale_dtype = self.shards[0].scale_dtype
+        per_word = 32 // self.bits
+        shifts = (self.bits * np.arange(per_word, dtype=np.uint32))[None, None]
+        mask = np.uint32((1 << self.bits) - 1)
+        values = (weight.astype(np.uint32)[..., None] >> shifts) & mask
+        values = values.reshape(len(weight), -1, self.group_size).astype(np.float32)
+        scale = _to_float32(scales, scale_dtype)
+        bias = _to_float32(biases, scale_dtype)
+        return (values * scale[..., None] + bias[..., None]).reshape(len(weight), -1)
+
     def _dequantize(self, shard: _TableShard, rows: IntArray) -> FloatArray:
         weight = np.asarray(shard.weight[rows])
         if shard.weight_dtype != "U32":
             return _to_float32(weight, shard.weight_dtype)
         assert shard.scales is not None and shard.biases is not None
-        per_word = 32 // self.bits
-        shifts = (self.bits * np.arange(per_word, dtype=np.uint32))[None, None]
-        mask = np.uint32((1 << self.bits) - 1)
-        values = (weight.astype(np.uint32)[..., None] >> shifts) & mask
-        values = values.reshape(len(rows), -1, self.group_size).astype(np.float32)
-        scales = _to_float32(np.asarray(shard.scales[rows]), shard.scale_dtype)
-        biases = _to_float32(np.asarray(shard.biases[rows]), shard.scale_dtype)
-        return (values * scales[..., None] + biases[..., None]).reshape(len(rows), -1)
+        return self._dequantize_raw(
+            cast(npt.NDArray[np.uint32], weight),
+            np.asarray(shard.scales[rows]),
+            np.asarray(shard.biases[rows]),
+        )
 
     def __call__(self, ids: IntArray) -> FloatArray:
         """Rows (n, width) in float32 of the row ids ``ids`` (n,)."""
+        began = time.perf_counter()
         unique, inverse = np.unique(ids, return_inverse=True)
-        out = np.empty((len(unique), self.width), dtype=np.float32)
-        shard_of = np.searchsorted(self.starts, unique, side="right") - 1
-        starts = cast(list[int], self.starts.tolist())
-        for shard in cast(list[int], np.unique(shard_of).tolist()):
-            selected = np.flatnonzero(np.equal(shard_of, shard))
-            local: IntArray = np.take(unique, selected) - np.int64(starts[shard])
-            out[selected] = self._dequantize(self.shards[shard], local)
+        if not self.bits:
+            out = np.empty((len(unique), self.width), dtype=np.float32)
+            shard_of = np.searchsorted(self.starts, unique, side="right") - 1
+            starts = cast(list[int], self.starts.tolist())
+            for shard in cast(list[int], np.unique(shard_of).tolist()):
+                selected = np.flatnonzero(np.equal(shard_of, shard))
+                local: IntArray = np.take(unique, selected) - np.int64(starts[shard])
+                out[selected] = self._dequantize(self.shards[shard], local)
+            return out[inverse]
+        if self._cache is None:
+            raw = self.read_raw(unique)
+            hits = 0
+        else:
+            raw, hits = self._cache.gather(unique, self.read_raw)
+        read = time.perf_counter()
+        out = self._dequantize_raw(*raw)
+        if self._stats and len(ids) >= 256:
+            from exo.worker.runner.bootstrap import logger
+
+            logger.info(
+                f"n-gram rows: {len(ids)} ids, {len(unique)} unique, {hits} from the "
+                f"row cache, read {1000 * (read - began):.1f} ms, total "
+                f"{1000 * (time.perf_counter() - began):.1f} ms"
+            )
         return out[inverse]
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes")
+
+
+_PACKED_ROOT = Path.home() / ".exo" / "ngram"
+
+
+def packed_table_path(model_path: Path, prefix: str) -> Path:
+    """Where scripts/pack_ngram_table.py writes the row-interleaved copy of the table under
+    ``prefix`` of the checkpoint at ``model_path``."""
+    layer = re.search(r"layers\.(\d+)\.", prefix)
+    return _PACKED_ROOT / model_path.name / f"layer{layer[1] if layer else 0}.packed"
+
+
+def write_packed_table(
+    table: "NGramTable", path: Path, chunk_rows: int = 1 << 20
+) -> None:
+    """Write ``table``'s quantised rows interleaved (weight words, scales, biases of each
+    row together, NGramTable.row_bytes a row) to ``path``, with its metadata next to it,
+    so that a row read touches one page instead of three."""
+    if not table.bits:
+        raise ValueError("qwen4_exp: only quantised n-gram tables are packed")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(".partial")
+    with open(partial, "wb") as fh:
+        for start in range(0, table.rows, chunk_rows):
+            rows: IntArray = np.arange(
+                start, min(start + chunk_rows, table.rows), dtype=np.int64
+            )
+            weight, scales, biases = table.read_raw(rows)
+            block = np.concatenate(
+                [
+                    weight.view(np.uint8).reshape(len(rows), -1),
+                    np.ascontiguousarray(scales).view(np.uint8).reshape(len(rows), -1),
+                    np.ascontiguousarray(biases).view(np.uint8).reshape(len(rows), -1),
+                ],
+                axis=1,
+            )
+            fh.write(block.tobytes())
+    meta = {
+        "rows": table.rows,
+        "row_bytes": table.row_bytes,
+        "starts": cast(list[int], table.starts.tolist()),
+    }
+    path.with_suffix(".json").write_text(json.dumps(meta))
+    partial.rename(path)
+
+
+class _RowCache:
+    """A direct-mapped cache of quantised table rows in process memory (72 bytes a row for
+    a 4-bit width-128 table, against the 16 KB page the page cache keeps for each). Row ids
+    are hashes, so slot = id mod slots spreads them evenly."""
+
+    def __init__(
+        self, megabytes: int, words: int, groups: int, scale: np.dtype[np.generic]
+    ):
+        per_row = 8 + 4 * words + 2 * groups * scale.itemsize
+        self.slots = (megabytes << 20) // per_row
+        self.tags = np.full(self.slots, -1, dtype=np.int64)
+        self.weight = np.empty((self.slots, words), dtype=np.uint32)
+        self.scales = np.empty((self.slots, groups), dtype=scale)
+        self.biases = np.empty((self.slots, groups), dtype=scale)
+
+    def gather(
+        self,
+        rows: IntArray,
+        read: Callable[
+            [IntArray],
+            tuple[
+                npt.NDArray[np.uint32], npt.NDArray[np.generic], npt.NDArray[np.generic]
+            ],
+        ],
+    ) -> tuple[
+        tuple[npt.NDArray[np.uint32], npt.NDArray[np.generic], npt.NDArray[np.generic]],
+        int,
+    ]:
+        """The rows ``rows`` (sorted, unique): hits from the cache, misses through
+        ``read``, which then replace whatever held their slots."""
+        slot = rows % self.slots
+        hit = np.equal(self.tags[slot], rows)
+        weight = self.weight[slot]
+        scales = self.scales[slot]
+        biases = self.biases[slot]
+        missing = np.flatnonzero(~hit)
+        if len(missing):
+            m_weight, m_scales, m_biases = read(np.take(rows, missing))
+            weight[missing] = m_weight
+            scales[missing] = m_scales
+            biases[missing] = m_biases
+            m_slot = np.take(slot, missing)
+            self.tags[m_slot] = np.take(rows, missing)
+            self.weight[m_slot] = m_weight
+            self.scales[m_slot] = m_scales
+            self.biases[m_slot] = m_biases
+        return (weight, scales, biases), int(len(rows) - len(missing))
 
 
 class NGramEmbedding(nn.Module):

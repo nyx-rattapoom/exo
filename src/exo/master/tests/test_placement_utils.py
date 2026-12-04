@@ -689,3 +689,18 @@ class TestCfgParallelPlacement:
         # First shard starts at 0, last shard ends at 57
         assert layer_ranges[0][0] == 0
         assert layer_ranges[-1][1] == 57
+
+
+def test_pipeline_layer_split_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    from exo.master.placement_utils import pipeline_layer_split_override
+
+    monkeypatch.delenv("EXO_PIPELINE_LAYER_SPLIT", raising=False)
+    assert pipeline_layer_split_override(2, 40) is None
+    monkeypatch.setenv("EXO_PIPELINE_LAYER_SPLIT", "16,24")
+    assert pipeline_layer_split_override(2, 40) == [16, 24]
+    assert pipeline_layer_split_override(3, 40) is None  # another node count
+    assert pipeline_layer_split_override(2, 41) is None  # another layer count
+    monkeypatch.setenv("EXO_PIPELINE_LAYER_SPLIT", "0,40")
+    assert pipeline_layer_split_override(2, 40) is None
+    monkeypatch.setenv("EXO_PIPELINE_LAYER_SPLIT", "a,b")
+    assert pipeline_layer_split_override(2, 40) is None

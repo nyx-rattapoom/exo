@@ -1,3 +1,4 @@
+import os
 from collections.abc import Generator, Mapping
 
 from loguru import logger
@@ -75,6 +76,26 @@ def allocate_layers_proportionally(
     return result
 
 
+def pipeline_layer_split_override(nodes: int, total_layers: int) -> list[int] | None:
+    """Layers per pipeline rank from ``EXO_PIPELINE_LAYER_SPLIT`` (e.g. ``16,24``), when
+    it is set and fits: one positive count per node, summing to the model's layers."""
+    raw = os.environ.get("EXO_PIPELINE_LAYER_SPLIT", "").strip()
+    if not raw:
+        return None
+    try:
+        split = [int(part) for part in raw.split(",")]
+    except ValueError:
+        logger.warning(f"EXO_PIPELINE_LAYER_SPLIT={raw!r} is not a list of integers")
+        return None
+    if len(split) != nodes or sum(split) != total_layers or min(split) < 1:
+        logger.warning(
+            f"EXO_PIPELINE_LAYER_SPLIT={raw!r} does not fit {nodes} nodes and "
+            f"{total_layers} layers; using the memory-proportional split"
+        )
+        return None
+    return split
+
+
 def _validate_cycle(cycle: Cycle) -> None:
     if not cycle.node_ids:
         raise ValueError("Cannot create shard assignments for empty node cycle")
@@ -105,6 +126,13 @@ def _allocate_and_validate_layers(
             node_memory[node_id].ram_available / total_memory for node_id in node_ids
         ],
     )
+    override = pipeline_layer_split_override(len(node_ids), model_card.n_layers)
+    if override is not None:
+        logger.info(
+            f"Pipeline layer split {layer_allocations} overridden by "
+            f"EXO_PIPELINE_LAYER_SPLIT: {override}"
+        )
+        layer_allocations = override
 
     total_storage = model_card.resident_size
     total_layers = model_card.n_layers

@@ -23,7 +23,7 @@ from exo.shared.types.text_generation import (
     TextGenerationTaskParams,
 )
 from exo.worker.engines.mlx.models import registry
-from exo.worker.engines.mlx.models.qwen3 import reasoning
+from exo.worker.engines.mlx.models.qwen3 import qwen4_exp, reasoning
 from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
     _FOLDED_NORMS,
     ModelArgs,
@@ -31,6 +31,9 @@ from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
     NGramTable,
     Qwen4MoeModel,
     TextArgs,
+    _RowCache,
+    packed_table_path,
+    write_packed_table,
 )
 from exo.worker.engines.mlx.models.qwen3.tests.test_qwen4_exp import (
     PLE_PREFIX,
@@ -123,6 +126,67 @@ def test_per_head_table_reads_the_same_rows_as_the_padded_layout(
     ids = np.random.default_rng(0).integers(0, sum(sizes), size=64).astype(np.int64)
     ids[:3] = [0, sum(sizes) - 1, sizes[0]]  # both ends and a shard boundary
     np.testing.assert_allclose(per_head(ids), padded(ids), rtol=0, atol=1e-2)
+
+
+def _per_head_table(tmp_path: Path) -> tuple[Path, int, int]:
+    model = _tiny_model()
+    ple = model.layers[1].ple
+    assert ple is not None
+    embedding = ple.ple_embedding
+    sizes = [int(s) for s in embedding.hasher.sizes.tolist()]
+    mx.random.seed(7)
+    table = mx.random.normal((sum(sizes), embedding.width))
+    _write_per_head_table(tmp_path / "per_head", table, sizes)
+    return tmp_path / "per_head", embedding.width, sum(sizes)
+
+
+def _ids(rows: int, seed: int) -> np.ndarray:
+    ids = np.random.default_rng(seed).integers(0, rows, size=500).astype(np.int64)
+    ids[:2] = [0, rows - 1]
+    return ids
+
+
+def test_row_cache_gives_the_rows_of_the_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, width, rows = _per_head_table(tmp_path)
+    plain = NGramTable(path, PLE_PREFIX, width)
+    monkeypatch.setenv("EXO_NGRAM_CACHE_MB", "1")
+    cached = NGramTable(path, PLE_PREFIX, width)
+    cache = cached._cache
+    assert isinstance(cache, _RowCache)
+    cache.slots = 61  # far fewer slots than rows: most rows collide
+    for seed in range(4):
+        ids = _ids(rows, seed % 2)  # seeds 2 and 3 repeat 0 and 1: hits
+        np.testing.assert_array_equal(cached(ids), plain(ids))
+    assert int(np.count_nonzero(cache.tags[:61] >= 0)) > 0
+    hits = cache.gather(np.unique(_ids(rows, 1)), cached.read_raw)[1]
+    assert hits > 0
+
+
+def test_packed_table_gives_the_rows_of_the_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, width, rows = _per_head_table(tmp_path)
+    monkeypatch.setattr(qwen4_exp, "_PACKED_ROOT", tmp_path / "ngram")
+    plain = NGramTable(path, PLE_PREFIX, width)
+    out = packed_table_path(path, PLE_PREFIX)
+    assert out == tmp_path / "ngram" / "per_head" / "layer1.packed"
+    write_packed_table(plain, out, chunk_rows=1000)  # several chunks
+    assert out.stat().st_size == rows * plain.row_bytes
+    monkeypatch.setenv("EXO_NGRAM_PACKED", "1")
+    packed = NGramTable(path, PLE_PREFIX, width)
+    assert packed.files == [out]
+    monkeypatch.setenv("EXO_NGRAM_CACHE_MB", "1")
+    both = NGramTable(path, PLE_PREFIX, width)
+    for seed in range(3):
+        ids = _ids(rows, seed)
+        np.testing.assert_array_equal(packed(ids), plain(ids))
+        np.testing.assert_array_equal(both(ids), plain(ids))
+
+    out.with_suffix(".json").write_text('{"rows": 1}')
+    with pytest.raises(ValueError, match="does not match"):
+        NGramTable(path, PLE_PREFIX, width)
 
 
 def test_per_head_shards_must_start_at_the_heads_offsets(tmp_path: Path) -> None:
