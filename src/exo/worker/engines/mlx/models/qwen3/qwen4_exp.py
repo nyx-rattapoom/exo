@@ -645,6 +645,15 @@ class NGramEmbedding(nn.Module):
                 f"qwen4_exp: the n-gram table has {table.rows} rows of width "
                 f"{table.width}, the config gives {self.hasher.rows} of {self.width}"
             )
+        if table.rows == unpadded and table.starts[:-1].tolist() != (
+            self.hasher.offsets.tolist()
+        ):
+            # One shard per head: each must start at its head's offset
+            raise ValueError(
+                f"qwen4_exp: the n-gram table's shards start at "
+                f"{table.starts[:-1].tolist()}, the heads at "
+                f"{self.hasher.offsets.tolist()}"
+            )
         self._table = table
 
     def rows(self, ids: IntArray, dtype: mx.Dtype) -> mx.array:

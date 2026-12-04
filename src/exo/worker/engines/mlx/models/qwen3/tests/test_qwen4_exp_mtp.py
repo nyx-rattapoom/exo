@@ -500,3 +500,34 @@ def test_adaptive_gates_still_give_the_plain_tokens(
     ]
     assert tokens[:30] == plain
     assert mtp_speculative._DRAFT_GATE.cost  # it timed its steps
+
+
+def test_chunked_vision_prefill_with_the_head_matches_one_forward(
+    tmp_path: Path,
+) -> None:
+    """The head embeds each chunk again for its pairs; with a vision request's patched
+    (stateful) embedding it must not move the trunk's injection offset."""
+    from exo.worker.engines.mlx.generator.generate import patch_embed_tokens
+
+    model = _with_head(tmp_path)
+    tokens = mx.array(
+        [[int(t) for t in np.random.default_rng(4).integers(0, 240, size=70)]]
+    )
+    hidden = model.language_model.args.hidden_size
+    vision = mx.random.normal((1, 70, hidden), key=mx.random.key(5))
+
+    def run(chunks: list[int]) -> mx.array:
+        cache = model.make_cache()
+        outputs: list[mx.array] = []
+        with patch_embed_tokens(
+            cast(ExoModel, cast(object, model)), vision, start_offset=5, token_count=35
+        ):
+            start = 0
+            for length in chunks:
+                outputs.append(model(tokens[:, start : start + length], cache))
+                start += length
+        return mx.concatenate(outputs, axis=1)
+
+    full = run([70])
+    chunked = run([24, 24, 22])
+    assert _close(chunked, full)

@@ -125,6 +125,20 @@ def test_per_head_table_reads_the_same_rows_as_the_padded_layout(
     np.testing.assert_allclose(per_head(ids), padded(ids), rtol=0, atol=1e-2)
 
 
+def test_per_head_shards_must_start_at_the_heads_offsets(tmp_path: Path) -> None:
+    """The converter drops the hash buffers, so the shard boundaries are what is left
+    to check: the same total in other sizes is refused."""
+    model = _tiny_model()
+    ple = model.layers[1].ple
+    assert ple is not None
+    embedding = ple.ple_embedding
+    sizes = [int(s) for s in embedding.hasher.sizes.tolist()]
+    table = mx.zeros((sum(sizes), embedding.width))
+    _write_per_head_table(tmp_path, table, sizes[::-1])
+    with pytest.raises(ValueError, match="shards start at"):
+        embedding.attach(NGramTable(tmp_path, PLE_PREFIX, embedding.width))
+
+
 def _mlx_lm_converted(flat: dict[str, mx.array]) -> dict[str, mx.array]:
     """What mlx-lm's qwen4_exp converter (ml-explore/mlx-lm#2141) writes for these
     parameters: ``model.`` keys, the zero-centred gains stored as ``1 + w``, and each
