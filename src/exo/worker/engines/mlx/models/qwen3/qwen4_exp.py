@@ -51,6 +51,7 @@ Local changes against the fork's file:
 - Strict typing.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -624,6 +625,11 @@ class NGramTable:
         }
         if any(meta.get(key) != value for key, value in expected.items()):
             raise ValueError(f"qwen4_exp: {path} does not match this checkpoint")
+        if meta.get("sources") != _source_fingerprint(self.files):
+            raise ValueError(
+                f"qwen4_exp: {path} was packed from other checkpoint files (changed, "
+                "replaced or re-downloaded since); run scripts/pack_ngram_table.py again"
+            )
         if path.stat().st_size != self.rows * self.row_bytes:
             raise ValueError(f"qwen4_exp: {path} is truncated")
         return cast(
@@ -744,6 +750,17 @@ def packed_table_path(model_path: Path, prefix: str) -> Path:
     return _PACKED_ROOT / model_path.name / f"layer{layer[1] if layer else 0}.packed"
 
 
+def _source_fingerprint(files: Sequence[Path]) -> list[dict[str, object]]:
+    """Name, size and modification time (whole seconds, which copies keep) of the
+    checkpoint files a packed table was made from: a packed copy of files that have
+    changed since must not be read in their place."""
+    return [
+        {"name": file.name, "size": stat.st_size, "mtime": int(stat.st_mtime)}
+        for file in sorted(files)
+        for stat in [file.stat()]
+    ]
+
+
 def write_packed_table(
     table: "NGramTable", path: Path, chunk_rows: int = 1 << 20
 ) -> None:
@@ -752,8 +769,13 @@ def write_packed_table(
     so that a row read touches one page instead of three."""
     if not table.bits:
         raise ValueError("qwen4_exp: only quantised n-gram tables are packed")
+    if table._packed is not None:  # pyright: ignore[reportPrivateUsage]
+        raise ValueError(
+            "qwen4_exp: pack from the checkpoint's tensors, not a packed copy"
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_suffix(".partial")
+    digest = hashlib.sha256()
     with open(partial, "wb") as fh:
         for start in range(0, table.rows, chunk_rows):
             rows: IntArray = np.arange(
@@ -768,11 +790,15 @@ def write_packed_table(
                 ],
                 axis=1,
             )
-            fh.write(block.tobytes())
+            data = block.tobytes()
+            digest.update(data)
+            fh.write(data)
     meta = {
         "rows": table.rows,
         "row_bytes": table.row_bytes,
         "starts": cast(list[int], table.starts.tolist()),
+        "sources": _source_fingerprint(table.files),
+        "sha256": digest.hexdigest(),  # of the packed file, for an offline check
     }
     path.with_suffix(".json").write_text(json.dumps(meta))
     partial.rename(path)

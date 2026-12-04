@@ -2,7 +2,9 @@
 """Qwen4 MoE (config model_type ``qwen4_moe``, Qwen4-35B-A3B): the qwen4_exp architecture
 under another name, with mlx-community's per-head n-gram table layout."""
 
+import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any, final
 
@@ -186,6 +188,38 @@ def test_packed_table_gives_the_rows_of_the_table(
 
     out.with_suffix(".json").write_text('{"rows": 1}')
     with pytest.raises(ValueError, match="does not match"):
+        NGramTable(path, PLE_PREFIX, width)
+
+
+def test_a_packed_table_of_changed_checkpoint_files_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same rows and shard starts, different bytes (a re-download or a re-conversion):
+    only the source files' fingerprint tells the stale copy apart."""
+    path, width, _ = _per_head_table(tmp_path)
+    monkeypatch.setattr(qwen4_exp, "_PACKED_ROOT", tmp_path / "ngram")
+    plain = NGramTable(path, PLE_PREFIX, width)
+    out = packed_table_path(path, PLE_PREFIX)
+    write_packed_table(plain, out, chunk_rows=1000)
+    meta = json.loads(out.with_suffix(".json").read_text())
+    assert meta["sha256"] == hashlib.sha256(out.read_bytes()).hexdigest()
+    assert [s["name"] for s in meta["sources"]] == sorted(f.name for f in plain.files)
+    monkeypatch.setenv("EXO_NGRAM_PACKED", "1")
+    packed = NGramTable(path, PLE_PREFIX, width)
+    with pytest.raises(ValueError, match="not a packed copy"):
+        write_packed_table(packed, out)
+
+    source = plain.files[0]
+    stat = source.stat()
+    os.utime(source, (stat.st_atime, stat.st_mtime + 60))
+    with pytest.raises(ValueError, match="packed from other checkpoint files"):
+        NGramTable(path, PLE_PREFIX, width)
+    os.utime(source, (stat.st_atime, stat.st_mtime))
+    NGramTable(path, PLE_PREFIX, width)  # the same files again: accepted
+
+    del meta["sources"]  # written before the fingerprint existed
+    out.with_suffix(".json").write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="packed from other checkpoint files"):
         NGramTable(path, PLE_PREFIX, width)
 
 
