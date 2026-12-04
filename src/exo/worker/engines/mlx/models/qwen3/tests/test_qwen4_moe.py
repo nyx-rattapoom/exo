@@ -1,4 +1,4 @@
-# pyright: reportPrivateUsage=false, reportAny=false, reportUnknownMemberType=false, reportUnknownArgumentType=false, reportUnknownVariableType=false
+# pyright: reportPrivateUsage=false, reportAny=false, reportUnknownMemberType=false, reportUnknownArgumentType=false, reportUnknownVariableType=false, reportUnknownLambdaType=false
 """Qwen4 MoE (config model_type ``qwen4_moe``, Qwen4-35B-A3B): the qwen4_exp architecture
 under another name, with mlx-community's per-head n-gram table layout."""
 
@@ -7,8 +7,10 @@ from pathlib import Path
 from typing import Any, final
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
+from mlx.utils import tree_flatten
 from transformers.utils.chat_template_utils import (
     _compile_jinja_template,
 )
@@ -23,6 +25,7 @@ from exo.shared.types.text_generation import (
 from exo.worker.engines.mlx.models import registry
 from exo.worker.engines.mlx.models.qwen3 import reasoning
 from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
+    _FOLDED_NORMS,
     ModelArgs,
     NGramHasher,
     NGramTable,
@@ -120,6 +123,65 @@ def test_per_head_table_reads_the_same_rows_as_the_padded_layout(
     ids = np.random.default_rng(0).integers(0, sum(sizes), size=64).astype(np.int64)
     ids[:3] = [0, sum(sizes) - 1, sizes[0]]  # both ends and a shard boundary
     np.testing.assert_allclose(per_head(ids), padded(ids), rtol=0, atol=1e-2)
+
+
+def _mlx_lm_converted(flat: dict[str, mx.array]) -> dict[str, mx.array]:
+    """What mlx-lm's qwen4_exp converter (ml-explore/mlx-lm#2141) writes for these
+    parameters: ``model.`` keys, the zero-centred gains stored as ``1 + w``, and each
+    block_inject_weight concatenated below its input_mix_weight_down."""
+    out: dict[str, mx.array] = {}
+    for name, value in flat.items():
+        key = name.replace("language_model.model.", "model.").replace(
+            "language_model.lm_head", "lm_head"
+        )
+        out[key] = 1.0 + value if key.endswith(_FOLDED_NORMS) else value
+    for key in [k for k in out if ".block_inject_weight." in k]:
+        down = key.replace(".block_inject_weight.", ".input_mix_weight_down.")
+        out[down] = mx.concatenate([out[down], out.pop(key)], axis=-2)
+    return out
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+def test_sanitize_undoes_the_mlx_lm_conversion(quantized: bool) -> None:
+    """mlx-community/Qwen4-35B-A3B-4bit merges the hyper-connection rows (else the load
+    misses every block_inject_weight) and folds the norm gains (else they compute
+    ``2 + w``)."""
+    model = _tiny_model()
+    if quantized:
+        nn.quantize(
+            model,
+            group_size=32,
+            bits=4,
+            class_predicate=lambda _, m: isinstance(m, (nn.Linear, nn.Embedding))
+            and m.weight.shape[-1] % 32 == 0,
+        )
+    flat = dict(tree_flatten(model.parameters()))
+    converted = _mlx_lm_converted(flat)
+    down = "model.layers.0.attn_hyper_connection.input_mix_weight_down.weight"
+    args = model.language_model.args
+    assert converted[down].shape[-2] == args.hc_lowrank + args.hc_count
+    assert not any(".block_inject_weight." in key for key in converted)
+
+    sanitized = model.sanitize(converted)
+    assert set(sanitized) == set(flat)
+    for name, value in sanitized.items():
+        assert value.shape == flat[name].shape, name
+        if name.endswith(_FOLDED_NORMS):
+            assert value.dtype == mx.float32, name
+            assert mx.allclose(value, flat[name], rtol=0, atol=1e-6).item(), name
+        else:
+            assert mx.array_equal(value, flat[name]), name
+
+    # A checkpoint that keeps block_inject_weight is the official layout: left alone
+    official = dict(converted)
+    official[down] = official[down][: args.hc_lowrank]
+    official[down.replace("input_mix_weight_down", "block_inject_weight")] = mx.zeros(
+        (args.hc_count, converted[down].shape[-1])
+    )
+    norm = "model.layers.0.attn_hyper_connection.hc_norm.weight"
+    assert mx.array_equal(
+        model.sanitize(official)[f"language_model.{norm}"], official[norm]
+    )
 
 
 def _task(

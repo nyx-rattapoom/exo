@@ -1534,6 +1534,56 @@ _PER_EXPERT_KEY = re.compile(
     r"^(?P<mlp>.*\.mlp)\.experts\.(?P<expert>\d+)\.(?P<proj>gate_proj|up_proj|down_proj)\.weight$"
 )
 _HASH_BUFFERS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
+# mlx-lm's qwen4_exp converter (ml-explore/mlx-lm#2141, used for mlx-community/Qwen4-35B-A3B-*)
+# stores these zero-centred gains as ``1 + w`` and merges each block_inject_weight into the
+# rows below input_mix_weight_down. Both are undone in Model.sanitize.
+_FOLDED_NORMS = (
+    "q_layernorm.weight",
+    "k_layernorm.weight",
+    "q_norm.weight",
+    "k_norm.weight",
+    "hc_norm.weight",
+    "norm_key.weight",
+    "norm_query.weight",
+    "norm_conv.weight",
+)
+_FUSED_DOWN = re.compile(
+    r"^(?P<prefix>.*_hyper_connection)\.input_mix_weight_down\.(?P<name>weight|scales|biases)$"
+)
+
+
+def _is_fused_layout(weights: dict[str, mx.array], lowrank: int, hc_count: int) -> bool:
+    """Whether the checkpoint merges block_inject_weight into input_mix_weight_down (and so
+    also folds the norm gains): its per-block down weights have ``lowrank + hc_count`` rows
+    and no block_inject_weight is stored."""
+    if any(".block_inject_weight." in key for key in weights):
+        return False
+    return any(
+        (match := _FUSED_DOWN.match(key)) is not None
+        and match["name"] == "weight"
+        and value.shape[-2] == lowrank + hc_count
+        for key, value in weights.items()
+    )
+
+
+def _unfuse(
+    weights: dict[str, mx.array], lowrank: int, hc_count: int
+) -> dict[str, mx.array]:
+    """Split the merged hyper-connection rows back into input_mix_weight_down and
+    block_inject_weight, and unfold the ``1 + w`` norm gains (exactly, in float32)."""
+    out: dict[str, mx.array] = {}
+    for key, value in weights.items():
+        match = _FUSED_DOWN.match(key)
+        if match is not None and value.shape[-2] == lowrank + hc_count:
+            out[key] = value[..., :lowrank, :]
+            out[f"{match['prefix']}.block_inject_weight.{match['name']}"] = value[
+                ..., lowrank:, :
+            ]
+        elif key.endswith(_FOLDED_NORMS):
+            out[key] = value.astype(mx.float32) - 1.0
+        else:
+            out[key] = value
+    return out
 
 
 class Model(nn.Module):
@@ -1748,11 +1798,13 @@ class Model(nn.Module):
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         """Map the official (Hugging Face; fused or per-expert experts) or mlx-community keys
-        onto this model. Drops
-        vision, MTP and the n-gram tables (read from the files, see
+        onto this model, undoing the merged hyper-connection rows and folded norm gains
+        of mlx-lm's converter (see _FOLDED_NORMS). Drops vision, MTP and the n-gram tables (read from the files, see
         attach_ngram_table) and checks the stored n-gram hash buffers."""
         text_args = self.language_model.args
         n_layers = text_args.num_hidden_layers
+        if _is_fused_layout(weights, text_args.hc_lowrank, text_args.hc_count):
+            weights = _unfuse(weights, text_args.hc_lowrank, text_args.hc_count)
         out: dict[str, mx.array] = {}
         hash_buffers: dict[tuple[int, str], list[int]] = {}
         per_expert: dict[tuple[str, str], dict[int, mx.array]] = {}

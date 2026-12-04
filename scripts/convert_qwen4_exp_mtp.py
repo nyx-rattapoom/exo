@@ -157,13 +157,36 @@ def convert(source: Path, model_dir: Path) -> dict[str, mx.array]:
     trunk_layer = f"{prefix}layers.{fa_idx}."
     shards: dict[str, dict[str, mx.array]] = {}
 
-    def trunk_tensor(key: str) -> mx.array | None:
+    lowrank = cast(int, text.get("hc_lowrank", 256))
+    hc_count = cast(int, text.get("hc_count", 4))
+
+    def stored_tensor(key: str) -> mx.array | None:
         if key not in weight_map:
             return None
         shard = weight_map[key]
         if shard not in shards:
             shards[shard] = cast(dict[str, mx.array], mx.load(str(model_dir / shard)))
         return shards[shard][key]
+
+    def trunk_tensor(key: str) -> mx.array | None:
+        """The trunk's tensor as exo's sanitize sees it: mlx-lm's converter merges each
+        block_inject_weight into the rows below input_mix_weight_down, which are split
+        back here."""
+        value = stored_tensor(key)
+        if value is not None or ".block_inject_weight." not in key:
+            if (
+                value is not None
+                and ".input_mix_weight_down." in key
+                and int(value.shape[-2]) == lowrank + hc_count
+            ):
+                return value[..., :lowrank, :]
+            return value
+        merged = stored_tensor(
+            key.replace(".block_inject_weight.", ".input_mix_weight_down.")
+        )
+        if merged is None or int(merged.shape[-2]) != lowrank + hc_count:
+            return None
+        return merged[..., lowrank:, :]
 
     def trunk_name(name: str) -> str | None:
         if name.startswith("mtp.layers.0."):
