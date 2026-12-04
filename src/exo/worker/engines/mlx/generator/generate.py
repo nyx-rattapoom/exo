@@ -48,6 +48,12 @@ from exo.worker.engines.mlx.constants import (
     KV_GROUP_SIZE,
     MAX_TOKENS,
 )
+from exo.worker.engines.mlx.generator.mtp_speculative import (
+    mtp_speculative_agreed,
+)
+from exo.worker.engines.mlx.generator.mtp_speculative import (
+    mtp_stream_generate as qwen4_exp_mtp_stream_generate,
+)
 from exo.worker.engines.mlx.generator.remote_prefill import remote_prefill
 from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
 from exo.worker.engines.mlx.mtp.decode import (
@@ -752,6 +758,18 @@ def mlx_generate(
             cache=caches,
             head_cache=mtp_head_cache,
             prompt_tokens_total=len(all_prompt_tokens),
+        )
+    elif mtp_speculative_agreed(model, task, vision is not None, caches, group):
+        # qwen4_exp: speculative decoding with the model's own MTP head (exo#2608)
+        token_stream = qwen4_exp_mtp_stream_generate(
+            model,
+            tokenizer,
+            cast(list[int], last_token.tolist()),
+            max_tokens,
+            sampler,
+            logits_processors,
+            caches,
+            group,
         )
     else:
         token_stream = stream_generate(
