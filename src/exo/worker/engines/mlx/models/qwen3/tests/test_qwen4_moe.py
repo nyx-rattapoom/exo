@@ -33,7 +33,6 @@ from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
     NGramTable,
     Qwen4MoeModel,
     TextArgs,
-    _RowCache,
     packed_table_path,
     write_packed_table,
 )
@@ -148,24 +147,6 @@ def _ids(rows: int, seed: int) -> np.ndarray:
     return ids
 
 
-def test_row_cache_gives_the_rows_of_the_table(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path, width, rows = _per_head_table(tmp_path)
-    plain = NGramTable(path, PLE_PREFIX, width)
-    monkeypatch.setenv("EXO_NGRAM_CACHE_MB", "1")
-    cached = NGramTable(path, PLE_PREFIX, width)
-    cache = cached._cache
-    assert isinstance(cache, _RowCache)
-    cache.slots = 61  # far fewer slots than rows: most rows collide
-    for seed in range(4):
-        ids = _ids(rows, seed % 2)  # seeds 2 and 3 repeat 0 and 1: hits
-        np.testing.assert_array_equal(cached(ids), plain(ids))
-    assert int(np.count_nonzero(cache.tags[:61] >= 0)) > 0
-    hits = cache.gather(np.unique(_ids(rows, 1)), cached.read_raw)[1]
-    assert hits > 0
-
-
 def test_packed_table_gives_the_rows_of_the_table(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -179,12 +160,9 @@ def test_packed_table_gives_the_rows_of_the_table(
     monkeypatch.setenv("EXO_NGRAM_PACKED", "1")
     packed = NGramTable(path, PLE_PREFIX, width)
     assert packed.files == [out]
-    monkeypatch.setenv("EXO_NGRAM_CACHE_MB", "1")
-    both = NGramTable(path, PLE_PREFIX, width)
     for seed in range(3):
         ids = _ids(rows, seed)
         np.testing.assert_array_equal(packed(ids), plain(ids))
-        np.testing.assert_array_equal(both(ids), plain(ids))
 
     out.with_suffix(".json").write_text('{"rows": 1}')
     with pytest.raises(ValueError, match="does not match"):

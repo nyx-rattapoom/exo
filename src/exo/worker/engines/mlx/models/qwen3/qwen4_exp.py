@@ -39,7 +39,10 @@ Local changes against the fork's file:
   (``Model.attach_ngram_table``) instead of through a model_path config field.
 - The hash multipliers, prime table sizes and offsets are checked against the buffers the
   checkpoint stores.
-- No row cache: the page cache keeps the table warm.
+- No row cache: the page cache keeps the table warm (a cache in process memory was tried
+  and lost: its memory came out of the page cache). With EXO_NGRAM_PACKED=1 the rows are
+  read from a row-interleaved copy (scripts/pack_ngram_table.py), one page a row instead
+  of three; EXO_NGRAM_STATS=1 logs the read time of each long chunk.
 - The checkpoint's MTP head is not part of this model: qwen4_exp_mtp.py loads it, when
   converted, for speculative decoding. Model.spec_* are the hooks it uses: verify steps of
   a few rows that also keep the recurrent states after each row, and their rollback.
@@ -586,7 +589,6 @@ class NGramTable:
             }
         )
         self._packed: npt.NDArray[np.uint8] | None = None
-        self._cache: _RowCache | None = None
         self._words = 0
         self._groups = 0
         self._scale_numpy: np.dtype[np.generic] = np.dtype("<u2")
@@ -598,11 +600,6 @@ class NGramTable:
             if _env_flag("EXO_NGRAM_PACKED"):
                 self._packed = self._open_packed(packed_table_path(model_path, prefix))
                 self.files = [packed_table_path(model_path, prefix)]
-            cache_mb = int(os.environ.get("EXO_NGRAM_CACHE_MB", "0") or 0)
-            if cache_mb > 0:
-                self._cache = _RowCache(
-                    cache_mb, self._words, self._groups, self._scale_numpy
-                )
 
     @property
     def row_bytes(self) -> int:
@@ -718,19 +715,15 @@ class NGramTable:
                 local: IntArray = np.take(unique, selected) - np.int64(starts[shard])
                 out[selected] = self._dequantize(self.shards[shard], local)
             return out[inverse]
-        if self._cache is None:
-            raw = self.read_raw(unique)
-            hits = 0
-        else:
-            raw, hits = self._cache.gather(unique, self.read_raw)
+        raw = self.read_raw(unique)
         read = time.perf_counter()
         out = self._dequantize_raw(*raw)
         if self._stats and len(ids) >= 256:
             from exo.worker.runner.bootstrap import logger
 
             logger.info(
-                f"n-gram rows: {len(ids)} ids, {len(unique)} unique, {hits} from the "
-                f"row cache, read {1000 * (read - began):.1f} ms, total "
+                f"n-gram rows: {len(ids)} ids, {len(unique)} unique, read "
+                f"{1000 * (read - began):.1f} ms, total "
                 f"{1000 * (time.perf_counter() - began):.1f} ms"
             )
         return out[inverse]
@@ -802,55 +795,6 @@ def write_packed_table(
     }
     path.with_suffix(".json").write_text(json.dumps(meta))
     partial.rename(path)
-
-
-class _RowCache:
-    """A direct-mapped cache of quantised table rows in process memory (72 bytes a row for
-    a 4-bit width-128 table, against the 16 KB page the page cache keeps for each). Row ids
-    are hashes, so slot = id mod slots spreads them evenly."""
-
-    def __init__(
-        self, megabytes: int, words: int, groups: int, scale: np.dtype[np.generic]
-    ):
-        per_row = 8 + 4 * words + 2 * groups * scale.itemsize
-        self.slots = (megabytes << 20) // per_row
-        self.tags = np.full(self.slots, -1, dtype=np.int64)
-        self.weight = np.empty((self.slots, words), dtype=np.uint32)
-        self.scales = np.empty((self.slots, groups), dtype=scale)
-        self.biases = np.empty((self.slots, groups), dtype=scale)
-
-    def gather(
-        self,
-        rows: IntArray,
-        read: Callable[
-            [IntArray],
-            tuple[
-                npt.NDArray[np.uint32], npt.NDArray[np.generic], npt.NDArray[np.generic]
-            ],
-        ],
-    ) -> tuple[
-        tuple[npt.NDArray[np.uint32], npt.NDArray[np.generic], npt.NDArray[np.generic]],
-        int,
-    ]:
-        """The rows ``rows`` (sorted, unique): hits from the cache, misses through
-        ``read``, which then replace whatever held their slots."""
-        slot = rows % self.slots
-        hit = np.equal(self.tags[slot], rows)
-        weight = self.weight[slot]
-        scales = self.scales[slot]
-        biases = self.biases[slot]
-        missing = np.flatnonzero(~hit)
-        if len(missing):
-            m_weight, m_scales, m_biases = read(np.take(rows, missing))
-            weight[missing] = m_weight
-            scales[missing] = m_scales
-            biases[missing] = m_biases
-            m_slot = np.take(slot, missing)
-            self.tags[m_slot] = np.take(rows, missing)
-            self.weight[m_slot] = m_weight
-            self.scales[m_slot] = m_scales
-            self.biases[m_slot] = m_biases
-        return (weight, scales, biases), int(len(rows) - len(missing))
 
 
 class NGramEmbedding(nn.Module):
