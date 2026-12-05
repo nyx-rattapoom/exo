@@ -8,7 +8,7 @@ run on a two-node Apple M4 cluster as a pipeline-parallel inference server. It i
 |---|---|
 | Base | the 2026-10-14 rebase onto `exo-explore/exo` `main` @ `bc412e22`, then **merged** with `main` @ `a60b95698ca81737d367443674dd5563cbc9559b` (2026-11-06) on 2026-11-26 (`8f57e725`) |
 | Upstream commits not yet merged | 0 as of 2026-11-26 (`git rev-list --count internal-use..upstream/main`) |
-| Upstream PRs merged ahead of `main` | exo#2611 (tool-call heartbeat, head `22144ec0`), exo#2504 (malformed Qwen tool-call recovery, head `d146317d`), exo#2503 (a client cancel keeps the instance, head `b0f22504`); see below |
+| Upstream PRs merged ahead of `main` | exo#2611 (tool-call heartbeat, head `22144ec0`), exo#2504 (malformed Qwen tool-call recovery, head `d146317d`), exo#2503 (a client cancel keeps the instance, head `b0f22504`), exo#2609 / exo#2610 / exo#2608 (Qwen3.8-Flash-Next vision, sliced prefill, MTP + sparse decode attention; heads `8a3dff3c` / `4df6a34a` / `06d84177`); see below |
 | mlx-lm | [`nyx-rattapoom/mlx-lm`](https://github.com/nyx-rattapoom/mlx-lm) **branch `internal-use`**, `uv.lock` at `6b431f1fa88047a0fb117889e1121f47db12be48`: upstream's own pin `ml-explore/mlx-lm` `6b572ab1` plus three patches |
 | mlx (darwin) | **stock PyPI `mlx==0.32.5`** + `mlx-metal==0.32.5`, one release ahead of upstream (upstream: builds `ml-explore/mlx` `v0.32.4` @ `36969c09` from source; not taken, see below) |
 | mlx (linux) | upstream's packages, bumped with darwin: `mlx-cpu`, `mlx-cuda-1{2,3}==0.32.5` (upstream: 0.32.4) |
@@ -130,6 +130,20 @@ in parentheses where it differs.
   fix itself is upstream now (see below); the test stays as the gate, since the type checker cannot see the
   tuple shape. Since the merge it also accepts `None` `left_padding`/`lengths`.
 
+- **Qwen4 MoE (Qwen4-35B-A3B)** (`models/qwen3/`, `vision.py`, `scripts/`; 2026-12-04/05, on top of
+  exo#2608–#2610, see the PR table below; not upstream) — config `model_type: qwen4_moe` is the `qwen4_exp` architecture:
+  `Qwen4MoeModel` + registry, the per-head n-gram table layout of mlx-community's conversions, the vision tower
+  under `model.vision_tower.` with its Conv3d patch embedding unflattened, the template's reasoning efforts
+  (`xhigh/high/low/off`), the MTP converter mirroring the trunk's quantization, a built-in card. `sanitize` undoes
+  mlx-lm's conversion (`block_inject_weight` merged into `input_mix_weight_down`, zero-centred norm gains folded
+  to `1 + w`): unfixed, the load misses 80 tensors and every q/k/indexer/HC/PLE norm silently computes `2 + w`.
+  The MTP head's `observe` embeds through `patch_embed_tokens`'s `__wrapped__` (the vision request's patched
+  embedding is stateful). Opt-in n-gram knobs: `EXO_NGRAM_PACKED=1` reads a row-interleaved copy written by
+  `scripts/pack_ngram_table.py` to `~/.exo/ngram/<model>/` (refused if the checkpoint files changed since; proven
+  bit-identical to the checkpoint's rows), `EXO_NGRAM_STATS=1` logs read times. A row cache and a pipeline
+  layer-split override were tried and removed (slower; the 18/22 split runs out of memory at 128k). Measured:
+  128k + MTP + vision pass at the default 20/20 split; prefill ~half Ornith's, 128k decode +17 %.
+
 ### Expected test failures
 
 `test_wire_schema.py` (2 tests) and `test_app_state_fixture.py` fail on this branch: our `ModelCard`
@@ -148,6 +162,9 @@ Each one is a **merge commit of the PR head**, so upstream's SHAs stay in our hi
 | [exo#2611](https://github.com/exo-explore/exo/pull/2611) | `22144ec0` | Tool-call heartbeat. Upstream's stall watchdog (#2370, `RUNNER_STALL_TIMEOUT = 90 s`) kills a runner that sends nothing for 90 s. A tool call is held back until it is complete, so any tool call longer than ~90 s of decode (~3k tokens at 32k, ~1.85k at 128k) was killed mid-generation. Now the generator yields `HeldResponse` for each held-back token, and the runner sends `RunnerProgressed` at most every 5 s. That is a `RunnerEvent`, so it never goes on the wire or into the event log, and it refreshes the supervisor's last-heard time. The 90 s timeout is unchanged. It covers our MTP path too: `mtp_stream_generate` yields one response per committed token into the same loop. There is no cap on heartbeats, so a model looping inside a tool call runs to `max_tokens` instead of tripping the watchdog. Gated by `test_held_tool_call_progress.py` and `test_runner_supervisor.py` |
 | [exo#2504](https://github.com/exo-explore/exo/pull/2504) | `d146317d` | Recovers malformed Qwen3-Coder (`qwen3_coder`, Ornith) tool calls. The strict mlx-lm parser returns `{}` silently for a missing `</parameter>`, `<parameter name="x">` or a JSON body (the client rejects the call, the template replays the empty call and the agent loops), raises on a missing `</function>`, folds the next parameter into an unclosed middle one, and cuts short a value that itself contains `</parameter>` (a wrong edit with no error). Now `ToolParser.parse` first splits the call on the requested tool's own parameter names when tools are present and `<function=` is in the text, then falls back to the strict parser, and `make_mlx_parser` adds a lenient regex fallback when the strict parse raises or yields no arguments. A call that would still reach the client as `{}` for a tool with `required` parameters is a parse failure instead (raw text returned). Conflicted with upstream's later `tool_parsers.py` changes; the merge keeps upstream's `_inner_parser(text, tools)` as the strict path and both sides' new helpers. Fork follow-up (`tool_parsers: type schema-path values like qwen3_coder…`): the PR's schema path returned every value as a string and folded parameters the schema doesn't name into their neighbour, which changed well-formed calls (object/array values, `null`, `3.0` for an integer); it now types values with a copy of qwen3_coder's `_convert_param_value` and treats an unknown `<parameter=…>` after a close tag (or first) as its own argument. Gated by the PR's additions to `test_parse_tool_calls.py`, our `TestQwenSchemaPathMatchesStrictTyping`, and a replay of 57 production tool calls (identical old vs new) |
 | [exo#2503](https://github.com/exo-explore/exo/pull/2503) | `b0f22504` | A client cancel no longer tears down a healthy instance. `RunnerSupervisor._send_cancel` handed the task id to the runner with `send_async` under `move_on_after(0.5)`; a hand-off slower than 0.5 s (a busy event loop while streaming) logged `cancel pipe blocked` and stopped the live runner, so the model reloaded and in-flight requests failed. Now it uses `send_nowait` on the unbounded mp queue, and a `WouldBlock` sends in the background without touching the runner. The status `assert` for a `Complete` in `_forward_events` (a cancelled task can complete just as the runner reports Ready) is a logged warning; upstream's `stopping` exemption is kept. Conflicted with upstream's `supervisor.py` rewrite; the PR's tests are adapted to the new helpers. Gated by the PR's two tests in `test_runner_supervisor.py`, which fail on the old code |
+| [exo#2609](https://github.com/exo-explore/exo/pull/2609) | `8a3dff3c` | Qwen3.8-Flash-Next (`qwen4_exp`) vision: mlx-vlm has no `qwen4_exp`, so the vision config is aliased to `qwen3_5` (`mlx_vlm_model_type_aliases` in the family spec, `_alias_vision_model_type` in `vision.py`). Without it the encoder never loads and images are silently dropped. Prerequisite for Qwen4 MoE vision (below). Gated by `test_vision_model_type_alias.py` |
+| [exo#2610](https://github.com/exo-explore/exo/pull/2610) | `4df6a34a` | `qwen4_exp` sliced prefill: long prompts run attention one query slice at a time so the scores fit (a 128k prefill otherwise does not). Gated by `test_qwen4_exp_sliced_prefill.py` |
+| [exo#2608](https://github.com/exo-explore/exo/pull/2608) | `06d84177` | `qwen4_exp` MTP speculative decoding across the pipeline (`generator/mtp_speculative.py`, `qwen4_exp_mtp.py`, `scripts/convert_qwen4_exp_mtp.py`) and sparse decode attention (the indexer's keys, gathered). Conflicted with #2610 and with our per-card MTP: in `generate.py` the per-card MTP (Ornith) keeps priority, then this path, then plain decode; in `qwen4_exp.py` #2610's sliced prefill is ported onto this PR's indexer (`Attention._prefill` + `QSAIndexer.select_rows`). Off for image and logprob requests. Gated by `test_qwen4_exp_mtp.py` and `test_qwen4_exp_sparse_decode.py` |
 
 ## Taken from upstream on the 2026-11-26 merge
 
@@ -188,6 +205,7 @@ Each one is a **merge commit of the PR head**, so upstream's SHAs stay in our hi
 | Ref | Role |
 |---|---|
 | `internal-use` | 🟢 live; default; what the cluster is built from |
+| tag `backup/internal-use-e7e526f0` | `internal-use` before the Qwen4 MoE merge (2026-12-05; the deployed build's source) |
 | tag `backup/internal-use-5a1d5d15` | `internal-use` before the 2026-11-26 upstream merge (the build it replaced) |
 | tag `backup/internal-use-e1dcc398` | `internal-use` before exo#2434 |
 | `internal-use-legacy` | the pre-rebase lineage, `14e2a2986fc8a92cae40005fdfaaa34d6158248b` (contains the fused-GDN-kernel head `d3db334b`); pairs with mlx-lm `internal-use-legacy`. Kept as a rollback source, not developed |
