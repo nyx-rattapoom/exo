@@ -60,6 +60,8 @@ _MAIN_MLX_VLM_MODEL_TYPE_ALIASES: dict[str, str] = {
     "kimi_k25": "kimi_vl",
     "kimi_k26": "kimi_vl",
     "qwen4_exp": "qwen3_5",
+    # Added for Qwen4 MoE (Qwen4-35B-A3B): its vision tower is Qwen3.5's too
+    "qwen4_moe": "qwen3_5",
 }
 
 
@@ -130,7 +132,7 @@ _CARDS = [card for _, card in _CARD_FILES]
 
 
 def test_there_are_builtin_cards() -> None:
-    assert len(_CARDS) == 158
+    assert len(_CARDS) == 159  # + mlx-community/Qwen4-35B-A3B-4bit
 
 
 @pytest.mark.parametrize(
@@ -175,6 +177,7 @@ _ADDED_TENSOR_ARCHITECTURES = frozenset(
         "DeepseekV41ForCausalLM",
         "Glm5NextForConditionalGeneration",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
     }
 )
 
@@ -234,9 +237,11 @@ _EOS_MODEL_IDS = (
 
 
 def _expected_eos_token_ids(model_id: str) -> list[int] | None:
-    """main's rules, plus Qwen3.8 (added since; same ids as Qwen3.5 / Qwen3.6)."""
+    """main's rules, plus Qwen3.8 and Qwen4 (added since; same ids as Qwen3.5 / Qwen3.6)."""
     main = _main_eos_token_ids(model_id)
-    if main is None and any(f in model_id.lower() for f in ("qwen3.8", "qwen-3.8")):
+    if main is None and any(
+        f in model_id.lower() for f in ("qwen3.8", "qwen-3.8", "qwen4-", "qwen-4-")
+    ):
         return [248046, 248044]
     return main
 

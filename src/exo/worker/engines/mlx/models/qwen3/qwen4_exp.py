@@ -1,4 +1,5 @@
-"""Qwen3.8-Flash-Next (config model_type ``qwen4_exp``), text only: MLX model definition.
+"""Qwen3.8-Flash-Next (config model_type ``qwen4_exp``) and Qwen4 MoE (``qwen4_moe``, e.g.
+Qwen4-35B-A3B: the same architecture), text only: MLX model definition.
 
 Provenance:
 - Ported from ``mlx_lm/models/qwen4_exp.py`` in rltakashige/mlx-lm at commit
@@ -38,7 +39,10 @@ Local changes against the fork's file:
   (``Model.attach_ngram_table``) instead of through a model_path config field.
 - The hash multipliers, prime table sizes and offsets are checked against the buffers the
   checkpoint stores.
-- No row cache: the page cache keeps the table warm.
+- No row cache: the page cache keeps the table warm (a cache in process memory was tried
+  and lost: its memory came out of the page cache). With EXO_NGRAM_PACKED=1 the rows are
+  read from a row-interleaved copy (scripts/pack_ngram_table.py), one page a row instead
+  of three; EXO_NGRAM_STATS=1 logs the read time of each long chunk.
 - The checkpoint's MTP head is not part of this model: qwen4_exp_mtp.py loads it, when
   converted, for speculative decoding. Model.spec_* are the hooks it uses: verify steps of
   a few rows that also keep the recurrent states after each row, and their rollback.
@@ -50,12 +54,14 @@ Local changes against the fork's file:
 - Strict typing.
 """
 
+import hashlib
 import json
 import math
 import os
 import re
 import struct
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -178,6 +184,11 @@ class TextArgs(BaseModelArgs):
                 "full_attention" if (i + 1) % interval == 0 else "linear_attention"
                 for i in range(self.num_hidden_layers)
             ]
+        # transformers saves the QSA layers as "indexed_attention" (Qwen4 MoE configs)
+        self.layer_types = [
+            "full_attention" if kind == "indexed_attention" else kind
+            for kind in self.layer_types
+        ]
         # A truncated config keeps the first num_hidden_layers entries
         self.layer_types = self.layer_types[: self.num_hidden_layers]
         self.ple_layer_ids = sorted(set(self.ple_layer_ids))
@@ -453,7 +464,7 @@ class NGramHasher:
 
 
 _SHARD_KEY = re.compile(
-    r"^(?P<prefix>.*\.ple\.ple_embedding\.ngram_embedding)\.(?:shards\.|shard_)"
+    r"^(?P<prefix>.*\.ple\.ple_embedding\.ngram_embedding)\.(?:shards\.|shard_)?"
     r"(?P<shard>\d+)\.(?P<name>weight|scales|biases)$"
 )
 _FLOAT_DTYPES: dict[str, np.dtype[np.generic]] = {
@@ -577,6 +588,53 @@ class NGramTable:
                 for key in names.values()
             }
         )
+        self._packed: npt.NDArray[np.uint8] | None = None
+        self._words = 0
+        self._groups = 0
+        self._scale_numpy: np.dtype[np.generic] = np.dtype("<u2")
+        self._stats = os.environ.get("EXO_NGRAM_STATS", "0") == "1"
+        if self.bits:
+            self._words = int(np.size(first.weight, 1))
+            self._groups = width // self.group_size
+            self._scale_numpy = cast(npt.NDArray[np.generic], first.scales).dtype
+            if _env_flag("EXO_NGRAM_PACKED"):
+                self._packed = self._open_packed(packed_table_path(model_path, prefix))
+                self.files = [packed_table_path(model_path, prefix)]
+
+    @property
+    def row_bytes(self) -> int:
+        """Bytes of one quantised row in the packed layout: its weight words, then its
+        scales, then its biases."""
+        return 4 * self._words + 2 * self._groups * self._scale_numpy.itemsize
+
+    def _open_packed(self, path: Path) -> npt.NDArray[np.uint8]:
+        meta_path = path.with_suffix(".json")
+        if not path.exists() or not meta_path.exists():
+            raise ValueError(
+                f"qwen4_exp: EXO_NGRAM_PACKED is set but {path} is missing "
+                "(scripts/pack_ngram_table.py writes it)"
+            )
+        meta = cast(dict[str, object], json.loads(meta_path.read_text()))
+        expected = {
+            "rows": self.rows,
+            "row_bytes": self.row_bytes,
+            "starts": cast(list[int], self.starts.tolist()),
+        }
+        if any(meta.get(key) != value for key, value in expected.items()):
+            raise ValueError(f"qwen4_exp: {path} does not match this checkpoint")
+        if meta.get("sources") != _source_fingerprint(self.files):
+            raise ValueError(
+                f"qwen4_exp: {path} was packed from other checkpoint files (changed, "
+                "replaced or re-downloaded since); run scripts/pack_ngram_table.py again"
+            )
+        if path.stat().st_size != self.rows * self.row_bytes:
+            raise ValueError(f"qwen4_exp: {path} is truncated")
+        return cast(
+            npt.NDArray[np.uint8],
+            np.memmap(
+                path, dtype=np.uint8, mode="r", shape=(self.rows, self.row_bytes)
+            ),
+        )
 
     def prewarm(self) -> None:
         """Read the table's files once so that row reads hit the page cache (a cold row
@@ -587,31 +645,156 @@ class NGramTable:
                 while fh.readinto(buffer):
                     pass
 
+    def read_raw(
+        self, rows: IntArray
+    ) -> tuple[
+        npt.NDArray[np.uint32], npt.NDArray[np.generic], npt.NDArray[np.generic]
+    ]:
+        """The quantised rows ``rows`` (sorted global row ids) as stored: weight words,
+        scales and biases, from the packed copy when it is open."""
+        if self._packed is not None:
+            block = np.asarray(self._packed[rows])
+            w_end = 4 * self._words
+            s_end = w_end + self._groups * self._scale_numpy.itemsize
+            weight = np.ascontiguousarray(block[:, :w_end]).view(np.uint32)
+            scales = np.ascontiguousarray(block[:, w_end:s_end]).view(self._scale_numpy)
+            biases = np.ascontiguousarray(block[:, s_end:]).view(self._scale_numpy)
+            return weight, scales, biases
+        weight = np.empty((len(rows), self._words), dtype=np.uint32)
+        scales = np.empty((len(rows), self._groups), dtype=self._scale_numpy)
+        biases = np.empty((len(rows), self._groups), dtype=self._scale_numpy)
+        shard_of = np.searchsorted(self.starts, rows, side="right") - 1
+        starts = cast(list[int], self.starts.tolist())
+        for shard in cast(list[int], np.unique(shard_of).tolist()):
+            selected = np.flatnonzero(np.equal(shard_of, shard))
+            local: IntArray = np.take(rows, selected) - np.int64(starts[shard])
+            table = self.shards[shard]
+            assert table.scales is not None and table.biases is not None
+            weight[selected] = table.weight[local]
+            scales[selected] = table.scales[local]
+            biases[selected] = table.biases[local]
+        return weight, scales, biases
+
+    def _dequantize_raw(
+        self,
+        weight: npt.NDArray[np.uint32],
+        scales: npt.NDArray[np.generic],
+        biases: npt.NDArray[np.generic],
+    ) -> FloatArray:
+        scale_dtype = self.shards[0].scale_dtype
+        per_word = 32 // self.bits
+        shifts = (self.bits * np.arange(per_word, dtype=np.uint32))[None, None]
+        mask = np.uint32((1 << self.bits) - 1)
+        values = (weight.astype(np.uint32)[..., None] >> shifts) & mask
+        values = values.reshape(len(weight), -1, self.group_size).astype(np.float32)
+        scale = _to_float32(scales, scale_dtype)
+        bias = _to_float32(biases, scale_dtype)
+        return (values * scale[..., None] + bias[..., None]).reshape(len(weight), -1)
+
     def _dequantize(self, shard: _TableShard, rows: IntArray) -> FloatArray:
         weight = np.asarray(shard.weight[rows])
         if shard.weight_dtype != "U32":
             return _to_float32(weight, shard.weight_dtype)
         assert shard.scales is not None and shard.biases is not None
-        per_word = 32 // self.bits
-        shifts = (self.bits * np.arange(per_word, dtype=np.uint32))[None, None]
-        mask = np.uint32((1 << self.bits) - 1)
-        values = (weight.astype(np.uint32)[..., None] >> shifts) & mask
-        values = values.reshape(len(rows), -1, self.group_size).astype(np.float32)
-        scales = _to_float32(np.asarray(shard.scales[rows]), shard.scale_dtype)
-        biases = _to_float32(np.asarray(shard.biases[rows]), shard.scale_dtype)
-        return (values * scales[..., None] + biases[..., None]).reshape(len(rows), -1)
+        return self._dequantize_raw(
+            cast(npt.NDArray[np.uint32], weight),
+            np.asarray(shard.scales[rows]),
+            np.asarray(shard.biases[rows]),
+        )
 
     def __call__(self, ids: IntArray) -> FloatArray:
         """Rows (n, width) in float32 of the row ids ``ids`` (n,)."""
+        began = time.perf_counter()
         unique, inverse = np.unique(ids, return_inverse=True)
-        out = np.empty((len(unique), self.width), dtype=np.float32)
-        shard_of = np.searchsorted(self.starts, unique, side="right") - 1
-        starts = cast(list[int], self.starts.tolist())
-        for shard in cast(list[int], np.unique(shard_of).tolist()):
-            selected = np.flatnonzero(np.equal(shard_of, shard))
-            local: IntArray = np.take(unique, selected) - np.int64(starts[shard])
-            out[selected] = self._dequantize(self.shards[shard], local)
+        if not self.bits:
+            out = np.empty((len(unique), self.width), dtype=np.float32)
+            shard_of = np.searchsorted(self.starts, unique, side="right") - 1
+            starts = cast(list[int], self.starts.tolist())
+            for shard in cast(list[int], np.unique(shard_of).tolist()):
+                selected = np.flatnonzero(np.equal(shard_of, shard))
+                local: IntArray = np.take(unique, selected) - np.int64(starts[shard])
+                out[selected] = self._dequantize(self.shards[shard], local)
+            return out[inverse]
+        raw = self.read_raw(unique)
+        read = time.perf_counter()
+        out = self._dequantize_raw(*raw)
+        if self._stats and len(ids) >= 256:
+            from exo.worker.runner.bootstrap import logger
+
+            logger.info(
+                f"n-gram rows: {len(ids)} ids, {len(unique)} unique, read "
+                f"{1000 * (read - began):.1f} ms, total "
+                f"{1000 * (time.perf_counter() - began):.1f} ms"
+            )
         return out[inverse]
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes")
+
+
+_PACKED_ROOT = Path.home() / ".exo" / "ngram"
+
+
+def packed_table_path(model_path: Path, prefix: str) -> Path:
+    """Where scripts/pack_ngram_table.py writes the row-interleaved copy of the table under
+    ``prefix`` of the checkpoint at ``model_path``."""
+    layer = re.search(r"layers\.(\d+)\.", prefix)
+    return _PACKED_ROOT / model_path.name / f"layer{layer[1] if layer else 0}.packed"
+
+
+def _source_fingerprint(files: Sequence[Path]) -> list[dict[str, object]]:
+    """Name, size and modification time (whole seconds, which copies keep) of the
+    checkpoint files a packed table was made from: a packed copy of files that have
+    changed since must not be read in their place."""
+    return [
+        {"name": file.name, "size": stat.st_size, "mtime": int(stat.st_mtime)}
+        for file in sorted(files)
+        for stat in [file.stat()]
+    ]
+
+
+def write_packed_table(
+    table: "NGramTable", path: Path, chunk_rows: int = 1 << 20
+) -> None:
+    """Write ``table``'s quantised rows interleaved (weight words, scales, biases of each
+    row together, NGramTable.row_bytes a row) to ``path``, with its metadata next to it,
+    so that a row read touches one page instead of three."""
+    if not table.bits:
+        raise ValueError("qwen4_exp: only quantised n-gram tables are packed")
+    if table._packed is not None:  # pyright: ignore[reportPrivateUsage]
+        raise ValueError(
+            "qwen4_exp: pack from the checkpoint's tensors, not a packed copy"
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(".partial")
+    digest = hashlib.sha256()
+    with open(partial, "wb") as fh:
+        for start in range(0, table.rows, chunk_rows):
+            rows: IntArray = np.arange(
+                start, min(start + chunk_rows, table.rows), dtype=np.int64
+            )
+            weight, scales, biases = table.read_raw(rows)
+            block = np.concatenate(
+                [
+                    weight.view(np.uint8).reshape(len(rows), -1),
+                    np.ascontiguousarray(scales).view(np.uint8).reshape(len(rows), -1),
+                    np.ascontiguousarray(biases).view(np.uint8).reshape(len(rows), -1),
+                ],
+                axis=1,
+            )
+            data = block.tobytes()
+            digest.update(data)
+            fh.write(data)
+    meta = {
+        "rows": table.rows,
+        "row_bytes": table.row_bytes,
+        "starts": cast(list[int], table.starts.tolist()),
+        "sources": _source_fingerprint(table.files),
+        "sha256": digest.hexdigest(),  # of the packed file, for an offline check
+    }
+    path.with_suffix(".json").write_text(json.dumps(meta))
+    partial.rename(path)
 
 
 class NGramEmbedding(nn.Module):
@@ -629,10 +812,24 @@ class NGramEmbedding(nn.Module):
         return self._table
 
     def attach(self, table: NGramTable) -> None:
-        if table.rows != self.hasher.rows or table.width != self.width:
+        # The table's rows are the heads' tables back to back, padded to a multiple of
+        # make_ngram_vocab_size_divisible_by (the official and Qwen3.8 mlx-community
+        # layouts) or not (mlx-community's Qwen4 MoE conversions: one shard per head, of
+        # exactly its size). Row ids never reach the padding.
+        unpadded = cast(int, self.hasher.sizes.sum())
+        if table.rows not in (self.hasher.rows, unpadded) or table.width != self.width:
             raise ValueError(
                 f"qwen4_exp: the n-gram table has {table.rows} rows of width "
                 f"{table.width}, the config gives {self.hasher.rows} of {self.width}"
+            )
+        if table.rows == unpadded and table.starts[:-1].tolist() != (
+            self.hasher.offsets.tolist()
+        ):
+            # One shard per head: each must start at its head's offset
+            raise ValueError(
+                f"qwen4_exp: the n-gram table's shards start at "
+                f"{table.starts[:-1].tolist()}, the heads at "
+                f"{self.hasher.offsets.tolist()}"
             )
         self._table = table
 
@@ -1173,7 +1370,9 @@ class Attention(nn.Module):
         outs: list[mx.array] = []
         for start in range(0, length, rows):
             stop = min(length, start + rows)
-            visible = offset + stop  # keys these rows can see; later ones are masked anyway
+            visible = (
+                offset + stop
+            )  # keys these rows can see; later ones are masked anyway
             selected = (
                 idx.select_rows(
                     idx_queries[:, start:stop], pooled, offset + start, visible
@@ -1510,11 +1709,67 @@ def _rename(key: str) -> str:
     return "language_model.model." + key.removeprefix("model.")
 
 
-_DROPPED_PREFIXES = ("vision_tower.", "model.visual.", "visual.", "mtp.")
+_DROPPED_PREFIXES = (
+    "vision_tower.",
+    "model.vision_tower.",
+    "model.visual.",
+    "visual.",
+    "mtp.",
+)
 _PER_EXPERT_KEY = re.compile(
     r"^(?P<mlp>.*\.mlp)\.experts\.(?P<expert>\d+)\.(?P<proj>gate_proj|up_proj|down_proj)\.weight$"
 )
 _HASH_BUFFERS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
+# mlx-lm's qwen4_exp converter (ml-explore/mlx-lm#2141, used for mlx-community/Qwen4-35B-A3B-*)
+# stores these zero-centred gains as ``1 + w`` and merges each block_inject_weight into the
+# rows below input_mix_weight_down. Both are undone in Model.sanitize.
+_FOLDED_NORMS = (
+    "q_layernorm.weight",
+    "k_layernorm.weight",
+    "q_norm.weight",
+    "k_norm.weight",
+    "hc_norm.weight",
+    "norm_key.weight",
+    "norm_query.weight",
+    "norm_conv.weight",
+)
+_FUSED_DOWN = re.compile(
+    r"^(?P<prefix>.*_hyper_connection)\.input_mix_weight_down\.(?P<name>weight|scales|biases)$"
+)
+
+
+def _is_fused_layout(weights: dict[str, mx.array], lowrank: int, hc_count: int) -> bool:
+    """Whether the checkpoint merges block_inject_weight into input_mix_weight_down (and so
+    also folds the norm gains): its per-block down weights have ``lowrank + hc_count`` rows
+    and no block_inject_weight is stored."""
+    if any(".block_inject_weight." in key for key in weights):
+        return False
+    return any(
+        (match := _FUSED_DOWN.match(key)) is not None
+        and match["name"] == "weight"
+        and value.shape[-2] == lowrank + hc_count
+        for key, value in weights.items()
+    )
+
+
+def _unfuse(
+    weights: dict[str, mx.array], lowrank: int, hc_count: int
+) -> dict[str, mx.array]:
+    """Split the merged hyper-connection rows back into input_mix_weight_down and
+    block_inject_weight, and unfold the ``1 + w`` norm gains (exactly, in float32)."""
+    out: dict[str, mx.array] = {}
+    for key, value in weights.items():
+        match = _FUSED_DOWN.match(key)
+        if match is not None and value.shape[-2] == lowrank + hc_count:
+            out[key] = value[..., :lowrank, :]
+            out[f"{match['prefix']}.block_inject_weight.{match['name']}"] = value[
+                ..., lowrank:, :
+            ]
+        elif key.endswith(_FOLDED_NORMS):
+            out[key] = value.astype(mx.float32) - 1.0
+        else:
+            out[key] = value
+    return out
 
 
 class Model(nn.Module):
@@ -1729,11 +1984,13 @@ class Model(nn.Module):
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         """Map the official (Hugging Face; fused or per-expert experts) or mlx-community keys
-        onto this model. Drops
-        vision, MTP and the n-gram tables (read from the files, see
+        onto this model, undoing the merged hyper-connection rows and folded norm gains
+        of mlx-lm's converter (see _FOLDED_NORMS). Drops vision, MTP and the n-gram tables (read from the files, see
         attach_ngram_table) and checks the stored n-gram hash buffers."""
         text_args = self.language_model.args
         n_layers = text_args.num_hidden_layers
+        if _is_fused_layout(weights, text_args.hc_lowrank, text_args.hc_count):
+            weights = _unfuse(weights, text_args.hc_lowrank, text_args.hc_count)
         out: dict[str, mx.array] = {}
         hash_buffers: dict[tuple[int, str], list[int]] = {}
         per_expert: dict[tuple[str, str], dict[int, mx.array]] = {}
@@ -1801,3 +2058,9 @@ class Model(nn.Module):
             return not path.endswith("A_log")
 
         return predicate
+
+
+class Qwen4MoeModel(Model):
+    """Qwen4 MoE (config model_type ``qwen4_moe``, e.g. Qwen4-35B-A3B): the qwen4_exp
+    architecture under another name. A class of its own because exo registers each model
+    class for one model_type."""

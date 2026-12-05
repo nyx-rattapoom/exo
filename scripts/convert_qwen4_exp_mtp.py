@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Convert Qwen3.8-Flash-Next's MTP head for speculative decoding in exo.
+"""Convert Qwen3.8-Flash-Next's (or Qwen4 MoE's, with --repo Qwen/Qwen4-35B-A3B) MTP head for
+speculative decoding in exo.
 
 mlx-community's Qwen3.8-Flash-Next conversions drop the checkpoint's multi-token
 prediction layer (``mtp.*``). This script takes those tensors from Qwen's BF16 release,
@@ -46,8 +47,6 @@ from exo.worker.engines.mlx.models.qwen3.qwen4_exp_mtp import (
 
 _SIZE = {"BF16": 2, "F16": 2, "F32": 4}
 _CHUNK = 16 * 2**20
-# The routers are 8-bit (group 64) in the mlx-community conversion, the other linears 4-bit
-_ROUTERS = ("mlp.gate", "mlp.shared_expert_gate")
 
 
 def _get(url: str, start: int, end: int) -> bytes:
@@ -116,15 +115,86 @@ def fetch_mtp_tensors(repo: str, out: Path) -> None:
             print(f"  {key}")
 
 
+def _trunk_prefix(weight_map: dict[str, str]) -> str:
+    """The trunk's text-model key prefix: ``language_model.model.`` (Qwen3.8 mlx-community),
+    ``model.language_model.`` (the official layout) or ``model.`` (mlx-lm's Qwen4 MoE)."""
+    for prefix in ("language_model.model.", "model.language_model."):
+        if any(k.startswith(prefix + "layers.") for k in weight_map):
+            return prefix
+    return "model."
+
+
 def convert(source: Path, model_dir: Path) -> dict[str, mx.array]:
     """The head's tensors in the layout and quantization of the MLX model at
-    ``model_dir``, checked against the trunk's own full-attention layer 3 and final mixer.
-    """
+    ``model_dir``, checked against the trunk's own first full-attention layer and final
+    mixer. Each linear with a counterpart in the trunk is quantized as the trunk's (bits
+    and group size read off its packed shapes) or left unquantized as the trunk's is (the
+    router of mlx-lm's Qwen4 MoE conversions); the head's own projections take the
+    model's default."""
     config = cast(
         dict[str, object], json.loads((model_dir / "config.json").read_text())
     )
     quant = cast(dict[str, object], config["quantization"])
     group, bits = cast(int, quant["group_size"]), cast(int, quant["bits"])
+    text = cast(dict[str, object], config.get("text_config", config))
+    layer_types = cast(list[str], text.get("layer_types") or [])
+    ple_ids = cast(list[int], text.get("ple_layer_ids") or [])
+    fa_idx = next(
+        (
+            i
+            for i, kind in enumerate(layer_types)
+            if kind != "linear_attention" and (i + 1) not in ple_ids
+        ),
+        3,
+    )
+    weight_map = cast(
+        dict[str, str],
+        json.loads((model_dir / "model.safetensors.index.json").read_text())[
+            "weight_map"
+        ],
+    )
+    prefix = _trunk_prefix(weight_map)
+    trunk_layer = f"{prefix}layers.{fa_idx}."
+    shards: dict[str, dict[str, mx.array]] = {}
+
+    lowrank = cast(int, text.get("hc_lowrank", 256))
+    hc_count = cast(int, text.get("hc_count", 4))
+
+    def stored_tensor(key: str) -> mx.array | None:
+        if key not in weight_map:
+            return None
+        shard = weight_map[key]
+        if shard not in shards:
+            shards[shard] = cast(dict[str, mx.array], mx.load(str(model_dir / shard)))
+        return shards[shard][key]
+
+    def trunk_tensor(key: str) -> mx.array | None:
+        """The trunk's tensor as exo's sanitize sees it: mlx-lm's converter merges each
+        block_inject_weight into the rows below input_mix_weight_down, which are split
+        back here."""
+        value = stored_tensor(key)
+        if value is not None or ".block_inject_weight." not in key:
+            if (
+                value is not None
+                and ".input_mix_weight_down." in key
+                and int(value.shape[-2]) == lowrank + hc_count
+            ):
+                return value[..., :lowrank, :]
+            return value
+        merged = stored_tensor(
+            key.replace(".block_inject_weight.", ".input_mix_weight_down.")
+        )
+        if merged is None or int(merged.shape[-2]) != lowrank + hc_count:
+            return None
+        return merged[..., lowrank:, :]
+
+    def trunk_name(name: str) -> str | None:
+        if name.startswith("mtp.layers.0."):
+            return trunk_layer + name.removeprefix("mtp.layers.0.")
+        if name.startswith("mtp.hyper_connection_mixer."):
+            return prefix + name.removeprefix("mtp.")
+        return None
+
     tensors: dict[str, mx.array] = {}
     for name, value in cast(dict[str, mx.array], mx.load(str(source))).items():
         if not name.startswith("mtp."):
@@ -146,54 +216,37 @@ def convert(source: Path, model_dir: Path) -> dict[str, mx.array]:
             out[name] = weight
             continue
         module = name.removesuffix(".weight")
-        if module.endswith(_ROUTERS):
-            override = quant.get(
-                "language_model.model.layers.3." + module.split("layers.0.", 1)[-1]
-            )
-            g, b = (
-                (
-                    cast(int, cast(dict[str, int], override)["group_size"]),
-                    cast(int, cast(dict[str, int], override)["bits"]),
-                )
-                if isinstance(override, dict)
-                else (64, 8)
-            )
-        else:
-            g, b = group, bits
-        packed, scales, biases = mx.quantize(
+        trunk = trunk_name(name)
+        g, b = group, bits
+        if trunk is not None:
+            ref = trunk_tensor(trunk)
+            scales = trunk_tensor(trunk.removesuffix(".weight") + ".scales")
+            if ref is not None and scales is None:
+                out[name] = weight.astype(ref.dtype)  # the trunk keeps it unquantized
+                continue
+            if ref is not None and scales is not None:
+                width = int(weight.shape[-1])
+                b = int(ref.shape[-1]) * 32 // width
+                g = width // int(scales.shape[-1])
+        packed, scales_, biases = mx.quantize(
             weight.astype(mx.bfloat16), group_size=g, bits=b
         )
-        mx.eval(packed, scales, biases)
+        mx.eval(packed, scales_, biases)
         out[name], out[module + ".scales"], out[module + ".biases"] = (
             packed,
-            scales,
+            scales_,
             biases,
         )
 
-    weight_map = cast(
-        dict[str, str],
-        json.loads((model_dir / "model.safetensors.index.json").read_text())[
-            "weight_map"
-        ],
-    )
-    shards: dict[str, dict[str, mx.array]] = {}
     problems: list[str] = []
     for name, array in out.items():
-        if name.startswith("mtp.layers.0."):
-            trunk = "language_model.model.layers.3." + name.removeprefix(
-                "mtp.layers.0."
-            )
-        elif name.startswith("mtp.hyper_connection_mixer."):
-            trunk = "language_model.model." + name.removeprefix("mtp.")
-        else:
+        trunk = trunk_name(name)
+        if trunk is None:
             continue
-        if trunk not in weight_map:
+        ref = trunk_tensor(trunk)
+        if ref is None:
             problems.append(f"{name}: the trunk has no {trunk}")
             continue
-        shard = weight_map[trunk]
-        if shard not in shards:
-            shards[shard] = cast(dict[str, mx.array], mx.load(str(model_dir / shard)))
-        ref = shards[shard][trunk]
         if tuple(ref.shape) != tuple(array.shape) or ref.dtype != array.dtype:
             problems.append(
                 f"{name}: {tuple(array.shape)} {array.dtype}, "

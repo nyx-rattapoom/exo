@@ -134,6 +134,9 @@ def patch_embed_tokens(
         if not attr.startswith("_") and not hasattr(_inject, attr):
             with contextlib.suppress(AttributeError, TypeError):
                 setattr(_inject, attr, getattr(original_embed, attr))  # type: ignore
+    # For callers that embed tokens outside the forward (qwen4_exp's MTP head): calling
+    # _inject again would move the offset and splice the next chunk from the wrong rows.
+    _inject.__wrapped__ = original_embed  # type: ignore
 
     inner.embed_tokens = _inject
 

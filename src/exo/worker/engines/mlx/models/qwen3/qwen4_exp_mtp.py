@@ -33,7 +33,7 @@ outside them is never drafted, which costs acceptance, never correctness.
 """
 
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -229,7 +229,13 @@ class MTPTracker:
             if at <= start - 1
             else None
         )
-        embedded = text.model.embed_tokens(inputs)
+        # The unpatched table: a vision request's patched embedding is stateful (each call
+        # moves its offset), and the trunk's forward has already read this chunk from it
+        embed = cast(
+            Callable[[mx.array], mx.array],
+            getattr(text.model.embed_tokens, "__wrapped__", text.model.embed_tokens),
+        )
+        embedded = embed(inputs)
         if previous is None and at == start - 1:
             self.head(streams[:, :1], embedded[:, :1], head_cache)
         if previous is not None:
