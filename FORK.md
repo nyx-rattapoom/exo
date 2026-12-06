@@ -160,7 +160,7 @@ in parentheses where it differs.
   unchanged.
 - **Forward submitted in parts** (`sharding/submit.py`, `Architecture.submit_forward_in_parts`; 2026-12-06; from
   strata-mlx `engine.py` `SUBMIT_EVERY`, its experiment e57; not upstream) — for Qwen3.6 MoE (`qwen3_5_moe`) and
-  Qwen4 (`qwen4_exp`, `qwen4_moe`), a `SubmitPartLayer` after every 6th layer of each pipeline stage (never its first
+  Qwen4 MoE (`qwen4_moe`), a `SubmitPartLayer` after every 6th layer of each pipeline stage (never its first
   or last) `mx.async_eval`s the hidden state, so the GPU runs the layers built so far while the CPU builds the rest.
   Same graph, same bits. `EXO_SUBMIT_EVERY` sets the layers per part, `0` turns it off. Not under tensor
   parallelism (a rank would start its GPU before the others reach the all-reduces). strata-mlx measured −2.4–3.0 ms

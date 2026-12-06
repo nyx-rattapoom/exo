@@ -21,6 +21,7 @@ from mlx_lm.models.cache import ArraysCache, KVCache
 from mlx_lm.models.qwen3_5 import ModelArgs as Qwen3_5MoeModelArgs
 from mlx_lm.models.qwen3_5_moe import Model as Qwen3_5MoeModel
 
+from exo.worker.engines.mlx.models.qwen3.qwen4_exp import Qwen4MoeModel
 from exo.worker.engines.mlx.models.registry import architecture_for_model
 from exo.worker.engines.mlx.mtp.gdn_rollback import install_gdn_capture
 from exo.worker.engines.mlx.sharding import submit
@@ -204,7 +205,7 @@ def test_qwen4_moe_gives_the_same_bits_in_parts(
         _attached_tiny_model,
     )
 
-    model = _attached_tiny_model(tmp_path)
+    model = _attached_tiny_model(tmp_path, Qwen4MoeModel)
     architecture = architecture_for_model(model)
     assert architecture is not None and architecture.submit_forward_in_parts
     prompt = [int(t) for t in np.random.default_rng(4).integers(0, 240, size=40)]

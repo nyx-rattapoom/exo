@@ -89,8 +89,6 @@ FAMILY = ModelFamily(
             # Its indexer keys and n-gram context aren't merged into or split from a
             # batch: requests run one at a time.
             batched_generation=False,
-            # Also overlaps the host n-gram reads of later layers with the GPU
-            submit_forward_in_parts=True,
         ),
         # Qwen4 MoE (Qwen4-35B-A3B): the qwen4_exp architecture, config model_type qwen4_moe
         Architecture(

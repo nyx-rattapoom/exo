@@ -26,6 +26,7 @@ from exo.worker.engines.mlx.models.qwen3 import qwen4_exp_mtp
 from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
     Model,
     QSAKVCache,
+    Qwen4MoeModel,
     TextArgs,
 )
 from exo.worker.engines.mlx.models.qwen3.qwen4_exp_mtp import (
@@ -227,8 +228,8 @@ def test_the_head_attaches_only_with_its_converted_weights(
     assert model.spec_ready(caches) and not model.spec_ready(caches[:layers])
 
 
-def _with_head(tmp_path: Path) -> Model:
-    model = _attached_tiny_model(tmp_path)
+def _with_head(tmp_path: Path, model_class: type[Model] = Model) -> Model:
+    model = _attached_tiny_model(tmp_path, model_class)
     head = _random_head(model.language_model.args)
     object.__setattr__(model.language_model, "mtp", MTPTracker(head, None))
     object.__setattr__(model.model, "keep_streams", True)
@@ -325,7 +326,8 @@ def test_speculative_greedy_decoding_gives_the_plain_tokens(
     depth2: float | None,
     submit_every: int,
 ) -> None:
-    model = _with_head(tmp_path)
+    # In parts on Qwen4 MoE (Qwen4-35B-A3B), the architecture that submits in parts
+    model = _with_head(tmp_path, Qwen4MoeModel if submit_every else Model)
     prompt = [int(t) for t in np.random.default_rng(4).integers(0, 240, size=44)]
     count = 40
     plain = _plain_greedy(model, prompt, count + 4)
