@@ -31,6 +31,7 @@ from exo.worker.engines.mlx.cache import (
 from exo.worker.engines.mlx.generator.generate import (
     plan_turn_checkpoints,
     prefill,
+    save_to_prefix_cache,
 )
 from exo.worker.engines.mlx.models.qwen3.qwen4_exp import Model as Qwen4ExpModel
 from exo.worker.engines.mlx.models.qwen3.qwen4_exp import QSAKVCache
@@ -408,20 +409,9 @@ def _request(
         cast(Model, cast(object, model)), tokens
     )
     hit = len(tokens) - len(remaining)
-    plan = plan_turn_checkpoints(
-        tokenizer,
-        tokens,
-        hit,
-        cache,
-        restored_at_root=index is not None
-        and hit > 0
-        and prefix_cache.is_root_restore(index, hit),
-    )
+    plan = plan_turn_checkpoints(tokenizer, tokens, hit, cache, prefix_cache, index)
     _, snapshots = _prefill(model, tokenizer, remaining, plan, cache)
-    if index is not None and hit / len(tokens) >= 0.5:
-        prefix_cache.update_kv_cache(index, tokens, cache, snapshots, restore_pos=hit)
-    else:
-        prefix_cache.add_kv_cache(tokens, cache, snapshots)
+    save_to_prefix_cache(prefix_cache, index, tokens, cache, snapshots or None, hit, 0)
     return hit
 
 

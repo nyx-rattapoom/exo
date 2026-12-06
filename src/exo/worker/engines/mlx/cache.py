@@ -406,10 +406,10 @@ class KVPrefixCache:
         # An update can grow an entry past the limits too.
         self._evict_if_needed(incoming_entries=0)
 
-    def is_root_restore(self, entry_index: int, restore_pos: int) -> bool:
+    def is_root_restore(self, entry_index: int | None, restore_pos: int) -> bool:
         """Whether a restore of entry ``entry_index`` to ``restore_pos`` came from its
-        pinned root checkpoint."""
-        return any(
+        pinned root checkpoint (False without an entry)."""
+        return entry_index is not None and any(
             s.kind == "root" and s.token_count == restore_pos
             for s in self._snapshots[entry_index] or []
         )

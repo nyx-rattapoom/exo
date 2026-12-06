@@ -197,13 +197,14 @@ def plan_turn_checkpoints(
     all_prompt_tokens: mx.array,
     start: int,
     cache: KVCacheType,
-    restored_at_root: bool = False,
+    prefix_cache: KVPrefixCache | None = None,
+    matched_index: int | None = None,
 ) -> list[TurnCheckpoint] | None:
     """The turn-boundary checkpoints of a prefill of ``all_prompt_tokens`` from
     ``start`` (positions relative to start), or None where they don't apply: turned off,
     a cache without recurrent (ArraysCache) state, or a tokenizer without <|im_start|>.
-    ``restored_at_root``: the cache was restored at a pinned root, so the snapshot at
-    start is the root of the entry this prefill makes.
+    When ``cache`` was restored from entry ``matched_index`` of ``prefix_cache`` at its
+    pinned root, the snapshot at start is the root of the entry this prefill makes.
 
     Prefill keeps the state of all but the last two prompt tokens (the tail), so the
     checkpoints lie before that."""
@@ -220,7 +221,12 @@ def plan_turn_checkpoints(
         TURN_CHECKPOINT_ROOT_MIN,
         system_token=_vocab_id(tokenizer, _SYSTEM_ROLE_TOKEN),
     )
-    root = [TurnCheckpoint(0, "root")] if restored_at_root else []
+    root = (
+        [TurnCheckpoint(0, "root")]
+        if prefix_cache is not None
+        and prefix_cache.is_root_restore(matched_index, start)
+        else []
+    )
     return root + [TurnCheckpoint(c.position - start, c.kind) for c in found]
 
 
@@ -705,6 +711,47 @@ def extract_top_logprobs(
     return selected_logprob, top_logprob_items
 
 
+def save_to_prefix_cache(
+    kv_prefix_cache: KVPrefixCache,
+    matched_index: int | None,
+    all_prompt_tokens: mx.array,
+    caches: KVCacheType,
+    cache_snapshots: list[CacheSnapshot] | None,
+    prefix_hit_length: int,
+    min_prefix_hit_length: int,
+    media_regions: list[MediaRegion] | None = None,
+    prefill_tps: float = 0.0,
+) -> None:
+    """Keep a prefilled prompt's cache: over the entry it was restored from when it
+    continues that one enough, otherwise as a new entry."""
+    hit_ratio = (
+        prefix_hit_length / len(all_prompt_tokens)
+        if len(all_prompt_tokens) > 0
+        else 0.0
+    )
+    if matched_index is not None and (
+        prefix_hit_length >= min_prefix_hit_length
+        and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE
+    ):
+        kv_prefix_cache.update_kv_cache(
+            matched_index,
+            all_prompt_tokens,
+            caches,
+            cache_snapshots,
+            restore_pos=prefix_hit_length,
+            media_regions=media_regions,
+            prefill_tps=prefill_tps,
+        )
+    else:
+        kv_prefix_cache.add_kv_cache(
+            all_prompt_tokens,
+            caches,
+            cache_snapshots,
+            media_regions=media_regions,
+            prefill_tps=prefill_tps,
+        )
+
+
 def mlx_generate(
     model: Model,
     tokenizer: TokenizerWrapper,
@@ -786,9 +833,8 @@ def mlx_generate(
             all_prompt_tokens,
             prefix_hit_length,
             caches,
-            restored_at_root=matched_index is not None
-            and prefix_hit_length > 0
-            and kv_prefix_cache.is_root_restore(matched_index, prefix_hit_length),
+            kv_prefix_cache,
+            matched_index,
         )
     if (
         turn_checkpoints is not None
@@ -915,32 +961,17 @@ def mlx_generate(
         prefill_tps = kv_prefix_cache.prefill_tps[matched_index]
 
     if kv_prefix_cache is not None:
-        hit_ratio = (
-            prefix_hit_length / len(all_prompt_tokens)
-            if len(all_prompt_tokens) > 0
-            else 0.0
+        save_to_prefix_cache(
+            kv_prefix_cache,
+            matched_index,
+            all_prompt_tokens,
+            caches,
+            cache_snapshots,
+            prefix_hit_length,
+            min_prefix_hit_length,
+            media_regions=media_regions,
+            prefill_tps=prefill_tps,
         )
-        if matched_index is not None and (
-            prefix_hit_length >= min_prefix_hit_length
-            and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE
-        ):
-            kv_prefix_cache.update_kv_cache(
-                matched_index,
-                all_prompt_tokens,
-                caches,
-                cache_snapshots,
-                restore_pos=prefix_hit_length,
-                media_regions=media_regions,
-                prefill_tps=prefill_tps,
-            )
-        else:
-            kv_prefix_cache.add_kv_cache(
-                all_prompt_tokens,
-                caches,
-                cache_snapshots,
-                media_regions=media_regions,
-                prefill_tps=prefill_tps,
-            )
 
     # stream_generate starts from the last token
     last_token = prompt_tokens[-2:]
