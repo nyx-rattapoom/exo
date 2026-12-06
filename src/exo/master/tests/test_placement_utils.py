@@ -689,3 +689,49 @@ class TestCfgParallelPlacement:
         # First shard starts at 0, last shard ends at 57
         assert layer_ranges[0][0] == 0
         assert layer_ranges[-1][1] == 57
+
+
+def _inkling2_mini_card() -> ModelCard:
+    return ModelCard(
+        model_id=ModelId("mlx-community/Inkling-2-Mini-4bit"),
+        n_layers=24,
+        storage_size=Memory.from_kb(1000),
+        hidden_size=2304,
+        supports_tensor=False,
+        tasks=[ModelTask.TextGeneration],
+        backends=[Backend.MlxMetal],
+        model_type="inkling2_loop",
+    )
+
+
+def test_inkling2_loop_two_nodes_splits_at_18():
+    node_a, node_b = NodeId(), NodeId()
+    topology = TestCfgParallelPlacement()._create_ring_topology([node_a, node_b])
+    cycle = [c for c in topology.get_cycles() if len(c) == 2][0]
+    node_memory = {
+        node_a: create_node_memory(1000 * 1024),
+        node_b: create_node_memory(1000 * 1024),
+    }
+    assignments = get_shard_assignments_for_pipeline_parallel(
+        _inkling2_mini_card(), cycle, node_memory
+    )
+    shards = sorted(
+        (
+            s
+            for s in assignments.runner_to_shard.values()
+            if isinstance(s, PipelineShardMetadata)
+        ),
+        key=lambda s: s.device_rank,
+    )
+    assert [(s.start_layer, s.end_layer) for s in shards] == [(0, 18), (18, 24)]
+
+
+def test_inkling2_loop_three_nodes_refused():
+    nodes = [NodeId(), NodeId(), NodeId()]
+    topology = TestCfgParallelPlacement()._create_ring_topology(nodes)
+    cycle = [c for c in topology.get_cycles() if len(c) == 3][0]
+    node_memory = {n: create_node_memory(1000 * 1024) for n in nodes}
+    with pytest.raises(ValueError, match="loop-aware"):
+        get_shard_assignments_for_pipeline_parallel(
+            _inkling2_mini_card(), cycle, node_memory
+        )

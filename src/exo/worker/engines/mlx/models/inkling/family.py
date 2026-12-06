@@ -14,6 +14,9 @@ from exo.worker.engines.mlx.models.inkling.inkling2 import (
 from exo.worker.engines.mlx.models.inkling.model import Model as InklingModel
 from exo.worker.engines.mlx.models.inkling.model import ModelArgs as InklingModelArgs
 from exo.worker.engines.mlx.models.inkling.parser import parse_inkling
+from exo.worker.engines.mlx.models.inkling.pipeline import (
+    pipeline_parallel as inkling2_pipeline_parallel,
+)
 from exo.worker.engines.mlx.models.inkling.sharding import InklingShardingStrategy
 from exo.worker.engines.mlx.models.inkling.spec import SPEC
 
@@ -54,6 +57,10 @@ FAMILY = ModelFamily(
             model_type="inkling2_loop",
             model_class=Inkling2Model,
             output_parser=_INKLING_OUTPUT,
+            # Loop-aware split (pipeline.py): the looped layers stay on one node.
+            pipeline_parallel=inkling2_pipeline_parallel,
+            # Batched decode (L == 1, B > 1) falls back to the fp32 reference attention.
+            batched_generation=False,
         ),
     ),
     # mlx-lm has no Inkling: the text model is in this folder's model.py. A pipeline

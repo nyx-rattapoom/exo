@@ -93,18 +93,38 @@ def _compute_total_memory(
     return total_memory
 
 
+# POC (nyx-rattapoom/exo#12): models whose layers [start, stop) run in a loop can't be
+# cut inside that range. Inkling 2 Mini loops layers 6-17; on 2 nodes the only cuts are 6
+# and 18, and 18 balances the weights (10.5 : 5.6 GiB).
+_PIPELINE_LOOP_CORES: dict[str, tuple[int, int]] = {"inkling2_loop": (6, 18)}
+
+
+def _fixed_pipeline_split(model_card: ModelCard, num_nodes: int) -> list[int] | None:
+    core = _PIPELINE_LOOP_CORES.get(model_card.model_type or "")
+    if core is None or num_nodes == 1:
+        return None
+    if num_nodes != 2:
+        raise ValueError(
+            f"{model_card.model_id}: a loop-aware pipeline split is only defined for 2 nodes"
+        )
+    return [core[1], model_card.n_layers - core[1]]
+
+
 def _allocate_and_validate_layers(
     node_ids: list[NodeId],
     node_memory: Mapping[NodeId, MemoryUsage],
     total_memory: Memory,
     model_card: ModelCard,
 ) -> list[int]:
-    layer_allocations = allocate_layers_proportionally(
-        total_layers=model_card.n_layers,
-        memory_fractions=[
-            node_memory[node_id].ram_available / total_memory for node_id in node_ids
-        ],
-    )
+    layer_allocations = _fixed_pipeline_split(model_card, len(node_ids))
+    if layer_allocations is None:
+        layer_allocations = allocate_layers_proportionally(
+            total_layers=model_card.n_layers,
+            memory_fractions=[
+                node_memory[node_id].ram_available / total_memory
+                for node_id in node_ids
+            ],
+        )
 
     total_storage = model_card.resident_size
     total_layers = model_card.n_layers
