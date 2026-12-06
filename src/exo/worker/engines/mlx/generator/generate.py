@@ -3,14 +3,17 @@ import functools
 import math
 import time
 import uuid
+from collections.abc import Sequence
 from typing import Callable, Generator, cast, get_args
 
 import mlx.core as mx
+import numpy as np
 from mlx_lm.generate import (
     generation_stream,
     maybe_quantize_kv_cache,
     stream_generate,
 )
+from mlx_lm.models.cache import ArraysCache
 from mlx_lm.sample_utils import make_logits_processors, make_sampler
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
@@ -33,15 +36,23 @@ from exo.shared.types.worker.runner_response import (
     GenerationResponse,
 )
 from exo.worker.engines.mlx.cache import (
+    TURN_CHECKPOINT_ROOT_MIN,
+    TURN_CHECKPOINTS,
     CacheSnapshot,
     KVPrefixCache,
+    SnapshotKind,
+    TurnCheckpoint,
+    cache_length,
+    chunk_sizes,
     copy_snapshot_entry,
     encode_prompt,
     has_non_kv_caches,
     is_non_trimmable_cache_entry,
     make_kv_cache,
     snapshot_ssm_states,
+    turn_boundary_checkpoints,
 )
+from exo.worker.engines.mlx.cache_copy import detached_copy
 from exo.worker.engines.mlx.constants import (
     DEFAULT_TOP_LOGPROBS,
     KV_BITS,
@@ -57,6 +68,7 @@ from exo.worker.engines.mlx.generator.mtp_speculative import (
 from exo.worker.engines.mlx.generator.remote_prefill import remote_prefill
 from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
 from exo.worker.engines.mlx.mtp.decode import (
+    HeadPrimer,
     get_runtime,
     mtp_stream_generate,
     prime_during_prefill,
@@ -165,6 +177,49 @@ def patch_embed_tokens(
             inner.embed_tokens_per_layer = original_per_layer
 
 
+_TURN_TOKEN = "<|im_start|>"
+_SYSTEM_ROLE_TOKEN = "system"
+
+
+def _vocab_id(tokenizer: TokenizerWrapper, token: str) -> int | None:
+    """The id of ``token`` as one vocabulary entry, or None if the tokenizer has none."""
+    token_id = cast(object, tokenizer.convert_tokens_to_ids(token))  # type: ignore
+    if not isinstance(token_id, int) or token_id < 0:
+        return None
+    # An unknown token converts to the unk id
+    if tokenizer.convert_ids_to_tokens(token_id) != token:  # type: ignore
+        return None
+    return token_id
+
+
+def plan_turn_checkpoints(
+    tokenizer: TokenizerWrapper,
+    all_prompt_tokens: mx.array,
+    start: int,
+    cache: KVCacheType,
+) -> list[TurnCheckpoint] | None:
+    """The turn-boundary checkpoints of a prefill of ``all_prompt_tokens`` from
+    ``start`` (positions relative to start), or None where they don't apply: turned off,
+    a cache without recurrent (ArraysCache) state, or a tokenizer without <|im_start|>.
+
+    Prefill keeps the state of all but the last two prompt tokens (the tail), so the
+    checkpoints lie before that."""
+    if not TURN_CHECKPOINTS or not any(isinstance(c, ArraysCache) for c in cache):
+        return None
+    turn_token = _vocab_id(tokenizer, _TURN_TOKEN)
+    if turn_token is None:
+        return None
+    found = turn_boundary_checkpoints(
+        np.asarray(all_prompt_tokens, dtype=np.int64),
+        start,
+        len(all_prompt_tokens) - 2,
+        turn_token,
+        TURN_CHECKPOINT_ROOT_MIN,
+        system_token=_vocab_id(tokenizer, _SYSTEM_ROLE_TOKEN),
+    )
+    return [TurnCheckpoint(c.position - start, c.kind) for c in found]
+
+
 class PrefillCancelled(BaseException):
     """Raised when prefill is cancelled via the progress callback."""
 
@@ -186,6 +241,7 @@ def pipeline_parallel_prefill(
     prompt_progress_callback: Callable[[int, int], None],
     distributed_prompt_progress_callback: Callable[[], None] | None,
     group: mx.distributed.Group,
+    stops: Sequence[int] = (),
 ) -> None:
     """Prefill the KV cache for pipeline parallel with overlapping stages.
 
@@ -206,6 +262,8 @@ def pipeline_parallel_prefill(
 
     This function is designed to match mlx_lm's stream_generate exactly in terms of
     side effects (given the same prefill step size)
+
+    A chunk also ends at every position in ``stops`` (turn-boundary checkpoints).
     """
     prefill_step_size = prefill_step_size // min(4, group.size())
 
@@ -222,12 +280,7 @@ def pipeline_parallel_prefill(
 
     # Build list of real prompt chunk sizes
     total = len(prompt)
-    real_chunk_sizes: list[int] = []
-    remaining = total - 1
-    while remaining:
-        n = min(prefill_step_size, remaining)
-        real_chunk_sizes.append(n)
-        remaining -= n
+    real_chunk_sizes = chunk_sizes(total - 1, prefill_step_size, stops)
     n_real = len(real_chunk_sizes)
 
     # Each rank does: [rank leading dummies] [N real chunks] [world_size-1-rank trailing dummies]
@@ -294,6 +347,32 @@ def pipeline_parallel_prefill(
     )
 
 
+def _read_in_chunks(
+    model: Model,
+    tokens: mx.array,
+    cache: KVCacheType,
+    sizes: Sequence[int],
+    on_progress: Callable[[int], None],
+) -> None:
+    """Run the model over ``tokens`` in chunks of ``sizes``, as mlx-lm's generate_step
+    reads a prompt's chunks, reporting the tokens read (0 first, then after each chunk)."""
+    on_progress(0)
+    processed = 0
+    with mx.stream(generation_stream):
+        for size in sizes:
+            model(tokens[processed : processed + size][None], cache=cache)
+            maybe_quantize_kv_cache(
+                cache,
+                quantized_kv_start=0,
+                kv_group_size=KV_GROUP_SIZE,
+                kv_bits=KV_BITS,
+            )
+            mx.eval([c.state for c in cache])  # type: ignore
+            processed += size
+            on_progress(processed)
+            mx.clear_cache()
+
+
 def prefill(
     model: Model,
     tokenizer: TokenizerWrapper,
@@ -303,11 +382,18 @@ def prefill(
     group: mx.distributed.Group | None,
     on_prefill_progress: Callable[[int, int], None] | None,
     distributed_prompt_progress_callback: Callable[[], None] | None,
+    checkpoints: Sequence[TurnCheckpoint] | None = None,
+    mtp_hidden_at: Callable[[int], mx.array | None] | None = None,
 ) -> tuple[float, int, list[CacheSnapshot]]:
     """Prefill the KV cache with prompt tokens.
 
     This runs the model over the prompt tokens to populate the cache,
     then trims off the extra generated token.
+
+    ``checkpoints`` (turn-boundary checkpoints; positions relative to prompt_tokens):
+    a chunk ends at each, and its snapshot (and the prompt tail's) is tagged with its
+    kind. None leaves the chunks and snapshots as they were. ``mtp_hidden_at(n)`` gives
+    the MTP head's input at cache position n - 1 to keep with the snapshot at n.
 
     Returns:
         (tokens_per_sec, num_tokens, snapshots)
@@ -320,6 +406,13 @@ def prefill(
     start_time = time.perf_counter()
     has_ssm = has_non_kv_caches(cache)
     snapshots: list[CacheSnapshot] = []
+    # Stops strictly inside the chunked part (prefill reads the last token separately)
+    kind_at: dict[int, SnapshotKind] = {
+        c.position: c.kind
+        for c in checkpoints or ()
+        if has_ssm and 0 < c.position < num_tokens - 1
+    }
+    stops = sorted(kind_at)
 
     # TODO(evan): kill the callbacks/runner refactor
     def progress_callback(processed: int, total: int) -> None:
@@ -328,8 +421,21 @@ def prefill(
         logger.debug(
             f"Prefill progress: {processed}/{total} tokens ({tok_per_sec:.1f} tok/s)"
         )
-        if has_ssm:
+        if has_ssm and checkpoints is None:
             snapshots.append(snapshot_ssm_states(cache))
+        elif has_ssm:
+            position = cache_length(cache)
+            # The stops' read hands over to stream_generate at the last stop, which
+            # reports that position again
+            if not snapshots or snapshots[-1].token_count != position:
+                snapshot = snapshot_ssm_states(cache)
+                snapshot.kind = kind_at.get(processed, "chunk")
+                if mtp_hidden_at is not None:
+                    hidden = mtp_hidden_at(position)
+                    if hidden is not None:
+                        # A copy, not a view that would keep the chunk's array
+                        snapshot.mtp_hidden = detached_copy(hidden)
+                snapshots.append(snapshot)
 
         if on_prefill_progress is not None:
             on_prefill_progress(processed, total)
@@ -365,21 +471,38 @@ def prefill(
                 prompt_progress_callback=progress_callback,
                 distributed_prompt_progress_callback=distributed_prompt_progress_callback,
                 group=group,
+                stops=stops,
             )
         else:
+            read_to = 0
+
+            def resumed_progress_callback(processed: int, total: int) -> None:
+                combined_progress_callback(processed + read_to, total + read_to)
+
+            if stops:
+                # Up to the last stop here, in chunks that end at the stops (as
+                # stream_generate reads its chunks), then the rest in stream_generate
+                read_to = stops[-1]
+                _read_in_chunks(
+                    model,
+                    prompt_tokens[:read_to],
+                    cache,
+                    chunk_sizes(read_to, prefill_step_size, stops),
+                    lambda processed: combined_progress_callback(processed, num_tokens),
+                )
             # Use max_tokens=1 because max_tokens=0 does not work.
             # We just throw away the generated token - we only care about filling the cache
             for _ in stream_generate(
                 model=model,
                 tokenizer=tokenizer,
-                prompt=prompt_tokens,
+                prompt=prompt_tokens[read_to:],
                 max_tokens=1,
                 sampler=sampler,
                 prompt_cache=cache,
                 prefill_step_size=prefill_step_size,
                 kv_group_size=KV_GROUP_SIZE,
                 kv_bits=KV_BITS,
-                prompt_progress_callback=combined_progress_callback,
+                prompt_progress_callback=resumed_progress_callback,
             ):
                 break  # Stop after first iteration - cache is now filled
     except PrefillCancelled:
@@ -393,6 +516,8 @@ def prefill(
     # stream_generate added 1 extra generated token to the cache, so we should trim it.
     # Because of needing to roll back arrays cache, we will generate on 2 tokens so trim 1 more.
     pre_gen = snapshots[-2] if has_ssm else None
+    if pre_gen is not None and checkpoints is not None and pre_gen.kind == "chunk":
+        pre_gen.kind = "tail"
     for i, c in enumerate(cache):
         non_trimmable = is_non_trimmable_cache_entry(c)
         if has_ssm and non_trimmable:
@@ -412,6 +537,23 @@ def prefill(
     )
     # Exclude the last snapshot
     return tokens_per_sec, num_tokens, snapshots[:-1] if snapshots else []
+
+
+def _mtp_hidden_source(
+    model: Model, primer: HeadPrimer | None, caches: KVCacheType
+) -> Callable[[int], mx.array | None] | None:
+    """What prefill keeps with a snapshot at n tokens for the MTP head: the trunk's
+    final hidden at n - 1 (Qwen3.5-arch head, primed during prefill), or the streams at
+    n - 1 the qwen4_exp head keeps (its stage only); None without a head."""
+    if primer is not None:
+        return lambda _position: primer.last_hidden
+    stream_at = cast(
+        Callable[[KVCacheType, int], mx.array | None] | None,
+        getattr(model, "spec_stream_at", None),
+    )
+    if stream_at is None:
+        return None
+    return lambda position: stream_at(caches, position - 1)
 
 
 def warmup_inference(
@@ -617,6 +759,31 @@ def mlx_generate(
                 f"KV cache hit: {prefix_hit_length}/{len(all_prompt_tokens)} tokens cached ({100 * prefix_hit_length / len(all_prompt_tokens):.1f}%)"
             )
 
+    # Turn-boundary checkpoints (cache.TURN_CHECKPOINTS): where this prefill stops to
+    # checkpoint, and the MTP head's input kept with the snapshot it was restored from
+    turn_checkpoints: list[TurnCheckpoint] | None = None
+    restored_mtp_hidden: mx.array | None = None
+    if kv_prefix_cache is not None:
+        turn_checkpoints = plan_turn_checkpoints(
+            tokenizer, all_prompt_tokens, prefix_hit_length, caches
+        )
+    if (
+        turn_checkpoints is not None
+        and kv_prefix_cache is not None
+        and matched_index is not None
+        and prefix_hit_length > 0
+    ):
+        restored_mtp_hidden = kv_prefix_cache.restored_mtp_hidden(
+            matched_index, prefix_hit_length
+        )
+        restore_head = cast(
+            Callable[[KVCacheType, int, mx.array], None] | None,
+            getattr(model, "spec_restore_head", None),
+        )
+        if restored_mtp_hidden is not None and restore_head is not None:
+            # qwen4_exp: the head's first pair after the restore from the kept streams
+            restore_head(caches, prefix_hit_length, restored_mtp_hidden)
+
     logits_processors: list[Callable[[mx.array, mx.array], mx.array]] = (
         make_logits_processors(
             repetition_penalty=task.repetition_penalty,
@@ -677,7 +844,15 @@ def mlx_generate(
         if mtp_rt is not None and mtp_rt.head is not None
         else None
     )
-    with maybe_vision_ctx, prime_during_prefill(mtp_rt, prompt_tokens, mtp_head_cache):
+    with (
+        maybe_vision_ctx,
+        prime_during_prefill(
+            mtp_rt,
+            prompt_tokens,
+            mtp_head_cache,
+            previous_hidden=restored_mtp_hidden,
+        ) as primer,
+    ):
         if use_remote and task.prefill_endpoint is not None:
             try:
                 prefill_tps, prefill_tokens, ssm_snapshots_list = remote_prefill(
@@ -704,6 +879,10 @@ def mlx_generate(
                 group,
                 on_prefill_progress,
                 distributed_prompt_progress_callback,
+                checkpoints=turn_checkpoints,
+                mtp_hidden_at=_mtp_hidden_source(model, primer, caches)
+                if turn_checkpoints is not None
+                else None,
             )
     cache_snapshots: list[CacheSnapshot] | None = ssm_snapshots_list or None
 
@@ -716,9 +895,15 @@ def mlx_generate(
             if len(all_prompt_tokens) > 0
             else 0.0
         )
-        if matched_index is not None and (
-            prefix_hit_length >= min_prefix_hit_length
-            and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE
+        # A restore from an entry's pinned root is a new conversation sharing the
+        # system prompt: it gets its own entry rather than replacing that one
+        if (
+            matched_index is not None
+            and (
+                prefix_hit_length >= min_prefix_hit_length
+                and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE
+            )
+            and not kv_prefix_cache.is_root_restore(matched_index, prefix_hit_length)
         ):
             kv_prefix_cache.update_kv_cache(
                 matched_index,
@@ -736,6 +921,8 @@ def mlx_generate(
                 cache_snapshots,
                 media_regions=media_regions,
                 prefill_tps=prefill_tps,
+                restored_from=matched_index,
+                restore_pos=prefix_hit_length,
             )
 
     # stream_generate starts from the last token

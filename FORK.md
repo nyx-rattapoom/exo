@@ -143,6 +143,20 @@ in parentheses where it differs.
   bit-identical to the checkpoint's rows), `EXO_NGRAM_STATS=1` logs read times. A row cache and a pipeline
   layer-split override were tried and removed (slower; the 18/22 split runs out of memory at 128k). Measured:
   128k + MTP + vision pass at the default 20/20 split; prefill ~half Ornith's, 128k decode +17 %.
+- **Turn-boundary recurrent-state checkpoints** (`engines/mlx/cache.py`, `generator/generate.py`, `mtp/decode.py`,
+  `models/qwen3/qwen4_exp.py`, `test_turn_checkpoints.py`; 2026-12-06; not upstream) — for hybrid models whose
+  tokenizer has `<|im_start|>` (Qwen3.6, Qwen4) prefill also ends a chunk and snapshots the GDN/`ArraysCache` state at
+  the end of the system prompt (the root, pinned: after every leading system message, since Qwen4's template puts the
+  effort and tools in one of their own; `EXO_TURN_CHECKPOINT_ROOT_MIN`, 512 tokens) and at the last
+  `<|im_start|>`, besides every chunk end. A next turn whose template rewrote the last turn's header or thinking used to
+  resume at the chunk end before it (up to 2,048 / 4,096 tokens earlier). Cuts come from the token ids, so both pipeline
+  ranks stop at the same places. Each entry keeps the root, the newest prompt tail, the newest
+  `EXO_TURN_CHECKPOINT_KEEP` (8) turn boundaries and `EXO_TURN_CHECKPOINT_CHUNKS` (4) chunk ends. Without that bound,
+  a 100k-token entry held ~50 chunk snapshots. A new chat restored from another chat's root gets its own entry
+  (carrying the root) instead of replacing that one. Snapshots keep the MTP head's input at the cut, so after a restore
+  the head's first pair is exact: the Qwen3.5-arch primer pairs it with the first new token, and qwen4_exp trims the
+  stale pair a restore leaves and re-forms it (`spec_restore_head`). `EXO_TURN_CHECKPOINTS=0` restores the old
+  behaviour. Other models are unchanged.
 
 ### Expected test failures
 

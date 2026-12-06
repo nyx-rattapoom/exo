@@ -126,7 +126,11 @@ class _LastHidden:
 
 class HeadPrimer:
     """Feeds the head with (prompt[i+1], hidden_i) for every chunk prefill
-    produces, for positions i <= limit_pos (exclusive upper bound ``limit``)."""
+    produces, for positions i <= limit_pos (exclusive upper bound ``limit``).
+
+    ``previous_hidden``: the trunk's hidden at the position before prompt_tokens
+    (kept with the prefix-cache snapshot the prompt resumes from), paired with
+    prompt[0] first. ``last_hidden`` is the hidden of the last position seen."""
 
     def __init__(
         self,
@@ -134,6 +138,7 @@ class HeadPrimer:
         prompt_tokens: mx.array,
         head_cache: KVCache,
         limit: int,
+        previous_hidden: mx.array | None = None,
     ):
         assert rt.head is not None
         self._head = rt.head
@@ -141,12 +146,20 @@ class HeadPrimer:
         self._prompt = prompt_tokens
         self._cache = head_cache
         self._limit = limit
+        self._previous = previous_hidden
         self.offset = 0
         self.primed = 0
         self.ignored_chunks = 0
+        self.last_hidden: mx.array | None = None
 
     def __call__(self, hidden: mx.array) -> None:
         t = hidden.shape[1]
+        self.last_hidden = hidden[:, -1:, :]
+        if self._previous is not None and self._prompt.shape[0] > 0:
+            emb_first: mx.array = self._inner.embed_tokens(self._prompt[:1][None])
+            self._head.forward(self._previous, emb_first, self._cache)
+            self._previous = None
+            self.primed += 1
         if self.offset + t > self._limit:
             # prefill's trailing re-feeds of the last token (trimmed afterwards)
             self.ignored_chunks += 1
@@ -167,15 +180,23 @@ def prime_during_prefill(
     rt: MtpRuntime | None,
     prompt_tokens: mx.array,
     head_cache: KVCache | None,
+    previous_hidden: mx.array | None = None,
 ) -> Iterator[HeadPrimer | None]:
     """Context for exo's prefill. On the drafting rank the head is primed over
-    prompt positions [0, N-2) - the positions prefill leaves in the trunk cache.
-    Elsewhere this is a no-op."""
+    prompt positions [0, N-2) - the positions prefill leaves in the trunk cache -
+    after (prompt[0], previous_hidden) when the prompt resumes a cached prefix
+    whose snapshot kept that hidden. Elsewhere this is a no-op."""
     if rt is None or not rt.is_drafting_rank or head_cache is None:
         yield None
         return
     n = int(prompt_tokens.shape[0])
-    primer = HeadPrimer(rt, prompt_tokens, head_cache, limit=max(0, n - 2))
+    primer = HeadPrimer(
+        rt,
+        prompt_tokens,
+        head_cache,
+        limit=max(0, n - 2),
+        previous_hidden=previous_hidden,
+    )
     with HiddenTap(rt.inner, primer):
         yield primer
     logger.debug(
