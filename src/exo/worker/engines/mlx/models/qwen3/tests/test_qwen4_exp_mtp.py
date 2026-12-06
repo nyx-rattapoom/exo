@@ -37,6 +37,7 @@ from exo.worker.engines.mlx.models.qwen3.qwen4_exp_mtp import (
 from exo.worker.engines.mlx.models.qwen3.tests.test_qwen4_exp import (
     _attached_tiny_model,
 )
+from exo.worker.engines.mlx.sharding.submit import submit_forward_in_parts
 from exo.worker.engines.mlx.types import KVCacheType
 from exo.worker.engines.mlx.types import Model as ExoModel
 
@@ -316,13 +317,21 @@ def _plain_greedy(model: Model, prompt: list[int], count: int) -> list[int]:
 
 @pytest.mark.parametrize("oracle", ["all kept", "none kept", "some kept"])
 @pytest.mark.parametrize("depth2", [None, 0.3], ids=["one draft", "two drafts"])
+@pytest.mark.parametrize("submit_every", [0, 1], ids=["whole", "in parts"])
 def test_speculative_greedy_decoding_gives_the_plain_tokens(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oracle: str, depth2: float | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oracle: str,
+    depth2: float | None,
+    submit_every: int,
 ) -> None:
     model = _with_head(tmp_path)
     prompt = [int(t) for t in np.random.default_rng(4).integers(0, 240, size=44)]
     count = 40
     plain = _plain_greedy(model, prompt, count + 4)
+    # The verify loop's forwards submitted in parts (sharding/submit.py) still give the
+    # tokens of whole one-token forwards
+    submit_forward_in_parts(model, submit_every)
     # Drafts every step (two with depth2): the oracle decides what they are
     monkeypatch.setattr(mtp_speculative, "_ADAPTIVE", False)
     monkeypatch.setattr(mtp_speculative, "_MIN_P1", 0.0)

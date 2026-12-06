@@ -70,6 +70,8 @@ FAMILY = ModelFamily(
             model_class=Qwen3_5MoeModel,
             tensor_parallel=QwenShardingStrategy,
             fix_pipeline_shard=fix_pipeline_shard,
+            # Qwen3.6-35B-A3B: its forward is submitted every few layers
+            submit_forward_in_parts=True,
         ),
         Architecture(
             model_type="qwen3_vl",
@@ -87,6 +89,8 @@ FAMILY = ModelFamily(
             # Its indexer keys and n-gram context aren't merged into or split from a
             # batch: requests run one at a time.
             batched_generation=False,
+            # Also overlaps the host n-gram reads of later layers with the GPU
+            submit_forward_in_parts=True,
         ),
         # Qwen4 MoE (Qwen4-35B-A3B): the qwen4_exp architecture, config model_type qwen4_moe
         Architecture(
@@ -96,6 +100,7 @@ FAMILY = ModelFamily(
             fix_pipeline_shard=fix_qwen4_exp_pipeline_shard,
             post_load=_attach_ngram_table,
             batched_generation=False,
+            submit_forward_in_parts=True,
         ),
     ),
     # mlx-lm has no qwen4_exp: the model is in this folder's qwen4_exp.py
