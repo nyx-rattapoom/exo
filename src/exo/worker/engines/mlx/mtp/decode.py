@@ -296,7 +296,9 @@ def mtp_stream_generate(
     stats = MtpStats()
     last_hidden = _LastHidden()
 
-    def response(token: int, logprobs: mx.array, n: int, tic: float, finish: str | None) -> GenerationResponse:
+    def response(
+        token: int, logprobs: mx.array, n: int, tic: float, finish: str | None
+    ) -> GenerationResponse:
         return GenerationResponse(
             text=detokenizer.last_segment,
             token=token,
@@ -311,12 +313,27 @@ def mtp_stream_generate(
         )
 
     tap: contextlib.AbstractContextManager[object] = (
-        HiddenTap(rt.inner, last_hidden) if rt.is_drafting_rank else contextlib.nullcontext()
+        HiddenTap(rt.inner, last_hidden)
+        if rt.is_drafting_rank
+        else contextlib.nullcontext()
     )
     try:
         yield from _mtp_rounds(
-            model, rt, tap, last_tokens, max_tokens, sampler, logits_processors,
-            cache, head_cache, kv_caches, eos_ids, detokenizer, last_hidden, stats, response,
+            model,
+            rt,
+            tap,
+            last_tokens,
+            max_tokens,
+            sampler,
+            logits_processors,
+            cache,
+            head_cache,
+            kv_caches,
+            eos_ids,
+            detokenizer,
+            last_hidden,
+            stats,
+            response,
         )
     finally:
         # mlx_generate breaks out of the stream on the final token, so the
@@ -394,7 +411,9 @@ def _mtp_rounds(
                         logits = proc(history, logits)
                 rows.append(logits)
             logits_rows = mx.concatenate(rows, axis=0)  # [K+1, V]
-            logprobs_rows = logits_rows - mx.logsumexp(logits_rows, axis=-1, keepdims=True)
+            logprobs_rows = logits_rows - mx.logsumexp(
+                logits_rows, axis=-1, keepdims=True
+            )
             ys = cast(list[int], sampler(logprobs_rows).tolist())
             committed: list[tuple[int, mx.array]] = []
             n_acc = 0
@@ -418,7 +437,8 @@ def _mtp_rounds(
             fed = fed + inputs[:n_consumed]
             if hidden_all is not None:
                 pending = [
-                    (committed[p][0], hidden_all[:, p : p + 1, :]) for p in range(n_consumed)
+                    (committed[p][0], hidden_all[:, p : p + 1, :])
+                    for p in range(n_consumed)
                 ]
             last_token = committed[-1][0]
             stats.rollback_time += time.perf_counter() - tr
