@@ -895,15 +895,9 @@ def mlx_generate(
             if len(all_prompt_tokens) > 0
             else 0.0
         )
-        # A restore from an entry's pinned root is a new conversation sharing the
-        # system prompt: it gets its own entry rather than replacing that one
-        if (
-            matched_index is not None
-            and (
-                prefix_hit_length >= min_prefix_hit_length
-                and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE
-            )
-            and not kv_prefix_cache.is_root_restore(matched_index, prefix_hit_length)
+        if matched_index is not None and (
+            prefix_hit_length >= min_prefix_hit_length
+            and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE
         ):
             kv_prefix_cache.update_kv_cache(
                 matched_index,
@@ -921,8 +915,6 @@ def mlx_generate(
                 cache_snapshots,
                 media_regions=media_regions,
                 prefill_tps=prefill_tps,
-                restored_from=matched_index,
-                restore_pos=prefix_hit_length,
             )
 
     # stream_generate starts from the last token

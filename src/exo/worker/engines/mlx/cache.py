@@ -66,18 +66,19 @@ _MAX_BYTES = int(
 # thinking diverges there) and checkpoints the recurrent state, instead of only at chunk
 # ends. The positions come from the token ids, so every pipeline rank stops at the same
 # ones. An entry keeps the root (pinned), the newest prompt tail, the newest
-# EXO_TURN_CHECKPOINT_KEEP turn boundaries and EXO_TURN_CHECKPOINT_CHUNKS chunk ends.
-# EXO_TURN_CHECKPOINTS=0 turns all of it off.
+# TURN_CHECKPOINT_KEEP turn boundaries and TURN_CHECKPOINT_CHUNKS chunk ends.
+# EXO_TURN_CHECKPOINTS=0 turns all of it off. It decides where every pipeline rank cuts its
+# prefill chunks, so it must be set identically on every node of an instance.
 TURN_CHECKPOINTS = os.environ.get("EXO_TURN_CHECKPOINTS", "1").strip().lower() not in (
     "0",
     "false",
     "off",
     "",
 )
-_TURN_CHECKPOINT_KEEP = int(os.environ.get("EXO_TURN_CHECKPOINT_KEEP", "8"))
-_TURN_CHECKPOINT_CHUNKS = int(os.environ.get("EXO_TURN_CHECKPOINT_CHUNKS", "4"))
+TURN_CHECKPOINT_KEEP = 8
+TURN_CHECKPOINT_CHUNKS = 4
 # A shorter system prompt is cheaper to prefill again than an extra stop costs
-TURN_CHECKPOINT_ROOT_MIN = int(os.environ.get("EXO_TURN_CHECKPOINT_ROOT_MIN", "512"))
+TURN_CHECKPOINT_ROOT_MIN = 512
 
 # Where a snapshot was taken: at a prefill chunk end, at a turn boundary (the last
 # <|im_start|> of a prompt), at the end of a prompt (what prefill leaves in the cache), or
@@ -177,8 +178,8 @@ def chunk_sizes(total: int, step: int, stops: Sequence[int] = ()) -> list[int]:
 
 def retain_snapshots(
     snapshots: list[CacheSnapshot],
-    keep_turns: int = _TURN_CHECKPOINT_KEEP,
-    keep_chunks: int = _TURN_CHECKPOINT_CHUNKS,
+    keep_turns: int = TURN_CHECKPOINT_KEEP,
+    keep_chunks: int = TURN_CHECKPOINT_CHUNKS,
 ) -> list[CacheSnapshot]:
     """The snapshots an entry keeps. Untagged lists (every snapshot a chunk end: turn
     checkpoints off, or a model they don't apply to) are kept whole, as before. Otherwise:
@@ -345,25 +346,8 @@ class KVPrefixCache:
         ssm_snapshots: list[CacheSnapshot] | None = None,
         media_regions: list["MediaRegion"] | None = None,
         prefill_tps: float = 0.0,
-        restored_from: int | None = None,
-        restore_pos: int = 0,
     ):
-        """Add a new cache entry. Evicts LRU entries if memory is high or the cache is full.
-
-        ``restored_from``: the entry this prompt's cache was restored from at
-        ``restore_pos``; its pinned root checkpoint (at or before restore_pos) is kept in
-        the new entry too, so it outlives the entry it came from."""
-        if restored_from is not None and ssm_snapshots:
-            root = next(
-                (
-                    s
-                    for s in self._snapshots[restored_from] or []
-                    if s.kind == "root" and s.token_count <= restore_pos
-                ),
-                None,
-            )
-            if root is not None:
-                ssm_snapshots = [root, *ssm_snapshots]
+        """Add a new cache entry. Evicts LRU entries if memory is high or the cache is full."""
         if ssm_snapshots:
             ssm_snapshots = retain_snapshots(ssm_snapshots) or None
         entry_bytes = _entry_nbytes(cache, ssm_snapshots)
@@ -408,15 +392,6 @@ class KVPrefixCache:
         logger.info(f"KV cache updated (index {index}): {len(prompt_tokens)} tokens")
         # An update can grow an entry past the limits too.
         self._evict_if_needed(incoming_entries=0)
-
-    def is_root_restore(self, entry_index: int, restore_pos: int) -> bool:
-        """Whether a restore of entry ``entry_index`` to ``restore_pos`` came from its
-        pinned root checkpoint: a new conversation that shares the system prompt only,
-        which gets an entry of its own instead of replacing that one."""
-        return any(
-            s.kind == "root" and s.token_count == restore_pos
-            for s in self._snapshots[entry_index] or []
-        )
 
     def restored_mtp_hidden(
         self, entry_index: int, restore_pos: int

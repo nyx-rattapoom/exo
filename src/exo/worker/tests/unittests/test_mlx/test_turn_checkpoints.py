@@ -195,7 +195,7 @@ def test_an_update_bounds_the_entry_snapshots() -> None:
     assert kept[0].kind == "root" and kept[-1].kind == "tail"
 
 
-def test_a_new_conversation_from_the_root_keeps_the_root() -> None:
+def test_a_restore_at_the_root_updates_the_entry_and_keeps_the_root() -> None:
     prefix_cache = KVPrefixCache(None)
     hidden = mx.ones((1, 1, 4))
     root = _state_snapshot(500, "root", hidden)
@@ -204,21 +204,20 @@ def test_a_new_conversation_from_the_root_keeps_the_root() -> None:
         [ArraysCache(size=1), _kv_cache(1998)],
         [root, _state_snapshot(1998, "tail")],
     )
-    assert prefix_cache.is_root_restore(0, 500)
-    assert not prefix_cache.is_root_restore(0, 1998)
     restored = prefix_cache.restored_mtp_hidden(0, 500)
     assert restored is not None and restored.tolist() == hidden.tolist()
     assert prefix_cache.restored_mtp_hidden(0, 1998) is None
 
     second = mx.concatenate([mx.arange(500), mx.arange(5000, 6000)])
-    prefix_cache.add_kv_cache(
+    prefix_cache.update_kv_cache(
+        0,
         second,
         [ArraysCache(size=1), _kv_cache(1498)],
-        [_state_snapshot(500, "chunk"), _state_snapshot(1498, "tail")],
-        restored_from=0,
+        [_state_snapshot(1498, "tail")],
         restore_pos=500,
     )
-    kept = prefix_cache._snapshots[1]  # pyright: ignore[reportPrivateUsage]
+    assert len(prefix_cache.prompts) == 1
+    kept = prefix_cache._snapshots[0]  # pyright: ignore[reportPrivateUsage]
     assert kept is not None
     assert [(s.token_count, s.kind) for s in kept] == [(500, "root"), (1498, "tail")]
     assert kept[0] is root
