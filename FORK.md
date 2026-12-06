@@ -152,8 +152,8 @@ in parentheses where it differs.
   rewrote the last turn's header or thinking used to resume at the chunk end before it (up to 2,048 / 4,096 tokens
   earlier). Cuts come from the token ids, so both pipeline ranks stop at the same places. Each entry keeps the root,
   the newest prompt tail, the newest 8 turn boundaries and 4 chunk ends. Without that bound, a 100k-token entry held
-  ~50 chunk snapshots. A hit restored at the root updates the matched entry like any other hit; the root survives the
-  update. Snapshots keep the MTP head's input at the cut, so after a restore the head's first pair is exact: the
+  ~50 chunk snapshots. A new chat restored at another chat's root gets an entry of its own, whose snapshot at the root is
+  tagged root, instead of replacing that chat's entry. Snapshots keep the MTP head's input at the cut, so after a restore the head's first pair is exact: the
   Qwen3.5-arch primer pairs it with the first new token, and qwen4_exp trims the stale pair a restore leaves and
   re-forms it (`spec_restore_head`). `EXO_TURN_CHECKPOINTS=0` restores the old behaviour; it decides where every
   pipeline rank cuts its prefill chunks, so set it identically on every node of an instance. Pure-KV models are

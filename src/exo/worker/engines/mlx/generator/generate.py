@@ -197,10 +197,13 @@ def plan_turn_checkpoints(
     all_prompt_tokens: mx.array,
     start: int,
     cache: KVCacheType,
+    restored_at_root: bool = False,
 ) -> list[TurnCheckpoint] | None:
     """The turn-boundary checkpoints of a prefill of ``all_prompt_tokens`` from
     ``start`` (positions relative to start), or None where they don't apply: turned off,
     a cache without recurrent (ArraysCache) state, or a tokenizer without <|im_start|>.
+    ``restored_at_root``: the cache was restored at a pinned root, so the snapshot at
+    start is the root of the entry this prefill makes.
 
     Prefill keeps the state of all but the last two prompt tokens (the tail), so the
     checkpoints lie before that."""
@@ -217,7 +220,8 @@ def plan_turn_checkpoints(
         TURN_CHECKPOINT_ROOT_MIN,
         system_token=_vocab_id(tokenizer, _SYSTEM_ROLE_TOKEN),
     )
-    return [TurnCheckpoint(c.position - start, c.kind) for c in found]
+    root = [TurnCheckpoint(0, "root")] if restored_at_root else []
+    return root + [TurnCheckpoint(c.position - start, c.kind) for c in found]
 
 
 class PrefillCancelled(BaseException):
@@ -410,9 +414,9 @@ def prefill(
     kind_at: dict[int, SnapshotKind] = {
         c.position: c.kind
         for c in checkpoints or ()
-        if has_ssm and 0 < c.position < num_tokens - 1
+        if has_ssm and 0 <= c.position < num_tokens - 1
     }
-    stops = sorted(kind_at)
+    stops = [position for position in sorted(kind_at) if position > 0]
 
     # TODO(evan): kill the callbacks/runner refactor
     def progress_callback(processed: int, total: int) -> None:
@@ -540,20 +544,33 @@ def prefill(
 
 
 def _mtp_hidden_source(
-    model: Model, primer: HeadPrimer | None, caches: KVCacheType
+    model: Model,
+    primer: HeadPrimer | None,
+    caches: KVCacheType,
+    start: int,
+    start_hidden: mx.array | None,
 ) -> Callable[[int], mx.array | None] | None:
     """What prefill keeps with a snapshot at n tokens for the MTP head: the trunk's
     final hidden at n - 1 (Qwen3.5-arch head, primed during prefill), or the streams at
-    n - 1 the qwen4_exp head keeps (its stage only); None without a head."""
-    if primer is not None:
-        return lambda _position: primer.last_hidden
+    n - 1 the qwen4_exp head keeps (its stage only); None without a head. At ``start``
+    (the restore position) it is ``start_hidden``, the one kept with the restored
+    snapshot."""
     stream_at = cast(
         Callable[[KVCacheType, int], mx.array | None] | None,
         getattr(model, "spec_stream_at", None),
     )
-    if stream_at is None:
+    if primer is None and stream_at is None:
         return None
-    return lambda position: stream_at(caches, position - 1)
+
+    def hidden_at(position: int) -> mx.array | None:
+        if position == start and start_hidden is not None:
+            return start_hidden
+        if primer is not None:
+            return primer.last_hidden
+        assert stream_at is not None
+        return stream_at(caches, position - 1)
+
+    return hidden_at
 
 
 def warmup_inference(
@@ -765,7 +782,13 @@ def mlx_generate(
     restored_mtp_hidden: mx.array | None = None
     if kv_prefix_cache is not None:
         turn_checkpoints = plan_turn_checkpoints(
-            tokenizer, all_prompt_tokens, prefix_hit_length, caches
+            tokenizer,
+            all_prompt_tokens,
+            prefix_hit_length,
+            caches,
+            restored_at_root=matched_index is not None
+            and prefix_hit_length > 0
+            and kv_prefix_cache.is_root_restore(matched_index, prefix_hit_length),
         )
     if (
         turn_checkpoints is not None
@@ -880,7 +903,9 @@ def mlx_generate(
                 on_prefill_progress,
                 distributed_prompt_progress_callback,
                 checkpoints=turn_checkpoints,
-                mtp_hidden_at=_mtp_hidden_source(model, primer, caches)
+                mtp_hidden_at=_mtp_hidden_source(
+                    model, primer, caches, prefix_hit_length, restored_mtp_hidden
+                )
                 if turn_checkpoints is not None
                 else None,
             )

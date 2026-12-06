@@ -3,8 +3,10 @@ and at the last <|im_start|>, snapshots the recurrent state there, and the prefi
 keeps a bounded set of snapshots per entry."""
 
 import math
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -16,6 +18,7 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import WhitespaceSplit
 from transformers import PreTrainedTokenizerFast
 
+import exo.worker.engines.mlx.cache as cache_module
 from exo.worker.engines.mlx.cache import (
     CacheSnapshot,
     KVPrefixCache,
@@ -195,15 +198,18 @@ def test_an_update_bounds_the_entry_snapshots() -> None:
     assert kept[0].kind == "root" and kept[-1].kind == "tail"
 
 
-def test_a_restore_at_the_root_updates_the_entry_and_keeps_the_root() -> None:
+def test_an_update_restored_at_the_root_adds_an_entry_with_the_root() -> None:
     prefix_cache = KVPrefixCache(None)
     hidden = mx.ones((1, 1, 4))
     root = _state_snapshot(500, "root", hidden)
+    first = mx.arange(2000)
     prefix_cache.add_kv_cache(
-        mx.arange(2000),
+        first,
         [ArraysCache(size=1), _kv_cache(1998)],
         [root, _state_snapshot(1998, "tail")],
     )
+    assert prefix_cache.is_root_restore(0, 500)
+    assert not prefix_cache.is_root_restore(0, 1998)
     restored = prefix_cache.restored_mtp_hidden(0, 500)
     assert restored is not None and restored.tolist() == hidden.tolist()
     assert prefix_cache.restored_mtp_hidden(0, 1998) is None
@@ -213,14 +219,20 @@ def test_a_restore_at_the_root_updates_the_entry_and_keeps_the_root() -> None:
         0,
         second,
         [ArraysCache(size=1), _kv_cache(1498)],
-        [_state_snapshot(1498, "tail")],
+        [_state_snapshot(1000, "chunk"), _state_snapshot(1498, "chunk")],
         restore_pos=500,
     )
-    assert len(prefix_cache.prompts) == 1
-    kept = prefix_cache._snapshots[0]  # pyright: ignore[reportPrivateUsage]
+    assert [p.tolist() for p in prefix_cache.prompts] == [
+        first.tolist(),
+        second.tolist(),
+    ]
+    kept = prefix_cache._snapshots[1]  # pyright: ignore[reportPrivateUsage]
     assert kept is not None
-    assert [(s.token_count, s.kind) for s in kept] == [(500, "root"), (1498, "tail")]
-    assert kept[0] is root
+    assert [(s.token_count, s.kind) for s in kept] == [
+        (500, "root"),
+        (1000, "chunk"),
+        (1498, "chunk"),
+    ]
 
 
 # ── Prefill with a toy recurrent model ─────────────────────────────────── #
@@ -382,6 +394,83 @@ def test_a_rewritten_turn_resumes_at_the_turn_boundary(
         cast(Model, cast(object, model)), second
     )
     assert len(plain_remaining) == len(second)
+
+
+def _request(
+    model: _ToyRecurrent,
+    tokenizer: TokenizerWrapper,
+    prefix_cache: KVPrefixCache,
+    tokens: mx.array,
+) -> int:
+    """One request as mlx_generate serves it (restore, checkpoint plan, prefill, then
+    the entry update or a new entry); the prefix hit length."""
+    cache, remaining, index, _ = prefix_cache.get_kv_cache(
+        cast(Model, cast(object, model)), tokens
+    )
+    hit = len(tokens) - len(remaining)
+    plan = plan_turn_checkpoints(
+        tokenizer,
+        tokens,
+        hit,
+        cache,
+        restored_at_root=index is not None
+        and hit > 0
+        and prefix_cache.is_root_restore(index, hit),
+    )
+    _, snapshots = _prefill(model, tokenizer, remaining, plan, cache)
+    if index is not None and hit / len(tokens) >= 0.5:
+        prefix_cache.update_kv_cache(index, tokens, cache, snapshots, restore_pos=hit)
+    else:
+        prefix_cache.add_kv_cache(tokens, cache, snapshots)
+    return hit
+
+
+@pytest.fixture
+def no_memory_pressure() -> Iterator[None]:
+    with patch.object(cache_module, "get_memory_used_percentage", return_value=0.1):
+        yield
+
+
+@pytest.mark.usefixtures("no_memory_pressure")
+def test_chats_sharing_only_the_system_prompt_keep_their_own_entries(
+    tokenizer: TokenizerWrapper,
+) -> None:
+    model = _ToyRecurrent()
+    prefix_cache = KVPrefixCache(None)
+    root = 601
+    chat_a = _conversation(system=600, user=40)
+    chat_b = chat_a[: root + 1] + [8] * 40 + [TURN] + [7] * 3
+    assert _request(model, tokenizer, prefix_cache, mx.array(chat_a)) == 0
+    assert _request(model, tokenizer, prefix_cache, mx.array(chat_b)) == root
+
+    # Chat A's next turn resumes after its whole first prompt, not at the root
+    next_a = chat_a + [9] * 20 + [TURN] + [6] * 10 + [TURN] + [7] * 3
+    assert _request(model, tokenizer, prefix_cache, mx.array(next_a)) == len(chat_a) - 2
+
+
+@pytest.mark.usefixtures("no_memory_pressure")
+def test_the_root_outlives_its_entry_and_newer_chunks(
+    tokenizer: TokenizerWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cache_module, "_MAX_ENTRIES", 1)
+    model = _ToyRecurrent()
+    prefix_cache = KVPrefixCache(None)
+    root = 601
+    chat_a = _conversation(system=600, user=40)
+    _request(model, tokenizer, prefix_cache, mx.array(chat_a))
+    # A long chat from the root: more than 4 chunk ends after it, and its entry
+    # evicts chat A's (the cache holds one)
+    chat_b = chat_a[: root + 1] + [8] * (5 * 4096 + 100) + [TURN] + [7] * 3
+    assert _request(model, tokenizer, prefix_cache, mx.array(chat_b)) == root
+    assert [len(p) for p in prefix_cache.prompts] == [len(chat_b)]
+
+    chat_c = chat_a[: root + 1] + [9] * 40 + [TURN] + [7] * 3
+    restored, remaining, index, _ = prefix_cache.get_kv_cache(
+        cast(Model, cast(object, model)), mx.array(chat_c)
+    )
+    assert index == 0 and len(chat_c) - len(remaining) == root
+    reference, _ = _prefill(model, tokenizer, mx.array(chat_a[: root + 2]), None)
+    assert _close(_state(restored), _state(reference))
 
 
 # ── The MTP heads after a restore ──────────────────────────────────────── #

@@ -372,8 +372,21 @@ class KVPrefixCache:
         media_regions: list["MediaRegion"] | None = None,
         prefill_tps: float = 0.0,
     ):
-        """Update an existing cache entry in-place."""
+        """Update an existing cache entry in-place. A prompt restored at the entry's
+        pinned root is a new conversation sharing only the system prompt: it gets an
+        entry of its own (with the root) instead of replacing that one."""
         old_snapshots = self._snapshots[index]
+        if self.is_root_restore(index, restore_pos):
+            if not any(s.kind == "root" for s in snapshots or []):
+                snapshots = [
+                    s
+                    for s in old_snapshots or []
+                    if s.kind == "root" and s.token_count == restore_pos
+                ] + (snapshots or [])
+            self.add_kv_cache(
+                prompt_tokens, cache, snapshots, media_regions, prefill_tps
+            )
+            return
         merged: list[CacheSnapshot] = []
         if old_snapshots:
             merged = [s for s in old_snapshots if s.token_count <= restore_pos]
@@ -392,6 +405,14 @@ class KVPrefixCache:
         logger.info(f"KV cache updated (index {index}): {len(prompt_tokens)} tokens")
         # An update can grow an entry past the limits too.
         self._evict_if_needed(incoming_entries=0)
+
+    def is_root_restore(self, entry_index: int, restore_pos: int) -> bool:
+        """Whether a restore of entry ``entry_index`` to ``restore_pos`` came from its
+        pinned root checkpoint."""
+        return any(
+            s.kind == "root" and s.token_count == restore_pos
+            for s in self._snapshots[entry_index] or []
+        )
 
     def restored_mtp_hidden(
         self, entry_index: int, restore_pos: int
