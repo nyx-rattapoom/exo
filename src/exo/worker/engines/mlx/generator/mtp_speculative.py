@@ -99,14 +99,18 @@ class DraftGate:
         (_, near_rows), near_ms = known[0]
         return near_ms / self.PRIOR_RATIO[near_rows] * self.PRIOR_RATIO[rows]
 
-    def first(self, band: int, p1: float) -> tuple[bool, bool]:
-        """(send the head's draft, chain a second one) for a draft of probability p1."""
+    def first(self, band: int, p1: float, chainable: bool = True) -> tuple[bool, bool]:
+        """(send the head's draft, chain a second one) for a draft of probability p1.
+        ``chainable=False`` for a loop that sends at most one draft (Ornith's K=1)."""
         if not _ADAPTIVE:
             send = p1 >= _MIN_P1
-            return send, send and _DEPTH2 is not None and p1 >= _CHAIN_P1
+            chain = chainable and _DEPTH2 is not None and p1 >= _CHAIN_P1
+            return send, send and chain
         a1 = self.acceptance(0, p1)
         plain = 1 / self.step_cost(band, 1)
         one = (1 + a1) / self.step_cost(band, 2)
+        if not chainable:
+            return one > plain, False
         best_two = (1 + a1 + a1 * self.acceptance(1, 0.999)) / (
             self.step_cost(band, 3) + self.chain_ms
         )

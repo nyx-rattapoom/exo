@@ -110,6 +110,14 @@ in parentheses where it differs.
   mlx-lm's `normalize_qk` (`gdn_rollback.py`), and the head primer reads `KVCache.keys_and_values()`
   (`2aa33f26`) because `KVCache.state` became `(keys, values, offset)`. The stale stub
   `.typings/mlx_lm/models/cache.pyi` hid that from the type gate; it now declares both.
+  **Draft gate + park for K=1** (`mtp/draft_policy.py`, issue #1, 2026-12-06): the drafting rank
+  sends a draft only when Qwen4's `DraftGate` says it pays for its verify row (round costs timed per
+  context band, acceptance learned per bin of the head's top-1 probability); a skipped round is a
+  plain one-token step (sentinel `-1` in the draft broadcast, no GDN capture or rollback). oMLX's
+  park rule (`batch_policy.py`) stops running the head for 128 rounds (doubling to 4096) when
+  drafting loses to plain decode 16 decisions in a row, or by >10 % 4 in a row; the head catches up
+  on the skipped positions in chunks of 512 afterwards. `EXO_MTP_ORNITH_GATE=park` (default) |
+  `gate` | `off` (a draft every round, as before). Gated by `test_mtp_draft_gate.py`.
 - **Discovery diagnostics** (`rust/networking/`, `a97df660`, `a88d44bb` (`c6d816b6`, `a1497c07`)) —
   `AddrInUse` re-join keeps the interface (upstream's `discovery.rs` still drops it into `_ => {}`), and
   `EXO_ZENOH_LOG` exposes zenoh logs (`init_zenoh_log()` runs before upstream's `ClusterKey::new`). Inert unset.
