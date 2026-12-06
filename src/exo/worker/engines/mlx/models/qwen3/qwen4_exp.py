@@ -1925,6 +1925,38 @@ class Model(nn.Module):
         if n:
             self._head(caches)[1].trim(n)
 
+    def spec_stream_at(
+        self, caches: Sequence[object], position: int
+    ) -> mx.array | None:
+        """On the stage with the head: the trunk's streams at ``position`` kept from the
+        last forward over ``caches`` (the head pairs them with the next token), or None."""
+        mtp = self.language_model.mtp
+        layers = len(self.layers)
+        if mtp is None or len(caches) <= layers or mtp.current is not caches[layers]:
+            return None
+        return next((h for p, h in reversed(mtp.recent) if p == position), None)
+
+    def spec_restore_head(
+        self, caches: Sequence[object], position: int, stream: mx.array
+    ) -> None:
+        """After a prefix-cache restore of ``caches`` to ``position`` from a snapshot that
+        kept the streams at position - 1 (spec_stream_at): the head's cache back to its
+        pairs before position - 1, so that the next forward pairs those streams with the
+        new prompt's token at ``position``. The restore leaves a pair there made with the
+        cached prompt's token, which differs when the restore point is where the prompts
+        diverge (a turn boundary)."""
+        mtp = self.language_model.mtp
+        layers = len(self.layers)
+        if mtp is None or position < 1 or len(caches) <= layers:
+            return
+        head_cache = caches[layers]
+        if not isinstance(head_cache, QSAKVCache):
+            return
+        if head_cache.offset > position - 1:
+            head_cache.trim(head_cache.offset - (position - 1))
+        mtp.current = head_cache
+        mtp.recent = [(position - 1, stream)]
+
     def spec_offsets(self, caches: Sequence[object]) -> tuple[int, int]:
         """(trunk, head) cache offsets on this stage, -1 where there is none."""
         layers = len(self.layers)

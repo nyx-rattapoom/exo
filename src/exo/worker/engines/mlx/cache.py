@@ -1,7 +1,9 @@
 import gc
 import os
+from collections.abc import Sequence
 from copy import deepcopy
-from typing import TYPE_CHECKING, cast
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal, cast
 
 import mlx.core as mx
 import numpy as np
@@ -57,6 +59,34 @@ _MAX_BYTES = int(
 )
 
 
+# Turn-boundary checkpoints, for hybrid models whose chat template marks turns with
+# <|im_start|> (Qwen3.6, Qwen4). Prefill also stops at the end of the system prompt (the
+# root, which new chats of the same client share) and at the last <|im_start|> (where the
+# conversation so far ends: a next turn whose template rewrote this turn's header or
+# thinking diverges there) and checkpoints the recurrent state, instead of only at chunk
+# ends. The positions come from the token ids, so every pipeline rank stops at the same
+# ones. An entry keeps the root (pinned), the newest prompt tail, the newest
+# TURN_CHECKPOINT_KEEP turn boundaries and TURN_CHECKPOINT_CHUNKS chunk ends.
+# EXO_TURN_CHECKPOINTS=0 turns all of it off. It decides where every pipeline rank cuts its
+# prefill chunks, so it must be set identically on every node of an instance.
+TURN_CHECKPOINTS = os.environ.get("EXO_TURN_CHECKPOINTS", "1").strip().lower() not in (
+    "0",
+    "false",
+    "off",
+    "",
+)
+TURN_CHECKPOINT_KEEP = 8
+TURN_CHECKPOINT_CHUNKS = 4
+# A shorter system prompt is cheaper to prefill again than an extra stop costs
+TURN_CHECKPOINT_ROOT_MIN = 512
+
+# Where a snapshot was taken: at a prefill chunk end, at a turn boundary (the last
+# <|im_start|> of a prompt), at the end of a prompt (what prefill leaves in the cache), or
+# at the end of the system prompt (pinned)
+SnapshotKind = Literal["chunk", "turn", "tail", "root"]
+_KIND_PRIORITY: dict[SnapshotKind, int] = {"chunk": 0, "tail": 1, "turn": 2, "root": 3}
+
+
 class CacheSnapshot:
     """Snapshot of states at a known token position."""
 
@@ -71,9 +101,114 @@ class CacheSnapshot:
             | None
         ],
         token_count: int,
+        kind: SnapshotKind = "chunk",
+        mtp_hidden: mx.array | None = None,
     ):
         self.states = states
         self.token_count = token_count
+        self.kind: SnapshotKind = kind
+        # On the stage with an MTP head: the head's input at position token_count - 1
+        # (model specific), so that after a restore here its first pair is exact
+        self.mtp_hidden = mtp_hidden
+
+
+@dataclass(frozen=True)
+class TurnCheckpoint:
+    """Prefill stops after ``position`` tokens and snapshots the state there."""
+
+    position: int
+    kind: SnapshotKind
+
+
+def turn_boundary_checkpoints(
+    tokens: Sequence[int] | npt.NDArray[np.int64],
+    start: int,
+    end: int,
+    turn_token: int,
+    root_min_tokens: int,
+    system_token: int | None = None,
+) -> list[TurnCheckpoint]:
+    """Where a prefill of ``tokens[start:end]`` stops to checkpoint, sorted, every
+    position strictly between start and end:
+
+    - the root: the end of the system prompt (with the tools), i.e. the first
+      ``turn_token`` after position 0 that does not open another system message
+      (``system_token`` right after it; Qwen4's template renders the reasoning effort
+      and the tools as a system message of their own, before the client's), when it
+      is root_min_tokens or more;
+    - the last ``turn_token``: the start of the newest turn's header.
+
+    A pure function of the token ids, so every pipeline rank computes the same."""
+    ids: npt.NDArray[np.int64] = np.asarray(tokens, dtype=np.int64)
+    is_turn: npt.NDArray[np.bool_] = np.equal(ids, turn_token)
+    found: npt.NDArray[np.intp] = np.flatnonzero(is_turn)
+    at = cast(list[int], found.tolist())
+    checkpoints: list[TurnCheckpoint] = []
+    root = next(
+        (
+            i
+            for i in at
+            if i >= 1
+            and (
+                system_token is None or i + 1 >= len(ids) or ids[i + 1] != system_token
+            )
+        ),
+        None,
+    )
+    if root is not None and start < root < end and root >= root_min_tokens:
+        checkpoints.append(TurnCheckpoint(root, "root"))
+    last = next((i for i in reversed(at) if start < i < end), None)
+    if last is not None and all(c.position != last for c in checkpoints):
+        checkpoints.append(TurnCheckpoint(last, "turn"))
+    return sorted(checkpoints, key=lambda c: c.position)
+
+
+def chunk_sizes(total: int, step: int, stops: Sequence[int] = ()) -> list[int]:
+    """Prefill chunks over ``total`` tokens: at most ``step`` each, and every stop
+    (0 < stop < total) ends one. The chunks after a stop start a new run of ``step``."""
+    sizes: list[int] = []
+    done = 0
+    for boundary in [*sorted({s for s in stops if 0 < s < total}), total]:
+        while done < boundary:
+            size = min(step, boundary - done)
+            sizes.append(size)
+            done += size
+    return sizes
+
+
+def retain_snapshots(
+    snapshots: list[CacheSnapshot],
+    keep_turns: int = TURN_CHECKPOINT_KEEP,
+    keep_chunks: int = TURN_CHECKPOINT_CHUNKS,
+) -> list[CacheSnapshot]:
+    """The snapshots an entry keeps. Untagged lists (every snapshot a chunk end: turn
+    checkpoints off, or a model they don't apply to) are kept whole, as before. Otherwise:
+    one snapshot per position (the higher kind), none at position 0 (an empty state), the
+    newest root (pinned), the newest tail, and the newest keep_turns turn boundaries and
+    keep_chunks chunk ends."""
+    if all(s.kind == "chunk" for s in snapshots):
+        return snapshots
+    by_position: dict[int, CacheSnapshot] = {}
+    for snapshot in snapshots:
+        if snapshot.token_count <= 0:
+            continue
+        kept = by_position.get(snapshot.token_count)
+        if kept is None or _KIND_PRIORITY[snapshot.kind] > _KIND_PRIORITY[kept.kind]:
+            by_position[snapshot.token_count] = snapshot
+    newest_first = sorted(by_position.values(), key=lambda s: -s.token_count)
+    limits: dict[SnapshotKind, int] = {
+        "root": 1,
+        "tail": 1,
+        "turn": keep_turns,
+        "chunk": keep_chunks,
+    }
+    counts: dict[SnapshotKind, int] = {"root": 0, "tail": 0, "turn": 0, "chunk": 0}
+    retained: list[CacheSnapshot] = []
+    for snapshot in newest_first:
+        if counts[snapshot.kind] < limits[snapshot.kind]:
+            counts[snapshot.kind] += 1
+            retained.append(snapshot)
+    return sorted(retained, key=lambda s: s.token_count)
 
 
 def _copy_arrays_cache(ac: ArraysCache) -> ArraysCache:
@@ -213,6 +348,8 @@ class KVPrefixCache:
         prefill_tps: float = 0.0,
     ):
         """Add a new cache entry. Evicts LRU entries if memory is high or the cache is full."""
+        if ssm_snapshots:
+            ssm_snapshots = retain_snapshots(ssm_snapshots) or None
         entry_bytes = _entry_nbytes(cache, ssm_snapshots)
         self._evict_if_needed(entry_bytes)
         self.prompts.append(prompt_tokens)
@@ -235,13 +372,27 @@ class KVPrefixCache:
         media_regions: list["MediaRegion"] | None = None,
         prefill_tps: float = 0.0,
     ):
-        """Update an existing cache entry in-place."""
+        """Update an existing cache entry in-place. A prompt restored at the entry's
+        pinned root is a new conversation sharing only the system prompt: it gets an
+        entry of its own (with the root) instead of replacing that one."""
         old_snapshots = self._snapshots[index]
+        if self.is_root_restore(index, restore_pos):
+            if not any(s.kind == "root" for s in snapshots or []):
+                snapshots = [
+                    s
+                    for s in old_snapshots or []
+                    if s.kind == "root" and s.token_count == restore_pos
+                ] + (snapshots or [])
+            self.add_kv_cache(
+                prompt_tokens, cache, snapshots, media_regions, prefill_tps
+            )
+            return
         merged: list[CacheSnapshot] = []
         if old_snapshots:
             merged = [s for s in old_snapshots if s.token_count <= restore_pos]
         if snapshots:
             merged.extend(snapshots)
+        merged = retain_snapshots(merged)
 
         self.prompts[index] = prompt_tokens
         self.caches[index] = deepcopy(cache)
@@ -254,6 +405,28 @@ class KVPrefixCache:
         logger.info(f"KV cache updated (index {index}): {len(prompt_tokens)} tokens")
         # An update can grow an entry past the limits too.
         self._evict_if_needed(incoming_entries=0)
+
+    def is_root_restore(self, entry_index: int | None, restore_pos: int) -> bool:
+        """Whether a restore of entry ``entry_index`` to ``restore_pos`` came from its
+        pinned root checkpoint (False without an entry)."""
+        return entry_index is not None and any(
+            s.kind == "root" and s.token_count == restore_pos
+            for s in self._snapshots[entry_index] or []
+        )
+
+    def restored_mtp_hidden(
+        self, entry_index: int, restore_pos: int
+    ) -> mx.array | None:
+        """The MTP head's input kept with the snapshot entry ``entry_index`` was restored
+        from at ``restore_pos``, if any."""
+        return next(
+            (
+                s.mtp_hidden
+                for s in self._snapshots[entry_index] or []
+                if s.token_count == restore_pos
+            ),
+            None,
+        )
 
     def _get_snapshot(
         self, entry_index: int, target_token_count: int
@@ -456,6 +629,8 @@ def _entry_nbytes(cache: KVCacheType, snapshots: list[CacheSnapshot] | None) -> 
         total += sum(
             int(state.nbytes) for state in snapshot.states if state is not None
         )
+        if snapshot.mtp_hidden is not None:
+            total += int(snapshot.mtp_hidden.nbytes)
     return total
 
 
