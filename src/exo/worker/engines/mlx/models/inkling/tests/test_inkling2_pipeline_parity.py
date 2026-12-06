@@ -133,6 +133,10 @@ def _split_forward(
 
 @pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
 def test_split_18_6_matches_unsplit_model(dtype: mx.Dtype) -> None:
+    if dtype == mx.bfloat16 and mx.default_device() == mx.cpu:
+        pytest.skip(
+            "MLX's CPU gather_mm is float32 only: EXO_INKLING2_PARITY_DEVICE=gpu"
+        )
     reference, stage0, stage1 = _models(dtype)
     cache = reference.make_cache()
     cache0, cache1 = stage0.make_cache(), stage1.make_cache()
