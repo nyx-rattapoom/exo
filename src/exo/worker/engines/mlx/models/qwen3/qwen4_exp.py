@@ -113,12 +113,15 @@ _QSA_SPARSE = os.environ.get("EXO_QSA_SPARSE", "1").strip() != "0"
 # the keys the indexer selects for it, gathered (its 512 blocks of 4 and the keys of its own
 # incomplete block: 2,051 at most, however long the context), instead of a mask over every
 # key. Gathering copies those keys and values for every row, so it pays only at long
-# context; below the threshold prefill keeps the dense masked path. The rows gather in parts
-# of about EXO_QSA_SPARSE_PREFILL_BYTES. The selection is the same; attention sums the same
-# terms in another order. "0" restores the dense path. After strata-mlx's attention.py
-# (yibie/strata-mlx, MIT), which gathers from 12k cached tokens in 512 MiB parts.
+# context; below the threshold prefill keeps the dense masked path. On an M4 (Qwen4-35B-A3B,
+# one layer, a chunk of 2,048 rows) the gathered path takes 0.60-0.94 s from 4k to 160k keys,
+# the dense one 0.12 s at 4k, 0.57 s at 32k, 1.55 s at 64k and 5.1 s at 160k: they cross at
+# about 36k. The rows gather in parts of about EXO_QSA_SPARSE_PREFILL_BYTES. The selection is
+# the same; attention sums the same terms in another order. "0" restores the dense path.
+# After strata-mlx's attention.py (yibie/strata-mlx, MIT), which gathers from 12k cached
+# tokens in 512 MiB parts (on an M4 Max).
 _QSA_SPARSE_PREFILL = os.environ.get("EXO_QSA_SPARSE_PREFILL", "1").strip() != "0"
-_QSA_SPARSE_PREFILL_FROM = int(os.environ.get("EXO_QSA_SPARSE_PREFILL_FROM", "12288"))
+_QSA_SPARSE_PREFILL_FROM = int(os.environ.get("EXO_QSA_SPARSE_PREFILL_FROM", "36864"))
 _QSA_SPARSE_PREFILL_BYTES = int(
     os.environ.get("EXO_QSA_SPARSE_PREFILL_BYTES", str(1 << 29))
 )

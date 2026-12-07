@@ -175,7 +175,8 @@ in parentheses where it differs.
   per one-token pass on an M4 Max.
 - **Sparse prefill attention for Qwen4** (`models/qwen3/qwen4_exp.py` `Attention._prefill`,
   `QSAIndexer.select_cells`; 2026-12-07; after strata-mlx `attention.py`; not upstream) — once a prefill chunk's keys
-  (cached plus new) reach `EXO_QSA_SPARSE_PREFILL_FROM` (default 12288), each query row attends to the keys the indexer
+  (cached plus new) reach `EXO_QSA_SPARSE_PREFILL_FROM` (default 36864, where the two paths cross on an M4; strata-mlx
+  uses 12k on an M4 Max), each query row attends to the keys the indexer
   selects for it, gathered (its 512 blocks of 4 plus the keys of its own incomplete block: at most 2,051, however long
   the context), instead of a boolean mask over every key. The dense masked path costs O(context) per row; the gathered
   one a constant. Rows gather in parts of about `EXO_QSA_SPARSE_PREFILL_BYTES` (512 MiB: gathered keys and values,
