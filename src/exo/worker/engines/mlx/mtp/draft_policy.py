@@ -14,7 +14,7 @@ sample), only how many rows a round verifies and whether the head runs:
   to plain decode - the head's cost included - for 16 decisions in a row, or by more than
   10 % for 4 in a row, the loop stops running the head for a cooldown of rounds (128,
   doubling up to 4096 each time it parks again; back to 128 once drafting holds up for 32
-  decisions). The head catches up on the skipped positions in one batched call afterwards.
+  decisions). The head catches up on the skipped positions in batched calls afterwards.
   Each request starts unparked, with the first cooldown.
 
 ``EXO_MTP_ORNITH_GATE`` picks the rules: ``park`` (default: both), ``gate`` (the gate
