@@ -1,0 +1,4 @@
+# no-mistakes repository config. Read from the default branch (internal-use) only.
+# This fork has no CI (GitHub Actions is disabled), so the pipeline treats a PR with no
+# registered checks as passed instead of waiting for checks that never come.
+no_ci: true
