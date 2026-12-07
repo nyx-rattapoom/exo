@@ -116,14 +116,15 @@ _QSA_SPARSE = os.environ.get("EXO_QSA_SPARSE", "1").strip() != "0"
 # context; below the threshold prefill keeps the dense masked path. On an M4 (Qwen4-35B-A3B,
 # one layer, a chunk of 2,048 rows) the gathered path takes 0.60-0.94 s from 4k to 160k keys,
 # the dense one 0.12 s at 4k, 0.57 s at 32k, 1.55 s at 64k and 5.1 s at 160k: they cross at
-# about 36k. The rows gather in parts of about EXO_QSA_SPARSE_PREFILL_BYTES. The selection is
-# the same; attention sums the same terms in another order. "0" restores the dense path.
-# After strata-mlx's attention.py (yibie/strata-mlx, MIT), which gathers from 12k cached
-# tokens in 512 MiB parts (on an M4 Max).
+# about 36k. The rows gather in parts of about EXO_QSA_SPARSE_PREFILL_BYTES (256 MiB: at
+# 160k on a 24 GB M4 the time is the same from 32 to 128 rows a part, and every 0.4 GiB
+# of peak counts). The selection is the same; attention sums the same terms in another
+# order. "0" restores the dense path. After strata-mlx's attention.py (yibie/strata-mlx,
+# MIT), which gathers from 12k cached tokens in 512 MiB parts (on an M4 Max).
 _QSA_SPARSE_PREFILL = os.environ.get("EXO_QSA_SPARSE_PREFILL", "1").strip() != "0"
 _QSA_SPARSE_PREFILL_FROM = int(os.environ.get("EXO_QSA_SPARSE_PREFILL_FROM", "36864"))
 _QSA_SPARSE_PREFILL_BYTES = int(
-    os.environ.get("EXO_QSA_SPARSE_PREFILL_BYTES", str(1 << 29))
+    os.environ.get("EXO_QSA_SPARSE_PREFILL_BYTES", str(1 << 28))
 )
 
 
@@ -972,28 +973,28 @@ def attention_rows(length: int, kv_len: int) -> int:
 
 
 # Sparse prefill, per query row: bytes per pooled block of the indexer's selection (float32
-# scores of its heads and their sum, the visibility mask, the top-k partition), and per
-# gathered key of the attention (bf16 scores and the float32 softmax over every query head)
+# scores of its heads and their sum, the visibility mask, the top-k partition), and copies
+# of its gathered keys and values. Measured on an M4 (Qwen4-35B-A3B, 128k and 160k keys), a
+# part's peak above the cache is about twice its gathered keys and values plus the
+# selection (9.5-9.8 MB a row, against 4.2 MB of gathered keys and values)
 _BYTES_PER_QUERY_BLOCK = 48
-_SCORE_BYTES_PER_HEAD_KEY = 8
+_GATHERED_COPIES = 2
 
 
 def gathered_rows(
     length: int,
     n_blocks: int,
     row_keys: int,
-    heads: int,
     kv_heads: int,
     head_dim: int,
     itemsize: int,
 ) -> int:
     """Query rows per part of sparse prefill (see _QSA_SPARSE_PREFILL) for ``length`` new
     tokens whose indexer scores ``n_blocks`` blocks and that attend to ``row_keys`` gathered
-    keys each: the gathered keys and values, the attention scores and the indexer's
-    selection of a part come to about EXO_QSA_SPARSE_PREFILL_BYTES."""
+    keys each: the peak of a part (the indexer's selection and the copies of the gathered
+    keys and values) comes to about EXO_QSA_SPARSE_PREFILL_BYTES."""
     per_row = (
-        2 * kv_heads * row_keys * head_dim * itemsize
-        + heads * row_keys * _SCORE_BYTES_PER_HEAD_KEY
+        _GATHERED_COPIES * 2 * kv_heads * row_keys * head_dim * itemsize
         + n_blocks * _BYTES_PER_QUERY_BLOCK
     )
     return max(1, min(length, _QSA_SPARSE_PREFILL_BYTES // per_row))
@@ -1471,7 +1472,6 @@ class Attention(nn.Module):
                 length,
                 kv_len // idx.ratio,
                 idx.row_keys,
-                self.n_heads,
                 self.n_kv_heads,
                 self.head_dim,
                 keys.dtype.size,

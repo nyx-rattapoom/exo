@@ -179,12 +179,13 @@ in parentheses where it differs.
   uses 12k on an M4 Max), each query row attends to the keys the indexer
   selects for it, gathered (its 512 blocks of 4 plus the keys of its own incomplete block: at most 2,051, however long
   the context), instead of a boolean mask over every key. The dense masked path costs O(context) per row; the gathered
-  one a constant. Rows gather in parts of about `EXO_QSA_SPARSE_PREFILL_BYTES` (512 MiB: gathered keys and values,
-  scores and the indexer's selection), so the peak is bounded at any length. The selection is the same; attention sums
-  the same terms in another order. Below the threshold, with an explicit mask array and for decode/verify steps
-  (`EXO_QSA_SPARSE`) nothing changes. `EXO_QSA_SPARSE_PREFILL=0` restores the dense path. Gated by
-  `test_qwen4_exp_sliced_prefill.py` (parity with the dense path across chunk and part boundaries, at the threshold
-  edge and on two pipeline stages).
+  one a constant. Rows gather in parts of about `EXO_QSA_SPARSE_PREFILL_BYTES` (256 MiB: the indexer's selection and
+  twice the gathered keys and values, the peak measured on an M4), so the peak is bounded at any length. With 512 MiB
+  parts the 2026-12-08 cluster A/B ran out of GPU memory at a 159k-token prompt under the 20 GiB MLX limit. The
+  selection is the same; attention sums the same terms in another order. Below the threshold, with an explicit mask
+  array and for decode/verify steps (`EXO_QSA_SPARSE`) nothing changes. `EXO_QSA_SPARSE_PREFILL=0` restores the dense
+  path. Gated by `test_qwen4_exp_sliced_prefill.py` (parity with the dense path across chunk and part boundaries, at
+  the threshold edge and on two pipeline stages).
 
 ### Expected test failures
 
