@@ -105,13 +105,13 @@ def _tokens(length: int) -> qwen4_exp.IntArray:
 
 
 def test_parts_are_sized_to_the_budget() -> None:
-    # Qwen4-35B-A3B at 160k keys: 24 query heads, 2 key heads of 256, bf16, 2,051 keys a row
-    per_row = 2 * 2 * 2051 * 256 * 2 + 24 * 2051 * 8 + 40_000 * 48
-    rows = qwen4_exp.gathered_rows(2048, 40_000, 2051, 24, 2, 256, 2)
+    # Qwen4-35B-A3B at 160k keys: 16 query heads, 2 key heads of 256, bf16, 2,051 keys a row
+    per_row = 2 * 2 * 2051 * 256 * 2 + 16 * 2051 * 8 + 40_000 * 48
+    rows = qwen4_exp.gathered_rows(2048, 40_000, 2051, 16, 2, 256, 2)
     assert rows == qwen4_exp._QSA_SPARSE_PREFILL_BYTES // per_row
     assert rows * per_row <= qwen4_exp._QSA_SPARSE_PREFILL_BYTES
     assert qwen4_exp.gathered_rows(100, 64, 19, 4, 2, 32, 4) == 100  # one part
-    assert qwen4_exp.gathered_rows(2048, 10**9, 2051, 24, 2, 256, 2) == 1
+    assert qwen4_exp.gathered_rows(2048, 10**9, 2051, 16, 2, 256, 2) == 1
 
 
 @pytest.mark.parametrize("rows", [1, 5, 16])
