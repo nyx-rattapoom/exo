@@ -96,6 +96,10 @@ class Architecture:
     # its template's think tags are exactly the model's format (e.g. a bare `</think>`
     # that closes thinking when it is off), so exo leaves an unmatched `</think>` as it is.
     exact_think_tags: bool = False
+    # Whether each forward is handed to the GPU in parts, every few layers, while the rest
+    # is still being built (sharding/submit.py; EXO_SUBMIT_EVERY sets how many, 0 = off).
+    # Not under tensor parallelism.
+    submit_forward_in_parts: bool = False
 
 
 @final

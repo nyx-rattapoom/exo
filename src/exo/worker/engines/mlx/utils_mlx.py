@@ -78,6 +78,10 @@ from exo.worker.engines.mlx.auto_parallel import (
 )
 from exo.worker.engines.mlx.mtp.attach import maybe_attach_mtp
 from exo.worker.engines.mlx.sharding.pipeline import get_inner_model, get_layers
+from exo.worker.engines.mlx.sharding.submit import (
+    submit_every,
+    submit_forward_in_parts,
+)
 from exo.worker.engines.mlx.types import Model
 from exo.worker.runner.bootstrap import logger
 
@@ -293,6 +297,7 @@ def load_mlx_items(
             f"Time taken to shard and load model: {(end_time - start_time):.2f}s"
         )
 
+    maybe_submit_forward_in_parts(model, bound_instance.bound_shard)
     mx.clear_cache()
 
     vision_config = bound_instance.bound_shard.model_card.vision
@@ -318,6 +323,23 @@ def load_mlx_items(
         vision_processor = None
 
     return cast(Model, model), tokenizer, vision_processor
+
+
+def maybe_submit_forward_in_parts(model: nn.Module, shard: ShardMetadata) -> None:
+    """Hand the forward to the GPU in parts (sharding/submit.py), for the architectures
+    that opt in and not under tensor parallelism."""
+    architecture = architecture_for_model(model)
+    if architecture is None or not architecture.submit_forward_in_parts:
+        return
+    if isinstance(shard, TensorShardMetadata):
+        return
+    every = submit_every()
+    points = submit_forward_in_parts(model, every)
+    logger.info(
+        f"Forward submitted in parts every {every} layers (after layers {points})"
+        if points
+        else f"Forward submitted whole (EXO_SUBMIT_EVERY={every})"
+    )
 
 
 def run_post_load(model: nn.Module, model_path: Path) -> None:

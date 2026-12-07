@@ -74,9 +74,11 @@ TINY: dict[str, object] = {
 PLE_PREFIX = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
 
 
-def _tiny_model() -> Model:
+def _tiny_model(model_class: type[Model] = Model) -> Model:
     mx.random.seed(0)
-    model = Model(ModelArgs.from_dict({"model_type": "qwen4_exp", "text_config": TINY}))
+    model = model_class(
+        ModelArgs.from_dict({"model_type": "qwen4_exp", "text_config": TINY})
+    )
     # Random gains everywhere (they start at zero) so that (1 + w) is exercised
     model.update(
         tree_map(
@@ -112,8 +114,8 @@ def _write_table(
     )
 
 
-def _attached_tiny_model(tmp_path: Path) -> Model:
-    model = _tiny_model()
+def _attached_tiny_model(tmp_path: Path, model_class: type[Model] = Model) -> Model:
+    model = _tiny_model(model_class)
     hasher = model.layers[1].ple
     assert hasher is not None
     rows = hasher.ple_embedding.hasher.rows
