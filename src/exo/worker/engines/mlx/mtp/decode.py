@@ -258,7 +258,8 @@ class MtpStats:
         )
 
 
-# One per process: what the gate and the park measure carries over between requests
+# One per process: what the gate and the park measure carries over between requests;
+# the park itself starts afresh with each request
 _DRAFT_POLICY = OrnithDraftPolicy()
 
 # Pairs the head takes in one call. After a park it catches up on every position it
@@ -365,6 +366,8 @@ def mtp_stream_generate(
     # rank just follows the sentinels in the broadcast.
     mode = gate_mode() if rt.draft_tokens == 1 and rt.is_drafting_rank else "off"
     policy = _DRAFT_POLICY if mode != "off" else None
+    if policy is not None:
+        policy.start_request()
     try:
         yield from _mtp_rounds(
             model,

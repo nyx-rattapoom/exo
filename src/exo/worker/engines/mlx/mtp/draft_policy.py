@@ -15,6 +15,7 @@ sample), only how many rows a round verifies and whether the head runs:
   10 % for 4 in a row, the loop stops running the head for a cooldown of rounds (128,
   doubling up to 4096 each time it parks again; back to 128 once drafting holds up for 32
   decisions). The head catches up on the skipped positions in one batched call afterwards.
+  Each request starts unparked, with the first cooldown.
 
 ``EXO_MTP_ORNITH_GATE`` picks the rules: ``park`` (default: both), ``gate`` (the gate
 alone) or ``off`` (a draft every round, as before). They apply to K=1 (the cards' draft
@@ -103,7 +104,7 @@ class DraftPark:
 @final
 class OrnithDraftPolicy:
     """The gate and the park, with what they measure on the drafting rank. One per
-    process: costs, acceptance and the park carry over between requests."""
+    process: costs and acceptance carry over between requests, the park does not."""
 
     ALPHA = 0.1
 
@@ -112,6 +113,10 @@ class OrnithDraftPolicy:
         self.park = DraftPark()
         self.head_ms: float | None = None  # one head call for a round's pairs
         self.plain_ms: dict[int, float] = {}  # band -> a parked (head-free) round
+
+    def start_request(self) -> None:
+        """A park answers the last request's content: the next one starts unparked."""
+        self.park = DraftPark()
 
     def parked_rounds(self, mode: GateMode) -> int:
         """Rounds left to run without the head (0: run it this round)."""

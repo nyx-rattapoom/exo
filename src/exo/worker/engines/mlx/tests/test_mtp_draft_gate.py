@@ -390,8 +390,16 @@ def test_a_park_runs_without_the_head_and_it_catches_up_after(
     chunks, after which it drafts in step with the trunk, and the tokens stay plain."""
     monkeypatch.setenv("EXO_MTP_ORNITH_GATE", "park")
     monkeypatch.setattr(decode, "HEAD_CHUNK", 4)  # catch up in several calls
-    monkeypatch.setattr(fresh_policy, "decide", _deciding(lambda: True))
-    fresh_policy.park.remaining = 10
+    decisions = 0
+
+    def park_after_the_first_round() -> bool:
+        nonlocal decisions
+        decisions += 1
+        if decisions == 1:
+            fresh_policy.park.remaining = 10
+        return True
+
+    monkeypatch.setattr(fresh_policy, "decide", _deciding(park_after_the_first_round))
     model, rt = _tiny()
     count = 30
     plain, _ = _plain(model, _prompt(), count)
@@ -403,6 +411,29 @@ def test_a_park_runs_without_the_head_and_it_catches_up_after(
     # the head caught up: it has seen every position but the last round's
     trunk = next(c for c in run.cache if isinstance(c, KVCache)).offset
     assert trunk - 2 <= run.head_cache.offset <= trunk - 1
+
+
+def test_a_request_after_a_parked_one_starts_unparked(
+    monkeypatch: pytest.MonkeyPatch, fresh_policy: OrnithDraftPolicy
+) -> None:
+    """A park left over from an earlier request, with a grown cooldown, does not carry
+    into the next one: it drafts from its first round, and the next park is the first
+    cooldown again. What was timed stays."""
+    monkeypatch.setenv("EXO_MTP_ORNITH_GATE", "park")
+    monkeypatch.setattr(fresh_policy, "decide", _deciding(lambda: True))
+    fresh_policy.park.remaining = 500
+    fresh_policy.park.cooldown = 1024
+    fresh_policy.plain_ms[0] = 33.0
+    model, rt = _tiny()
+    count = 12
+    plain, _ = _plain(model, _prompt(), count)
+    run = _speculative(monkeypatch, model, rt, _prompt(), count)
+    assert run.tokens == plain
+    assert run.stats.parked == 0 and run.stats.skipped == 0
+    assert run.stats.drafted == run.stats.rounds
+    assert not fresh_policy.park.parked
+    assert fresh_policy.park.cooldown == DraftPark.FIRST_COOLDOWN
+    assert fresh_policy.plain_ms[0] == 33.0
 
 
 def test_two_drafts_per_round_ignore_the_gate(

@@ -116,7 +116,7 @@ in parentheses where it differs.
   plain one-token step (sentinel `-1` in the draft broadcast, no GDN capture or rollback). oMLX's
   park rule (`batch_policy.py`) stops running the head for 128 rounds (doubling to 4096) when
   drafting loses to plain decode 16 decisions in a row, or by >10 % 4 in a row; the head catches up
-  on the skipped positions in chunks of 512 afterwards. `EXO_MTP_ORNITH_GATE=park` (default) |
+  on the skipped positions in chunks of 512 afterwards; each request starts unparked. `EXO_MTP_ORNITH_GATE=park` (default) |
   `gate` | `off` (a draft every round, as before). Gated by `test_mtp_draft_gate.py`.
 - **Discovery diagnostics** (`rust/networking/`, `a97df660`, `a88d44bb` (`c6d816b6`, `a1497c07`)) —
   `AddrInUse` re-join keeps the interface (upstream's `discovery.rs` still drops it into `_ => {}`), and
