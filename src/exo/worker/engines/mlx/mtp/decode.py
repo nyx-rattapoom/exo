@@ -19,6 +19,13 @@ Round structure (K drafts, batch size 1), identical control flow on every rank:
                 positions' hiddens are paired with the committed tokens and
                 queued for the head.
 
+With K=1 the drafting rank may send no draft for a round (``draft_policy``): the
+gate skips a draft unlikely enough not to pay for its verify row, and the park
+stops running the head for a while when drafting loses to plain decode. The
+broadcast then carries a negative sentinel instead of the draft (-n: no draft
+for n rounds, announced once), and the round is a plain one-token step - no
+GDN capture, no trim, no rollback.
+
 Output distribution equals plain sampling: every emitted token is a sample
 from the trunk's own (processed) logits at its position. Greedy runs are
 byte-identical to non-speculative greedy runs.
@@ -44,7 +51,13 @@ from mlx_lm.models.cache import KVCache
 from mlx_lm.models.qwen3_5 import Qwen3_5TextModel
 from mlx_lm.tokenizer_utils import StreamingDetokenizer, TokenizerWrapper
 
+from exo.worker.engines.mlx.generator.mtp_speculative import context_band
 from exo.worker.engines.mlx.mtp.config import MTP_LOG_EVERY
+from exo.worker.engines.mlx.mtp.draft_policy import (
+    GateMode,
+    OrnithDraftPolicy,
+    gate_mode,
+)
 from exo.worker.engines.mlx.mtp.gdn_rollback import GdnCaptureSet
 from exo.worker.engines.mlx.mtp.head import Qwen35MtpHead
 from exo.worker.engines.mlx.types import KVCacheType, Model
@@ -227,6 +240,8 @@ class MtpStats:
     draft_time: float = 0.0
     verify_time: float = 0.0
     rollback_time: float = 0.0
+    skipped: int = 0  # rounds without a draft (gate) - on other ranks, parks too
+    parked: int = 0  # rounds without the head, on the drafting rank
     accepted_hist: list[int] = field(default_factory=list)
 
     @property
@@ -238,23 +253,50 @@ class MtpStats:
         return (
             f"MTP stats: rounds={self.rounds} emitted={self.emitted} drafted={self.drafted} "
             f"accepted={self.accepted} acceptance={self.acceptance:.3f} tokens/round={tpr:.3f} "
-            f"draft={self.draft_time:.2f}s verify={self.verify_time:.2f}s rollback={self.rollback_time:.2f}s"
+            f"draft={self.draft_time:.2f}s verify={self.verify_time:.2f}s rollback={self.rollback_time:.2f}s "
+            f"skipped={self.skipped} parked={self.parked}"
         )
+
+
+# One per process: what the gate and the park measure carries over between requests;
+# the park itself starts afresh with each request
+_DRAFT_POLICY = OrnithDraftPolicy()
+
+# Pairs the head takes in one call. After a park it catches up on every position it
+# skipped, in calls of at most this many.
+HEAD_CHUNK = 512
 
 
 def _draft(
     rt: MtpRuntime,
     pending: list[tuple[int, mx.array]],
     head_cache: KVCache,
-) -> list[int]:
+    with_p1: bool = False,
+) -> tuple[list[int], float | None]:
+    """The K drafts after ``pending``, and with ``with_p1`` the head's probability of
+    the first (its softmax top-1)."""
     head = rt.head
     assert head is not None
     k = rt.draft_tokens
+    while len(pending) > HEAD_CHUNK:
+        chunk, pending = pending[:HEAD_CHUNK], pending[HEAD_CHUNK:]
+        chunk_hidden = mx.concatenate([h for _, h in chunk], axis=1)
+        chunk_emb: mx.array = rt.inner.embed_tokens(
+            mx.array([t for t, _ in chunk])[None]
+        )
+        head.forward(chunk_hidden, chunk_emb, head_cache)
+        keys, values = head_cache.keys_and_values()
+        mx.eval([a for a in (keys, values) if a is not None])
     hidden = mx.concatenate([h for _, h in pending], axis=1)
     toks = mx.array([t for t, _ in pending])[None]
     emb: mx.array = rt.inner.embed_tokens(toks)
     normed, raw = head.forward(hidden, emb, head_cache)
-    draft = mx.argmax(rt.lm_head(normed[:, -1:, :]), axis=-1)  # [1, 1]
+    head_logits = rt.lm_head(normed[:, -1:, :])
+    draft = mx.argmax(head_logits, axis=-1)  # [1, 1]
+    p1: mx.array | None = None
+    if with_p1:
+        top = head_logits.astype(mx.float32)
+        p1 = mx.exp(mx.max(top) - mx.logsumexp(top))
     drafts = [draft]
     for _ in range(1, k):
         emb = rt.inner.embed_tokens(draft)
@@ -266,7 +308,10 @@ def _draft(
         # from trunk hiddens after verification
         head_cache.trim(k - 1)
     ids = mx.concatenate(drafts, axis=1)[0]
-    return cast(list[int], ids.tolist())
+    if p1 is None:
+        return cast(list[int], ids.tolist()), None
+    mx.eval(ids, p1)
+    return cast(list[int], ids.tolist()), float(p1.item())
 
 
 def mtp_stream_generate(
@@ -317,6 +362,12 @@ def mtp_stream_generate(
         if rt.is_drafting_rank
         else contextlib.nullcontext()
     )
+    # The draft gate and park decide on the drafting rank, for K=1 only; every other
+    # rank just follows the sentinels in the broadcast.
+    mode = gate_mode() if rt.draft_tokens == 1 and rt.is_drafting_rank else "off"
+    policy = _DRAFT_POLICY if mode != "off" else None
+    if policy is not None:
+        policy.start_request()
     try:
         yield from _mtp_rounds(
             model,
@@ -334,12 +385,18 @@ def mtp_stream_generate(
             last_hidden,
             stats,
             response,
+            prompt_tokens_total,
+            mode,
+            policy,
         )
     finally:
         # mlx_generate breaks out of the stream on the final token, so the
         # generator is closed rather than exhausted; log either way.
         rt.gdn.clear()
         logger.info(stats.summary())
+        if policy is not None:
+            band = context_band(prompt_tokens_total + stats.emitted)
+            logger.info(f"MTP draft {mode}: {policy.describe(band)}")
 
 
 def _mtp_rounds(
@@ -358,6 +415,9 @@ def _mtp_rounds(
     last_hidden: _LastHidden,
     stats: MtpStats,
     response: Callable[[int, mx.array, int, float, str | None], GenerationResponse],
+    prompt_tokens_total: int,
+    mode: GateMode,
+    policy: OrnithDraftPolicy | None,
 ) -> Generator[GenerationResponse, None, None]:
     k = rt.draft_tokens
 
@@ -381,45 +441,82 @@ def _mtp_rounds(
         n_emitted = 0
         tic = time.perf_counter()
         finished = False
+        # Rounds left that every rank already knows draft nothing (a park the drafting
+        # rank announced), so nothing is broadcast for them.
+        silent = 0
 
         while not finished:
             # ---- 1. draft -------------------------------------------------
+            # A negative first id is a sentinel: no draft this round, and -id - 1 more
+            # rounds without one (a park). Token ids are >= 0, and every other rank
+            # sends 0, so the sum keeps the sign.
             td = time.perf_counter()
-            if rt.is_drafting_rank:
-                assert head_cache is not None
-                local = _draft(rt, pending, head_cache)
+            band = context_band(prompt_tokens_total + n_emitted)
+            head_ran = False
+            p1 = 0.0
+            head_ms = 0.0
+            head_pairs = len(pending)
+            if silent:
+                silent -= 1
+                drafts: list[int] = []
             else:
-                local = [0] * k
-            drafts = broadcast_drafts(local, rt.is_drafting_rank, k, rt.group)
+                if not rt.is_drafting_rank:
+                    local = [0] * k
+                elif policy is not None and policy.parked_rounds(mode):
+                    local = [-policy.parked_rounds(mode)] + [0] * (k - 1)
+                else:
+                    assert head_cache is not None
+                    local, head_p1 = _draft(
+                        rt, pending, head_cache, with_p1=policy is not None
+                    )
+                    head_ran = True
+                    head_ms = 1000 * (time.perf_counter() - td)
+                    if policy is not None and head_p1 is not None:
+                        p1 = head_p1
+                        if not policy.decide(mode, band, p1):
+                            local = [-1] + [0] * (k - 1)
+                drafts = broadcast_drafts(local, rt.is_drafting_rank, k, rt.group)
+                if drafts[0] < 0:
+                    silent = -drafts[0] - 1
+                    drafts = []
+            if not drafts:
+                # only the drafting rank knows a park's first round from a skip
+                if rt.is_drafting_rank and not head_ran:
+                    stats.parked += 1
+                else:
+                    stats.skipped += 1
             stats.draft_time += time.perf_counter() - td
 
             # ---- 2. verify ------------------------------------------------
             tv = time.perf_counter()
             inputs = [last_token] + drafts
-            rt.gdn.arm()
+            n_rows = len(inputs)
+            # A round without drafts is a plain step: no capture, so nothing to roll back
+            if n_rows > 1:
+                rt.gdn.arm()
             logits_all: mx.array = model(mx.array(inputs)[None], cache=cache)
             rt.gdn.disarm()
             hidden_all = last_hidden.take() if rt.is_drafting_rank else None
             # Process every position's logits with its own history, then sample
-            # all K+1 positions in ONE sampler call: a single host sync per round.
+            # all rows in ONE sampler call: a single host sync per round.
             rows: list[mx.array] = []
-            for j in range(k + 1):
+            for j in range(n_rows):
                 logits = logits_all[:, j, :]
                 if logits_processors:
                     history = mx.array(fed + inputs[: j + 1])
                     for proc in logits_processors:
                         logits = proc(history, logits)
                 rows.append(logits)
-            logits_rows = mx.concatenate(rows, axis=0)  # [K+1, V]
+            logits_rows = mx.concatenate(rows, axis=0)  # [rows, V]
             logprobs_rows = logits_rows - mx.logsumexp(
                 logits_rows, axis=-1, keepdims=True
             )
             ys = cast(list[int], sampler(logprobs_rows).tolist())
             committed: list[tuple[int, mx.array]] = []
             n_acc = 0
-            for j in range(k + 1):
+            for j in range(n_rows):
                 committed.append((ys[j], logprobs_rows[j]))
-                if j < k and ys[j] == drafts[j]:
+                if j < len(drafts) and ys[j] == drafts[j]:
                     n_acc += 1
                     continue
                 break
@@ -428,24 +525,32 @@ def _mtp_rounds(
             # ---- 3. commit / roll back ---------------------------------
             tr = time.perf_counter()
             n_consumed = n_acc + 1  # last_token + accepted drafts
-            if n_consumed < k + 1:
+            if n_consumed < n_rows:
                 for c in kv_caches:
-                    c.trim(k + 1 - n_consumed)
+                    c.trim(n_rows - n_consumed)
                 rt.gdn.rollback(n_consumed)
             else:
                 rt.gdn.clear()
             fed = fed + inputs[:n_consumed]
             if hidden_all is not None:
-                pending = [
+                new_pairs = [
                     (committed[p][0], hidden_all[:, p : p + 1, :])
                     for p in range(n_consumed)
                 ]
+                # the head took the old pairs this round; while parked they wait for it
+                pending = new_pairs if head_ran else pending + new_pairs
             last_token = committed[-1][0]
             stats.rollback_time += time.perf_counter() - tr
             stats.rounds += 1
-            stats.drafted += k
+            stats.drafted += len(drafts)
             stats.accepted += n_acc
             stats.accepted_hist.append(n_acc)
+            if policy is not None:
+                round_ms = 1000 * (time.perf_counter() - td)
+                if not head_ran:
+                    policy.record_parked(band, round_ms)
+                elif head_pairs <= k + 1:  # not a catch-up after a park
+                    policy.record_round(band, n_rows, round_ms, p1, n_acc, head_ms)
 
             # ---- 4. emit --------------------------------------------------
             for token, logprobs in committed:
