@@ -50,10 +50,13 @@ Local changes against the fork's file:
   two, the PLE conv state and the n-gram context) and a KVCache that also keeps the
   indexer's keys.
 - Prefill attends in slices of query rows (EXO_ATTN_SLICE_BYTES), so that the dense
-  scores and masks of a long prompt fit in GPU memory.
+  scores and masks of a long prompt fit in GPU memory. At long context
+  (EXO_QSA_SPARSE_PREFILL_FROM keys) each row instead attends to its selected keys,
+  gathered in parts (EXO_QSA_SPARSE_PREFILL, EXO_QSA_SPARSE_PREFILL_BYTES).
 - Strict typing.
 """
 
+import functools
 import hashlib
 import json
 import math
@@ -105,6 +108,20 @@ _spec_verify = False
 # every call. The selection is bitwise the same; attention sums the same terms in another
 # order. "0" restores the dense path.
 _QSA_SPARSE = os.environ.get("EXO_QSA_SPARSE", "1").strip() != "0"
+# Sparse prefill attention (EXO_QSA_SPARSE_PREFILL, on unless "0"): once a prefill chunk's
+# keys (cached plus new) reach EXO_QSA_SPARSE_PREFILL_FROM, each of its query rows attends to
+# the keys the indexer selects for it, gathered (its 512 blocks of 4 and the keys of its own
+# incomplete block: 2,051 at most, however long the context), instead of a mask over every
+# key. Gathering copies those keys and values for every row, so it pays only at long
+# context; below the threshold prefill keeps the dense masked path. The rows gather in parts
+# of about EXO_QSA_SPARSE_PREFILL_BYTES. The selection is the same; attention sums the same
+# terms in another order. "0" restores the dense path. After strata-mlx's attention.py
+# (yibie/strata-mlx, MIT), which gathers from 12k cached tokens in 512 MiB parts.
+_QSA_SPARSE_PREFILL = os.environ.get("EXO_QSA_SPARSE_PREFILL", "1").strip() != "0"
+_QSA_SPARSE_PREFILL_FROM = int(os.environ.get("EXO_QSA_SPARSE_PREFILL_FROM", "12288"))
+_QSA_SPARSE_PREFILL_BYTES = int(
+    os.environ.get("EXO_QSA_SPARSE_PREFILL_BYTES", str(1 << 29))
+)
 
 
 def _spec_undo(cache: object, length: int) -> dict[int, list[mx.array]] | None:
@@ -951,6 +968,44 @@ def attention_rows(length: int, kv_len: int) -> int:
     return max(16, min(length, _ATTN_SLICE_BYTES // (_BYTES_PER_QUERY_KEY * kv_len)))
 
 
+# Sparse prefill, per query row: bytes per pooled block of the indexer's selection (float32
+# scores of its heads and their sum, the visibility mask, the top-k partition), and per
+# gathered key of the attention (bf16 scores and the float32 softmax over every query head)
+_BYTES_PER_QUERY_BLOCK = 48
+_SCORE_BYTES_PER_HEAD_KEY = 8
+
+
+def gathered_rows(
+    length: int,
+    n_blocks: int,
+    row_keys: int,
+    heads: int,
+    kv_heads: int,
+    head_dim: int,
+    itemsize: int,
+) -> int:
+    """Query rows per part of sparse prefill (see _QSA_SPARSE_PREFILL) for ``length`` new
+    tokens whose indexer scores ``n_blocks`` blocks and that attend to ``row_keys`` gathered
+    keys each: the gathered keys and values, the attention scores and the indexer's
+    selection of a part come to about EXO_QSA_SPARSE_PREFILL_BYTES."""
+    per_row = (
+        2 * kv_heads * row_keys * head_dim * itemsize
+        + heads * row_keys * _SCORE_BYTES_PER_HEAD_KEY
+        + n_blocks * _BYTES_PER_QUERY_BLOCK
+    )
+    return max(1, min(length, _QSA_SPARSE_PREFILL_BYTES // per_row))
+
+
+@functools.cache
+def _log_sparse_prefill_once() -> None:
+    from exo.worker.runner.bootstrap import logger
+
+    logger.info(
+        f"qwen4_exp: sparse prefill attention from {_QSA_SPARSE_PREFILL_FROM} keys, "
+        f"in parts of {_QSA_SPARSE_PREFILL_BYTES / (1 << 20):.0f} MiB"
+    )
+
+
 class QSAKVCache(KVCache):
     """A KVCache that also keeps the indexer's raw keys (B, L, index_head_dim)."""
 
@@ -1169,6 +1224,40 @@ class QSAIndexer(nn.Module):
         )
         return (keep | own[None])[:, None]
 
+    @property
+    def row_keys(self) -> int:
+        """Key slots of a row in select_cells: its blocks' keys and the keys before it in
+        its own incomplete block (at most ratio - 1)."""
+        return self.block_topk * self.ratio + self.ratio - 1
+
+    def select_cells(
+        self, queries: mx.array, pooled: mx.array, start: int, kv_len: int
+    ) -> tuple[mx.array, mx.array]:
+        """The keys select_rows marks, as positions: for the indexer queries ``queries``
+        (1, rows, heads, dim, not yet normed) at positions ``start ...`` over the first
+        ``kv_len`` keys, given the pooled keys of at least their complete blocks,
+        (positions (rows, row_keys) int32, which of them are attended (rows, row_keys)).
+        The positions are those of the picked blocks' keys, then of the row's own
+        incomplete block; slots that are not attended hold a valid position below
+        ``kv_len``. Needs more than block_topk complete blocks in ``kv_len``."""
+        length = queries.shape[1]
+        n_blocks = kv_len // self.ratio
+        assert queries.shape[0] == 1 and n_blocks > self.block_topk
+        top, picked, complete, positions = self._top_blocks(
+            queries, pooled[:, :n_blocks], start
+        )
+        within = mx.arange(self.ratio, dtype=mx.int32)
+        chosen = (top[0].astype(mx.int32)[..., None] * self.ratio + within).reshape(
+            length, -1
+        )
+        chosen_attended = mx.repeat(picked[0], self.ratio, axis=-1)
+        # The row's own incomplete block: from its first key up to the row itself
+        own = (complete * self.ratio)[:, None] + within[None, : self.ratio - 1]
+        own_attended = own <= positions[:, None]
+        cells = mx.concatenate([chosen, mx.minimum(own, kv_len - 1)], axis=-1)
+        attended = mx.concatenate([chosen_attended, own_attended], axis=-1)
+        return cells, attended
+
     def select_keys(self, x: mx.array, cache: QSAKVCache) -> list[mx.array | None]:
         """For each of a few new tokens of one sequence (decode, a verify step): the
         positions of the keys it attends to, sorted (1-D), exactly the ones ``select``
@@ -1366,13 +1455,46 @@ class Attention(nn.Module):
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
 
-        rows = attention_rows(length, keys.shape[2])
+        kv_len = int(keys.shape[2])
+        gather = (
+            _QSA_SPARSE_PREFILL
+            and pooled is not None
+            and not isinstance(mask, mx.array)
+            and kv_len >= _QSA_SPARSE_PREFILL_FROM
+        )
+        if gather:
+            _log_sparse_prefill_once()
+            rows = gathered_rows(
+                length,
+                kv_len // idx.ratio,
+                idx.row_keys,
+                self.n_heads,
+                self.n_kv_heads,
+                self.head_dim,
+                keys.dtype.size,
+            )
+        else:
+            rows = attention_rows(length, kv_len)
         outs: list[mx.array] = []
         for start in range(0, length, rows):
             stop = min(length, start + rows)
             visible = (
                 offset + stop
             )  # keys these rows can see; later ones are masked anyway
+            if gather and visible // idx.ratio > idx.block_topk:
+                assert pooled is not None
+                out = self._attend_gathered(
+                    queries[:, :, start:stop],
+                    keys,
+                    values,
+                    *idx.select_cells(
+                        idx_queries[:, start:stop], pooled, offset + start, visible
+                    ),
+                )
+                if rows < length:
+                    mx.eval(out)  # one part's gathered keys and values at a time
+                outs.append(out)
+                continue
             selected = (
                 idx.select_rows(
                     idx_queries[:, start:stop], pooled, offset + start, visible
@@ -1405,6 +1527,50 @@ class Attention(nn.Module):
         out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
         out = out.transpose(0, 2, 1, 3).reshape(batch, length, -1)
         return self.o_proj(out * mx.sigmoid(gate))
+
+    def _attend_gathered(
+        self,
+        queries: mx.array,
+        keys: mx.array,
+        values: mx.array,
+        cells: mx.array,
+        attended: mx.array,
+    ) -> mx.array:
+        """Query rows ``queries`` (1, heads, rows, head_dim) of one sequence, each attending
+        to the keys at its own ``cells`` (rows, row_keys) where ``attended``, gathered from
+        ``keys`` and ``values`` (1, kv_heads, kv_len, head_dim): the same softmax terms as a
+        mask over every key, at the cost of the selection's size, not the context's.
+        (1, heads, rows, head_dim)."""
+        _, heads, rows, head_dim = queries.shape
+        kv_heads = keys.shape[1]
+        width = cells.shape[1]
+        flat = cells.reshape(-1)
+        # Each row is a batch entry with its own keys, and the query heads that share a
+        # key head are that head's queries: no head is spread over the others' keys.
+        # Taken from the cache's keys as they are (keys[0] would first copy all of them).
+        row_keys = (
+            mx.take(keys, flat, axis=2)
+            .reshape(kv_heads, rows, width, head_dim)
+            .transpose(1, 0, 2, 3)
+        )
+        row_values = (
+            mx.take(values, flat, axis=2)
+            .reshape(kv_heads, rows, width, head_dim)
+            .transpose(1, 0, 2, 3)
+        )
+        grouped = (
+            queries[0]
+            .transpose(1, 0, 2)
+            .reshape(rows, kv_heads, heads // kv_heads, head_dim)
+        )
+        out = mx.fast.scaled_dot_product_attention(
+            grouped,
+            row_keys,
+            row_values,
+            scale=self.scale,
+            mask=attended[:, None, None, :],
+        )
+        return out.reshape(rows, heads, head_dim).transpose(1, 0, 2)[None]
 
     def _attend_row(
         self,
