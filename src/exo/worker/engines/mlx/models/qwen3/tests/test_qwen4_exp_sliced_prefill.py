@@ -148,7 +148,8 @@ def test_selected_cells_are_the_keys_the_mask_marks(rows: int) -> None:
 
 
 @pytest.mark.parametrize("chunks", [[70], [9, 30, 1, 30], [41, 29], [22, 7, 41]])
-@pytest.mark.parametrize("budget", [1 << 40, 1, 4000])
+# The tiny float32 model gathers ~11 KB a row: 40000 bytes are parts of 3 rows
+@pytest.mark.parametrize("budget", [1 << 40, 1, 40_000])
 def test_sparse_prefill_matches_the_dense_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -170,10 +171,12 @@ def test_sparse_prefill_matches_the_dense_path(
     assert gathered, chunks
     if budget == 1:
         assert set(gathered) == {1}
+    elif budget == 40_000:
+        assert max(gathered) == 3, gathered  # parts of 3 rows, across block edges
     assert float(mx.abs(sparse - dense).max().item()) < 1e-5, (chunks, budget)
 
 
-@pytest.mark.parametrize("threshold", [38, 39, 40])
+@pytest.mark.parametrize("threshold", [35, 39, 40])
 def test_sparse_prefill_starts_at_the_threshold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, threshold: int
 ) -> None:
@@ -249,8 +252,10 @@ def test_sparse_prefill_matches_the_dense_path_on_pipeline_stages(
     assert float(mx.abs(staged_dense - whole).max().item()) < 1e-5
     monkeypatch.setattr(qwen4_exp, "_QSA_SPARSE_PREFILL", True)
     monkeypatch.setattr(qwen4_exp, "_QSA_SPARSE_PREFILL_FROM", 0)
-    monkeypatch.setattr(qwen4_exp, "_QSA_SPARSE_PREFILL_BYTES", 4000)
+    monkeypatch.setattr(qwen4_exp, "_QSA_SPARSE_PREFILL_BYTES", 40_000)
     gathered = _spy_gathered(monkeypatch)
     staged = _staged_prefill(model, tokens, chunks, split)
-    assert len(gathered) > 2 * len(chunks)  # both layers, in several parts a chunk
+    assert max(gathered) == 3 and len(gathered) > 2 * len(
+        chunks
+    )  # both layers, parts of 3
     assert float(mx.abs(staged - whole).max().item()) < 1e-5, split
