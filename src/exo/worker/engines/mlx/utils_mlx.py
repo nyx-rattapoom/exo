@@ -392,7 +392,8 @@ def shard_and_load(
                 model,
                 model_path,
                 group=group,
-                is_last_rank=shard_metadata.device_rank == shard_metadata.world_size - 1,
+                is_last_rank=shard_metadata.device_rank
+                == shard_metadata.world_size - 1,
                 card_mtp=shard_metadata.model_card.mtp,
             )
         case CfgShardMetadata():
