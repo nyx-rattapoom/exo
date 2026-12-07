@@ -161,6 +161,20 @@ def test_a_losing_head_parks_and_parked_rounds_measure_plain_decode(
     assert policy.parked_rounds("park") == DraftPark.FIRST_COOLDOWN - 1
 
 
+def test_an_inflated_plain_step_still_lets_unlikely_drafts_park(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mtp_speculative, "_ADAPTIVE", True)
+    policy = _measured(head_ms=6.0, one_row=40.0, two_rows=60.0)
+    # a noisy park measured plain decode far slower than a 1-row round with the head
+    policy.record_parked(0, 400.0)
+    policy.start_request()
+    # a skipped round is a plain step plus a head call, so it never beats plain decode
+    for _ in range(DraftPark.LOSING_STREAK):
+        assert not policy.decide("park", 0, 0.02)
+    assert policy.parked_rounds("park") == DraftPark.FIRST_COOLDOWN
+
+
 def test_likely_drafts_keep_drafting(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mtp_speculative, "_ADAPTIVE", True)
     policy = _measured(head_ms=4.0, one_row=38.0, two_rows=51.5)

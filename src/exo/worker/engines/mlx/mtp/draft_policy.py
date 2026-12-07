@@ -124,13 +124,15 @@ class OrnithDraftPolicy:
 
     def plain_cost(self, band: int) -> float | None:
         """ms of a plain step without the head: measured while parked, or else a 1-row
-        round's minus the head's. None until the head has been timed."""
+        round's minus the head's. None until the head has been timed. Never more than a
+        1-row round with the head, so a slow parked stretch can't make drafting look
+        better than plain decode and stop the park from ever firing again."""
         measured = self.plain_ms.get(band)
+        one_row = self.gate.step_cost(band, 1)
         if measured is not None:
-            return measured
+            return min(measured, one_row)
         if self.head_ms is None:
             return None
-        one_row = self.gate.step_cost(band, 1)
         return max(one_row - self.head_ms, 0.5 * one_row)
 
     def decide(self, mode: GateMode, band: int, p1: float) -> bool:
