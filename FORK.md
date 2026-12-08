@@ -206,7 +206,7 @@ in parentheses where it differs.
   each `SwitchGLU` of Qwen3.6 MoE and Qwen4 MoE becomes a `GateUpSwitchGLU`: gate and up concatenated on the output
   axis, one `gather_qmm`, the same bits. Checkpoints, loaders and sharding keep `gate_proj`/`up_proj`. Layer by
   layer with the buffer cache cleared, loading peaks one layer's gate/up weights (~288 MiB) above the model. Off by
-  default: on the cluster it was neutral to 1 % slower per step than the router alone and raised Ornith's MLX peak by
+  default: on the cluster it was neutral to 1.3 % slower per step than the router alone and raised Ornith's MLX peak by
   up to 0.14 GiB.
 
 ### Expected test failures
