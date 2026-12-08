@@ -22,9 +22,12 @@ The kernel reproduces the composed ops bit for bit, not only the selected set:
 So the experts, their order and the scores match, and the expert outputs and their
 weighted sum downstream are the same bits.
 
-Only short rows (decode, and the MTP verify steps) take the kernel: prefill keeps the
-composed ops, whose cost amortises over the chunk. ``EXO_MOE_FUSED_ROUTER=0`` turns it
-off.
+Only short rows (decode, and the MTP verify steps) on a Metal GPU stream take the kernel,
+launched on that stream: prefill keeps the composed ops, whose cost amortises over the
+chunk, and so does a forward on a CPU stream, where MLX partitions with ``nth_element``
+and may order the same experts differently. A rank-one ``[experts]`` input keeps them too:
+MLX sums a rank-one selection with its all-reduce, in another order than the kernel's.
+``EXO_MOE_FUSED_ROUTER=0`` turns it off.
 
 After oMLX's ``patches/qwen35_moe_router.py`` (jundot/omlx at 4fb81c92, Apache-2.0),
 which selects over the composed softmax in one launch per row, ties to the higher index
@@ -146,15 +149,25 @@ def rows_of(x: mx.array) -> int:
     return rows
 
 
+def _metal_stream() -> mx.Stream | None:
+    """The stream ops run on now (``mx.stream`` contexts included), when it is a Metal GPU
+    stream; None on a CPU stream or without Metal."""
+    device = mx.default_device()
+    if device.type != mx.DeviceType.gpu or not mx.metal.is_available():
+        return None
+    return mx.default_stream(device)
+
+
 def fused_top_k_eligible(num_experts: int, top_k: int, rows: int) -> bool:
     """Whether ``fused_top_k`` takes ``rows`` rows of ``num_experts`` probabilities (any of
-    its dtypes) and ``top_k``: short rows only, on Metal."""
+    its dtypes, at least two axes) and ``top_k``: short rows only, on a Metal GPU
+    stream."""
     return (
         1 <= rows <= MAX_ROWS
         and num_experts % 32 == 0
         and 0 < num_experts <= MAX_EXPERTS
         and 1 <= top_k <= min(num_experts, MAX_TOP_K)
-        and mx.metal.is_available()
+        and _metal_stream() is not None
     )
 
 
@@ -172,7 +185,13 @@ def fused_top_k(
     give (module docstring), or None for inputs the kernel doesn't take (then run those)."""
     num_experts = probs.shape[-1]
     rows = rows_of(probs)
-    if probs.dtype not in _DTYPES or not fused_top_k_eligible(num_experts, top_k, rows):
+    stream = _metal_stream()
+    if (
+        probs.ndim < 2
+        or probs.dtype not in _DTYPES
+        or stream is None
+        or not fused_top_k_eligible(num_experts, top_k, rows)
+    ):
         return None
     lead = probs.shape[:-1]
     indices, scores = _router_kernel()(
@@ -189,6 +208,7 @@ def fused_top_k(
         threadgroup=(32, 1, 1),
         output_shapes=[(*lead, top_k), (*lead, top_k)],
         output_dtypes=[mx.uint32, scores_dtype],
+        stream=stream,
     )
     return indices, scores
 

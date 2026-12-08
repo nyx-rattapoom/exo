@@ -200,6 +200,80 @@ def test_fused_router_from_env() -> None:
         assert not fused_router_from_env(off)
 
 
+@pytest.fixture
+def no_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail any launch of the fused kernel."""
+
+    def refuse() -> object:
+        raise AssertionError("the fused kernel ran")
+
+    monkeypatch.setattr(moe_router, "_router_kernel", refuse)
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_a_cpu_stream_runs_the_composed_ops(rows: int, no_kernel: None) -> None:
+    """A forward on a CPU stream (Metal present) keeps the composed ops: MLX's CPU
+    partition (nth_element) may order the experts differently from the GPU's stable
+    sort, and the kernel would run on the GPU."""
+    mx.random.seed(11 + rows)
+    probs = mx.softmax(mx.random.normal((rows, EXPERTS)), axis=-1)
+    with mx.stream(mx.Device(mx.cpu)):
+        assert not moe_router.fused_top_k_eligible(EXPERTS, TOP_K, rows)
+        assert (
+            fused_top_k(
+                probs,
+                TOP_K,
+                order="descending",
+                normalize=True,
+                scores_dtype=mx.float32,
+            )
+            is None
+        )
+        got = route_top_k(
+            probs, TOP_K, order="descending", normalize=True, scores_dtype=mx.float32
+        )
+        want = composed_top_k(
+            probs, TOP_K, order="descending", normalize=True, scores_dtype=mx.float32
+        )
+        mx.eval(got, want)
+    assert _same_bits(got[0], want[0]) and _same_bits(got[1], want[1])
+
+
+def test_the_kernel_runs_on_the_current_gpu_stream() -> None:
+    """Under another GPU stream the kernel launches there and keeps the bits."""
+    mx.random.seed(12)
+    probs = mx.softmax(mx.random.normal((3, EXPERTS)), axis=-1)
+    with mx.stream(mx.new_stream(mx.Device(mx.gpu))):
+        _check(probs, TOP_K, "descending", True, mx.bfloat16)
+
+
+def test_a_rank_one_vector_runs_the_composed_ops() -> None:
+    """MLX sums a rank-one selection with its all-reduce (groups of values, then the
+    partial sums), not one after another as the kernel does. The kernel's order gives
+    another float32 denominator for this vector (the largest probability just under one,
+    then seven equal tiny ones), so a rank-one input keeps the composed ops; the same
+    values as a [1, experts] row go through the kernel and keep the bits."""
+    values = np.zeros(EXPERTS, dtype=np.float32)
+    values[0] = np.float32(1 - 2.0**-23)
+    values[1:TOP_K] = np.float32(2.0**-26)
+    vector = mx.array(values)
+    assert (
+        fused_top_k(
+            vector, TOP_K, order="descending", normalize=True, scores_dtype=mx.float32
+        )
+        is None
+    )
+    got = route_top_k(
+        vector, TOP_K, order="descending", normalize=True, scores_dtype=mx.float32
+    )
+    want = composed_top_k(
+        vector, TOP_K, order="descending", normalize=True, scores_dtype=mx.float32
+    )
+    mx.eval(got, want)
+    assert _same_bits(got[0], want[0]) and _same_bits(got[1], want[1])
+    _check(vector[None], TOP_K, "descending", True, mx.float32)
+
+
 # ----------------------------------------------------------------- the MoE blocks
 
 
@@ -236,10 +310,7 @@ def _inputs(width: int, dtype: mx.Dtype) -> list[mx.array]:
     return [(mx.random.normal(s) * 2).astype(dtype) for s in shapes]
 
 
-def test_qwen3_next_block_gives_the_same_bits(
-    monkeypatch: pytest.MonkeyPatch, fused_router_patch: None
-) -> None:
-    mx.random.seed(3)
+def _qwen3_next_block(dtype: mx.Dtype = mx.bfloat16) -> Qwen3NextSparseMoeBlock:
     args = Qwen3_5TextModelArgs.from_dict(
         {
             "model_type": "qwen3_5_moe_text",
@@ -251,17 +322,11 @@ def test_qwen3_next_block_gives_the_same_bits(
         }
     )
     block = Qwen3NextSparseMoeBlock(args)
-    _randomize(block, mx.bfloat16)
-    inputs = _inputs(64, mx.bfloat16)
-    fused = _block_outputs(block, inputs)
-    monkeypatch.setattr(moe_router, "ENABLED", False)
-    composed = _block_outputs(block, inputs)
-    for a, b in zip(fused, composed, strict=True):
-        assert _same_bits(a, b)
+    _randomize(block, dtype)
+    return block
 
 
-def test_qwen4_block_gives_the_same_bits(monkeypatch: pytest.MonkeyPatch) -> None:
-    mx.random.seed(4)
+def _qwen4_block(dtype: mx.Dtype = mx.bfloat16) -> SparseMoeBlock:
     args = TextArgs.from_dict(
         {
             "hidden_size": 64,
@@ -272,13 +337,56 @@ def test_qwen4_block_gives_the_same_bits(monkeypatch: pytest.MonkeyPatch) -> Non
         }
     )
     block = SparseMoeBlock(args)
-    _randomize(block, mx.bfloat16)
+    _randomize(block, dtype)
+    return block
+
+
+def test_qwen3_next_block_gives_the_same_bits(
+    monkeypatch: pytest.MonkeyPatch, fused_router_patch: None
+) -> None:
+    mx.random.seed(3)
+    block = _qwen3_next_block()
     inputs = _inputs(64, mx.bfloat16)
     fused = _block_outputs(block, inputs)
     monkeypatch.setattr(moe_router, "ENABLED", False)
     composed = _block_outputs(block, inputs)
     for a, b in zip(fused, composed, strict=True):
         assert _same_bits(a, b)
+
+
+def test_qwen4_block_gives_the_same_bits(monkeypatch: pytest.MonkeyPatch) -> None:
+    mx.random.seed(4)
+    block = _qwen4_block()
+    inputs = _inputs(64, mx.bfloat16)
+    fused = _block_outputs(block, inputs)
+    monkeypatch.setattr(moe_router, "ENABLED", False)
+    composed = _block_outputs(block, inputs)
+    for a, b in zip(fused, composed, strict=True):
+        assert _same_bits(a, b)
+
+
+def test_blocks_on_a_cpu_stream_run_the_composed_ops(
+    monkeypatch: pytest.MonkeyPatch, fused_router_patch: None
+) -> None:
+    """Both call sites, 256 experts, a forward on a CPU stream: the fused kernel never
+    runs and the outputs are the composed ops' on that stream (float32: MLX's CPU
+    gather_mm takes nothing else)."""
+    mx.random.seed(5)
+    blocks: list[nn.Module] = [_qwen3_next_block(mx.float32), _qwen4_block(mx.float32)]
+    inputs = _inputs(64, mx.float32)[:2]
+    with mx.stream(mx.Device(mx.cpu)):
+        monkeypatch.setattr(moe_router, "ENABLED", False)
+        want = [_block_outputs(block, inputs) for block in blocks]
+        monkeypatch.setattr(moe_router, "ENABLED", True)
+
+        def refuse() -> object:
+            raise AssertionError("the fused kernel ran")
+
+        monkeypatch.setattr(moe_router, "_router_kernel", refuse)
+        got = [_block_outputs(block, inputs) for block in blocks]
+    for got_block, want_block in zip(got, want, strict=True):
+        for a, b in zip(got_block, want_block, strict=True):
+            assert _same_bits(a, b)
 
 
 # ----------------------------------------------------------------- whole models
