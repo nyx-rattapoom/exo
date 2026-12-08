@@ -184,8 +184,10 @@ in parentheses where it differs.
   parts the 2026-12-08 cluster A/B ran out of GPU memory at a 159k-token prompt under the 20 GiB MLX limit. The
   selection is the same; attention sums the same terms in another order. Below the threshold, with an explicit mask
   array and for decode/verify steps (`EXO_QSA_SPARSE`) nothing changes. `EXO_QSA_SPARSE_PREFILL=0` restores the dense
-  path. Gated by `test_qwen4_exp_sliced_prefill.py` (parity with the dense path across chunk and part boundaries, at
-  the threshold edge and on two pipeline stages).
+  path. On the two-node M4 cluster (2026-12-08, against production) Qwen4 prefill was equal at 4k-16k, 4 % slower at
+  32k (in the dense chunks, cause not found), +10 % at 64k, +49 % at 128k and +81 % at 160k (time to first token 20.5 →
+  11.4 min); peak memory, decode and Ornith were unchanged. Gated by `test_qwen4_exp_sliced_prefill.py` (parity with the
+  dense path across chunk and part boundaries, at the threshold edge and on two pipeline stages).
 
 ### Expected test failures
 
