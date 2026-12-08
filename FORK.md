@@ -188,6 +188,20 @@ in parentheses where it differs.
   32k (in the dense chunks, cause not found), +10 % at 64k, +49 % at 128k and +81 % at 160k (time to first token 20.5 →
   11.4 min); peak memory, decode and Ornith were unchanged. Gated by `test_qwen4_exp_sliced_prefill.py` (parity with the
   dense path across chunk and part boundaries, at the threshold edge and on two pipeline stages).
+- **Fused MoE router** (`engines/mlx/moe_router.py`, `patches/fused_moe_router.py`, `models/qwen3/qwen4_exp.py`
+  `SparseMoeBlock`; 2026-12-08; after oMLX `patches/qwen35_moe_router.py`; not upstream) — for rows of up to 8 (decode
+  and MTP verify), one `mx.fast.metal_kernel` launch per row does the top-k, gather and renormalisation that follow the
+  router softmax (mlx-lm's `Qwen3NextSparseMoeBlock`, so Qwen3.6/Ornith and its MTP head, and Qwen4). It keeps the
+  composed ops' experts, order and score bits: MLX 0.32's GPU `argpartition` is its stable merge sort, and the sum runs
+  in the output order in the input dtype; Qwen4 keeps float32 routing. oMLX ties to the higher index and renormalises
+  in float32, so its scores can differ by an ulp. A block with its own `sharding_group` runs mlx-lm's body.
+  `EXO_MOE_FUSED_ROUTER=0` restores the composed ops. On the two-node M4 cluster (2026-12-08, against production;
+  `test_moe_router.py` gates the parity) the drafting rank's step times dropped 1.5-3.2 % on Qwen4's one-row steps
+  (1k-128k) and 0.5-1.1 % on Ornith's two-row steps; tokens per second rose about 1 % at 1k and were unchanged
+  at 32k-128k, as were prefill, peak memory and the outputs. oMLX measured ~51 → ~5 µs per layer on an M3 Ultra; on the
+  M4 pipeline the step is GPU bound. oMLX's MoE gate/up fusion (one `gather_qmm` for gate and up) was measured in the
+  same A/B with no gain (neutral to 1.3 % slower per step than the router alone, Ornith's MLX peak up to 0.14 GiB
+  higher) and is not shipped.
 
 ### Expected test failures
 
