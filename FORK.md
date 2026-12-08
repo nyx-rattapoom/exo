@@ -173,6 +173,21 @@ in parentheses where it differs.
   Same graph, same bits. `EXO_SUBMIT_EVERY` sets the layers per part, `0` turns it off. Not under tensor
   parallelism (a rank would start its GPU before the others reach the all-reduces). strata-mlx measured −2.4–3.0 ms
   per one-token pass on an M4 Max.
+- **Sparse prefill attention for Qwen4** (`models/qwen3/qwen4_exp.py` `Attention._prefill`,
+  `QSAIndexer.select_cells`; 2026-12-07; after strata-mlx `attention.py`; not upstream) — once a prefill chunk's keys
+  (cached plus new) reach `EXO_QSA_SPARSE_PREFILL_FROM` (default 36864, where the two paths cross on an M4; strata-mlx
+  uses 12k on an M4 Max), each query row attends to the keys the indexer
+  selects for it, gathered (its 512 blocks of 4 plus the keys of its own incomplete block: at most 2,051, however long
+  the context), instead of a boolean mask over every key. The dense masked path costs O(context) per row; the gathered
+  one a constant. Rows gather in parts of about `EXO_QSA_SPARSE_PREFILL_BYTES` (256 MiB: the indexer's selection and
+  twice the gathered keys and values, the peak measured on an M4), so the peak is bounded at any length. With 512 MiB
+  parts the 2026-12-08 cluster A/B ran out of GPU memory at a 159k-token prompt under the 20 GiB MLX limit. The
+  selection is the same; attention sums the same terms in another order. Below the threshold, with an explicit mask
+  array and for decode/verify steps (`EXO_QSA_SPARSE`) nothing changes. `EXO_QSA_SPARSE_PREFILL=0` restores the dense
+  path. On the two-node M4 cluster (2026-12-08, against production) Qwen4 prefill was equal at 4k-16k, 4 % slower at
+  32k (in the dense chunks, cause not found), +10 % at 64k, +49 % at 128k and +81 % at 160k (time to first token 20.5 →
+  11.4 min); peak memory, decode and Ornith were unchanged. Gated by `test_qwen4_exp_sliced_prefill.py` (parity with the
+  dense path across chunk and part boundaries, at the threshold edge and on two pipeline stages).
 
 ### Expected test failures
 
