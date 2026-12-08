@@ -72,6 +72,7 @@ FAMILY = ModelFamily(
             fix_pipeline_shard=fix_pipeline_shard,
             # Qwen3.6-35B-A3B: its forward is submitted every few layers
             submit_forward_in_parts=True,
+            fuse_moe_gate_up=True,
         ),
         Architecture(
             model_type="qwen3_vl",
@@ -99,6 +100,7 @@ FAMILY = ModelFamily(
             post_load=_attach_ngram_table,
             batched_generation=False,
             submit_forward_in_parts=True,
+            fuse_moe_gate_up=True,
         ),
     ),
     # mlx-lm has no qwen4_exp: the model is in this folder's qwen4_exp.py

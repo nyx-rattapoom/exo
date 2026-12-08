@@ -100,6 +100,9 @@ class Architecture:
     # is still being built (sharding/submit.py; EXO_SUBMIT_EVERY sets how many, 0 = off).
     # Not under tensor parallelism.
     submit_forward_in_parts: bool = False
+    # Whether the routed experts' gate and up projections are fused into one after loading
+    # (moe_gate_up.py), when EXO_MOE_GATE_UP_FUSION=1 turns the fusion on.
+    fuse_moe_gate_up: bool = False
 
 
 @final

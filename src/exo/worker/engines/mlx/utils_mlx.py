@@ -72,11 +72,14 @@ from exo.shared.types.worker.shards import (
     ShardMetadata,
     TensorShardMetadata,
 )
+from exo.worker.engines.mlx import moe_gate_up
 from exo.worker.engines.mlx.auto_parallel import (
     pipeline_auto_parallel,
     tensor_auto_parallel,
 )
+from exo.worker.engines.mlx.models.qwen3.qwen4_exp import Model as Qwen4ExpModel
 from exo.worker.engines.mlx.mtp.attach import maybe_attach_mtp
+from exo.worker.engines.mlx.mtp.decode import get_runtime
 from exo.worker.engines.mlx.sharding.pipeline import get_inner_model, get_layers
 from exo.worker.engines.mlx.sharding.submit import (
     submit_every,
@@ -297,6 +300,7 @@ def load_mlx_items(
             f"Time taken to shard and load model: {(end_time - start_time):.2f}s"
         )
 
+    maybe_fuse_moe_gate_up(model)
     maybe_submit_forward_in_parts(model, bound_instance.bound_shard)
     mx.clear_cache()
 
@@ -339,6 +343,37 @@ def maybe_submit_forward_in_parts(model: nn.Module, shard: ShardMetadata) -> Non
         f"Forward submitted in parts every {every} layers (after layers {points})"
         if points
         else f"Forward submitted whole (EXO_SUBMIT_EVERY={every})"
+    )
+
+
+def _mtp_heads(model: nn.Module) -> list[nn.Module]:
+    """The MTP heads loaded on this rank: they sit outside the model's module tree."""
+    heads: list[nn.Module] = []
+    runtime = get_runtime(model)
+    if runtime is not None and runtime.head is not None:
+        heads.append(runtime.head)
+    if isinstance(model, Qwen4ExpModel) and model.language_model.mtp is not None:
+        heads.append(model.language_model.mtp.head)
+    return heads
+
+
+def maybe_fuse_moe_gate_up(model: nn.Module) -> None:
+    """Fuse the routed experts' gate and up projections (moe_gate_up.py), of the model and
+    of its MTP heads, for the architectures that opt in. Runs once everything is loaded
+    and split, so the loaders and the sharding still see gate_proj and up_proj. Off unless
+    EXO_MOE_GATE_UP_FUSION=1."""
+    architecture = architecture_for_model(model)
+    if architecture is None or not architecture.fuse_moe_gate_up:
+        return
+    if not moe_gate_up.ENABLED:
+        logger.info(f"MoE gate/up fusion off ({moe_gate_up.GATE_UP_FUSION_ENV})")
+        return
+    start = time.perf_counter()
+    trunk = moe_gate_up.fuse_moe_gate_up(model)
+    heads = sum(moe_gate_up.fuse_moe_gate_up(head) for head in _mtp_heads(model))
+    logger.info(
+        f"MoE gate/up fused in {trunk} layers and {heads} MTP head layers "
+        f"({time.perf_counter() - start:.2f}s)"
     )
 
 
