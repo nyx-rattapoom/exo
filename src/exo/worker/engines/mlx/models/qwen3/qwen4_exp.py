@@ -30,7 +30,9 @@ Local changes against the fork's file:
   combine). Projections keep the checkpoint's names and shapes, so tensor parallelism shards
   them like Qwen3.5's.
 - The Gated DeltaNet, MoE experts and shared expert are upstream mlx-lm's qwen3_5 / qwen3_next
-  modules. The router takes its softmax and top-k in float32, as the reference.
+  modules. The router takes its softmax and top-k in float32, as the reference. At decode
+  the top-k and its renormalisation run in one launch per row (moe_router.py, the same
+  bits; EXO_MOE_FUSED_ROUTER=0 runs the composed ops).
 - Norm gains, the group norms and the indexer pooling are computed in float32 as the
   reference does, then cast back.
 - The n-gram table reader handles 2/4/8-bit affine tables (mlx-community layout,
@@ -86,6 +88,8 @@ from mlx_lm.models.qwen3_5 import GatedDeltaNet as Qwen3_5GatedDeltaNet
 from mlx_lm.models.qwen3_5 import TextModelArgs as Qwen3_5TextModelArgs
 from mlx_lm.models.qwen3_next import Qwen3NextMLP, Qwen3NextRMSNormGated
 from mlx_lm.models.switch_layers import SwitchGLU
+
+from exo.worker.engines.mlx.moe_router import route_top_k
 
 if TYPE_CHECKING:
     from exo.worker.engines.mlx.models.qwen3.qwen4_exp_mtp import MTPTracker
@@ -1704,12 +1708,15 @@ class SparseMoeBlock(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         logits = self.gate(x)
         probs = mx.softmax(logits.astype(mx.float32), axis=-1)
-        k = self.top_k
-        indices = mx.stop_gradient(mx.argpartition(-probs, kth=k - 1, axis=-1)[..., :k])
-        scores = mx.take_along_axis(probs, indices, axis=-1)
-        if self.norm_topk_prob:
-            scores = scores / scores.sum(axis=-1, keepdims=True)
-        scores = scores.astype(logits.dtype)
+        # The top-k of the float32 probabilities, renormalised in float32 and cast: one
+        # launch per row at decode (moe_router.py), the composed ops otherwise
+        indices, scores = route_top_k(
+            probs,
+            self.top_k,
+            order="descending",
+            normalize=self.norm_topk_prob,
+            scores_dtype=logits.dtype,
+        )
         routed = self.switch_mlp(x, indices)
         routed = (routed * scores[..., None]).sum(axis=-2)
         shared = mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
