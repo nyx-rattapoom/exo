@@ -3,9 +3,13 @@
 The released checkpoint (Qwen/Qwen3.8-Flash-Next) has one MTP layer, ``mtp.*``, which the
 mlx-community conversions drop (and qwen4_exp.Model.sanitize skips).
 ``scripts/convert_qwen4_exp_mtp.py`` fetches those tensors, quantizes them like the trunk
-and writes ``~/.exo/mtp/<model dir>/mtp.safetensors``. The head is attached at load when
-that file exists, on the node that runs the model's last pipeline stage (or the whole
-model); ``EXO_QWEN4_EXP_MTP=0`` leaves it off. Without the file nothing changes.
+and writes ``~/.exo/mtp/<model dir>/mtp.safetensors``. Without that file the head comes from
+the checkpoint itself when it has one: an ``mtp.safetensors`` next to its files (MTPLX
+packs, e.g. Youssofal/Qwen4-35B-A3B-MTPLX-*) or ``mtp.*`` tensors in its index (oMLX's oQ
+conversions, e.g. mlx-community/Qwen4-35B-A3B-oQ4e-mtp); gains stored folded (``1 + w``)
+are unfolded (head_gains_folded). The head is attached at load, on the node that runs the
+model's last pipeline stage (or the whole model); ``EXO_QWEN4_EXP_MTP=0`` leaves it off.
+Without a head nothing changes.
 
 The head drafts token t+2 from the trunk's streams at position t (before the final mixer)
 and the embedding of token t+1:
@@ -32,8 +36,9 @@ among those tokens: its output layer then reads only their rows of the lm_head. 
 outside them is never drafted, which costs acceptance, never correctness.
 """
 
+import json
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -52,6 +57,8 @@ from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
     TextArgs,
     TextModel,
     ZeroCenteredRMSNorm,
+    is_folded_norm,
+    unfold_norms,
 )
 
 MTP_ROOT = Path.home() / ".exo" / "mtp"
@@ -61,6 +68,65 @@ DRAFT_VOCAB_FILE = "draft_vocab.npy"
 
 def mtp_weights_path(model_path: Path) -> Path:
     return MTP_ROOT / model_path.name / MTP_WEIGHTS_FILE
+
+
+def head_gains_folded(weights: Mapping[str, mx.array]) -> bool:
+    """Whether the head's zero-centred gains are stored folded to ``1 + w``: their smallest
+    mean is above 2/3. MTPLX's sidecars fold them (smallest mean 1.20, the indexer's
+    k/q layernorms), oMLX's oQ checkpoints keep them as released (smallest 0.20). The
+    trunk's rule (the median, qwen4_exp._has_folded_norms) doesn't carry over to the head's
+    seven gains: as released their median is 0.75."""
+    means = [
+        float(value.astype(mx.float32).mean())
+        for key, value in weights.items()
+        if is_folded_norm(key)
+    ]
+    return bool(means) and min(means) > 2 / 3
+
+
+def _checkpoint_head(model_path: Path) -> tuple[dict[str, mx.array], str] | None:
+    """The ``mtp.*`` tensors of the checkpoint at ``model_path`` (as stored) and where they
+    are: its ``mtp.safetensors`` sidecar, else the files its index lists them in."""
+    sidecar = model_path / MTP_WEIGHTS_FILE
+    if sidecar.is_file():
+        loaded = cast(dict[str, mx.array], mx.load(str(sidecar)))
+        return {k: v for k, v in loaded.items() if k.startswith("mtp.")}, str(sidecar)
+    index_path = model_path / "model.safetensors.index.json"
+    if not index_path.is_file():
+        return None
+    weight_map = cast(
+        dict[str, str],
+        cast(dict[str, object], json.loads(index_path.read_text()))["weight_map"],
+    )
+    by_file: dict[str, list[str]] = {}
+    for key, file_name in weight_map.items():
+        if key.startswith("mtp."):
+            by_file.setdefault(file_name, []).append(key)
+    if not by_file:
+        return None
+    weights: dict[str, mx.array] = {}
+    for file_name, keys in sorted(by_file.items()):
+        # Lazy: only the head's tensors are read from the file
+        loaded = cast(dict[str, mx.array], mx.load(str(model_path / file_name)))
+        weights.update({key: loaded[key] for key in keys})
+    return weights, f"the mtp.* tensors of {model_path}"
+
+
+def head_weights(model_path: Path) -> tuple[dict[str, mx.array], str] | None:
+    """The head's ``mtp.*`` tensors for the model at ``model_path`` and where they came
+    from: the converted head in ~/.exo/mtp/<model dir>/ (as written), else the checkpoint's
+    own (_checkpoint_head) with folded gains unfolded; None without a head."""
+    converted = mtp_weights_path(model_path)
+    if converted.exists():
+        loaded = cast(dict[str, mx.array], mx.load(str(converted)))
+        return {k: v for k, v in loaded.items() if k.startswith("mtp.")}, str(converted)
+    found = _checkpoint_head(model_path)
+    if found is None:
+        return None
+    weights, origin = found
+    if head_gains_folded(weights):
+        return unfold_norms(weights), f"{origin}, folded gains unfolded"
+    return weights, origin
 
 
 class Qwen4ExpMTP(nn.Module):
@@ -106,12 +172,11 @@ class Qwen4ExpMTP(nn.Module):
         return mixed
 
 
-def load_mtp_head(args: TextArgs, path: Path) -> Qwen4ExpMTP:
-    """The head with its converted weights; each linear's bits and group size are read off
-    its packed shapes (the router gates are 8-bit, the rest 4-bit in the mlx-community
-    conversion)."""
+def load_mtp_head(args: TextArgs, raw: Mapping[str, mx.array]) -> Qwen4ExpMTP:
+    """The head with its weights (the ``mtp.*`` tensors of ``raw``); each linear's bits and
+    group size are read off its packed shapes (the router gates are 8-bit, the rest 4-bit in
+    the mlx-community conversion; MTPLX keeps some linears unquantized)."""
     head = Qwen4ExpMTP(args)
-    raw = cast(dict[str, mx.array], mx.load(str(path)))
     weights = {
         k.removeprefix("mtp."): v for k, v in raw.items() if k.startswith("mtp.")
     }
@@ -308,26 +373,27 @@ class MTPTracker:
 
 
 def attach_mtp(model: Model, model_path: Path) -> bool:
-    """Attach the converted head on this rank if it holds the last pipeline stage (or the
-    whole model) and the weights exist. Tensor parallelism is left alone."""
+    """Attach the head (head_weights) on this rank if it holds the last pipeline stage (or
+    the whole model) and there is one. Tensor parallelism is left alone."""
     if os.environ.get("EXO_QWEN4_EXP_MTP", "1").strip().lower() in ("0", "false", "no"):
         return False
-    path = mtp_weights_path(model_path)
-    if not path.exists() or model.model.tensor_group is not None:
+    if model.model.tensor_group is not None or not model.spec_is_last_stage():
         return False
-    if not model.spec_is_last_stage():
+    found = head_weights(model_path)
+    if found is None:
         return False
     from exo.worker.runner.bootstrap import logger
 
+    weights, origin = found
     text = model.language_model
-    head = load_mtp_head(text.args, path)
+    head = load_mtp_head(text.args, weights)
     vocab: tuple[mx.array, nn.Module] | None = None
-    vocab_path = path.with_name(DRAFT_VOCAB_FILE)
+    vocab_path = mtp_weights_path(model_path).with_name(DRAFT_VOCAB_FILE)
     if vocab_path.exists() and not text.args.tie_word_embeddings:
         ids = mx.array(cast(np.ndarray, np.load(vocab_path)).astype(np.int32))
         vocab = (ids, _draft_output_layer(text, ids))
         logger.info(f"MTP head drafts from {int(ids.shape[0])} tokens ({vocab_path})")
     object.__setattr__(text, "mtp", MTPTracker(head, vocab))
     object.__setattr__(text.model, "keep_streams", True)
-    logger.info(f"MTP speculative decoding: head from {path}")
+    logger.info(f"MTP speculative decoding: head from {origin}")
     return True

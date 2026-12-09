@@ -36,15 +36,17 @@ Local changes against the fork's file:
 - Norm gains, the group norms and the indexer pooling are computed in float32 as the
   reference does, then cast back.
 - The n-gram table reader handles 2/4/8-bit affine tables (mlx-community layout,
-  ``ngram_embedding.shards.N``) and unquantised ones (the official layout,
-  ``ngram_embedding.shard_N``). The table is attached after loading
+  ``ngram_embedding.shards.N``; oMLX's oQ conversions add a ``weight_scale`` of 1),
+  unquantised ones (the official layout, ``ngram_embedding.shard_N``) and an MTPLX pack's
+  separate ``ngram-table.safetensors``. The table is attached after loading
   (``Model.attach_ngram_table``) instead of through a model_path config field.
 - The hash multipliers, prime table sizes and offsets are checked against the buffers the
   checkpoint stores.
 - No row cache: the page cache keeps the table warm (a cache in process memory was tried
   and lost: its memory came out of the page cache). With EXO_NGRAM_PACKED=1 the rows are
   read from a row-interleaved copy (scripts/pack_ngram_table.py), one page a row instead
-  of three; EXO_NGRAM_STATS=1 logs the read time of each long chunk.
+  of three; without a valid copy they are read from the checkpoint's files, with a
+  warning. EXO_NGRAM_STATS=1 logs the read time of each long chunk.
 - The checkpoint's MTP head is not part of this model: qwen4_exp_mtp.py loads it, when
   converted, for speculative decoding. Model.spec_* are the hooks it uses: verify steps of
   a few rows that also keep the recurrent states after each row, and their rollback.
@@ -506,6 +508,60 @@ def _to_float32(raw: npt.NDArray[np.generic], dtype: str) -> FloatArray:
     return raw.astype(np.float32)
 
 
+# MTPLX packs (e.g. Youssofal/Qwen4-35B-A3B-MTPLX-*) keep the whole table out of the index,
+# in this file, as one quantised tensor ``ngram.{weight,scales,biases}`` (rows of all heads,
+# in head order, the layout the shards concatenate to)
+_NGRAM_FILE = "ngram-table.safetensors"
+
+
+def _ngram_tensors(model_path: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """The checkpoint's tensors by key (key -> file), with an MTPLX pack's separate n-gram
+    file listed under the key layout of the model's one PLE layer; and, for those keys,
+    the tensor's name inside its file (key -> stored name)."""
+    weight_map = dict(
+        cast(
+            dict[str, str],
+            json.loads((model_path / "model.safetensors.index.json").read_text())[
+                "weight_map"
+            ],
+        )
+    )
+    stored_names: dict[str, str] = {}
+    if (model_path / _NGRAM_FILE).exists() and not any(
+        _SHARD_KEY.match(key) for key in weight_map
+    ):
+        config = cast(
+            dict[str, object], json.loads((model_path / "config.json").read_text())
+        )
+        text = cast(dict[str, object], config.get("text_config", config))
+        layer_ids = cast(list[int], text.get("ple_layer_ids", []))
+        if len(layer_ids) != 1:
+            raise ValueError(
+                f"qwen4_exp: {_NGRAM_FILE} holds one table but the model has "
+                f"{len(layer_ids)} PLE layers"
+            )
+        prefix = (
+            f"language_model.model.layers.{layer_ids[0] - 1}"
+            ".ple.ple_embedding.ngram_embedding"
+        )
+        for name in ("weight", "scales", "biases"):
+            weight_map[f"{prefix}.0.{name}"] = _NGRAM_FILE
+            stored_names[f"{prefix}.0.{name}"] = f"ngram.{name}"
+    return weight_map, stored_names
+
+
+def ngram_table_prefixes(model_path: Path) -> list[str]:
+    """The key prefix of each n-gram table in the checkpoint at ``model_path``."""
+    return sorted(
+        {
+            match["prefix"]
+            for key in _ngram_tensors(model_path)[0]
+            if (match := _SHARD_KEY.match(key)) is not None
+            and not key.startswith("mtp.")
+        }
+    )
+
+
 @dataclass(frozen=True)
 class _TableShard:
     weight: npt.NDArray[np.generic]
@@ -522,11 +578,7 @@ class NGramTable:
 
     def __init__(self, model_path: Path, prefix: str, width: int):
         self.width = width
-        index = cast(
-            dict[str, object],
-            json.loads((model_path / "model.safetensors.index.json").read_text()),
-        )
-        weight_map = cast(dict[str, str], index["weight_map"])
+        weight_map, stored_names = _ngram_tensors(model_path)
         found: dict[int, dict[str, str]] = {}
         for key in weight_map:
             match = _SHARD_KEY.match(key)
@@ -534,10 +586,6 @@ class NGramTable:
                 found.setdefault(int(match["shard"]), {})[match["name"]] = key
         if not found or sorted(found) != list(range(len(found))):
             raise ValueError(f"qwen4_exp: no complete n-gram table under {prefix}")
-        if f"{prefix}.weight_scale" in weight_map:
-            raise ValueError(
-                "qwen4_exp: this n-gram table layout (with a weight_scale) is not supported"
-            )
         headers: dict[str, tuple[int, dict[str, dict[str, object]]]] = {}
 
         def memmap(key: str) -> tuple[npt.NDArray[np.generic], str]:
@@ -550,7 +598,7 @@ class NGramTable:
                     )
                 headers[file_name] = (8 + length, header)
             base, header = headers[file_name]
-            info = header[key]
+            info = header[stored_names.get(key, key)]
             dtype_name = cast(str, info["dtype"])
             if dtype_name == "U32":
                 dtype = np.dtype("<u4")
@@ -590,6 +638,16 @@ class NGramTable:
                 _TableShard(weight, weight_dtype, scales, biases, scale_dtype)
             )
             starts.append(starts[-1] + int(np.size(weight, 0)))
+        if f"{prefix}.weight_scale" in weight_map:
+            # oMLX's oQ conversions store a scalar multiplier for the whole table; only
+            # a scale of exactly 1 (what they write) leaves the rows as they are
+            raw, dtype_name = memmap(f"{prefix}.weight_scale")
+            if dtype_name not in _FLOAT_DTYPES or not np.array_equal(
+                _to_float32(raw, dtype_name), np.ones(np.shape(raw), np.float32)
+            ):
+                raise ValueError(
+                    "qwen4_exp: an n-gram weight_scale other than 1 is not supported"
+                )
         self.starts: IntArray = np.array(starts, dtype=np.int64)
         self.rows = starts[-1]
         first = self.shards[0]
@@ -624,7 +682,8 @@ class NGramTable:
             self._scale_numpy = cast(npt.NDArray[np.generic], first.scales).dtype
             if _env_flag("EXO_NGRAM_PACKED"):
                 self._packed = self._open_packed(packed_table_path(model_path, prefix))
-                self.files = [packed_table_path(model_path, prefix)]
+                if self._packed is not None:
+                    self.files = [packed_table_path(model_path, prefix)]
 
     @property
     def row_bytes(self) -> int:
@@ -632,13 +691,13 @@ class NGramTable:
         scales, then its biases."""
         return 4 * self._words + 2 * self._groups * self._scale_numpy.itemsize
 
-    def _open_packed(self, path: Path) -> npt.NDArray[np.uint8]:
+    def _open_packed(self, path: Path) -> npt.NDArray[np.uint8] | None:
+        """The packed copy at ``path``, or None (with a warning: the rows are then read
+        from the checkpoint's files) when it is missing or doesn't fit these files."""
         meta_path = path.with_suffix(".json")
         if not path.exists() or not meta_path.exists():
-            raise ValueError(
-                f"qwen4_exp: EXO_NGRAM_PACKED is set but {path} is missing "
-                "(scripts/pack_ngram_table.py writes it)"
-            )
+            _warn_unpacked(path, "it is missing")
+            return None
         meta = cast(dict[str, object], json.loads(meta_path.read_text()))
         expected = {
             "rows": self.rows,
@@ -646,14 +705,18 @@ class NGramTable:
             "starts": cast(list[int], self.starts.tolist()),
         }
         if any(meta.get(key) != value for key, value in expected.items()):
-            raise ValueError(f"qwen4_exp: {path} does not match this checkpoint")
+            _warn_unpacked(path, "it does not match this checkpoint")
+            return None
         if meta.get("sources") != _source_fingerprint(self.files):
-            raise ValueError(
-                f"qwen4_exp: {path} was packed from other checkpoint files (changed, "
-                "replaced or re-downloaded since); run scripts/pack_ngram_table.py again"
+            _warn_unpacked(
+                path,
+                "it was packed from other checkpoint files (changed, replaced or "
+                "re-downloaded since)",
             )
+            return None
         if path.stat().st_size != self.rows * self.row_bytes:
-            raise ValueError(f"qwen4_exp: {path} is truncated")
+            _warn_unpacked(path, "it is truncated")
+            return None
         return cast(
             npt.NDArray[np.uint8],
             np.memmap(
@@ -759,6 +822,18 @@ def _env_flag(name: str) -> bool:
 
 
 _PACKED_ROOT = Path.home() / ".exo" / "ngram"
+
+
+def _warn_unpacked(path: Path, why: str) -> None:
+    """EXO_NGRAM_PACKED is set but the packed copy at ``path`` can't be used: the rows
+    are read from the checkpoint's files (correct, a few percent slower prefill)."""
+    from exo.worker.runner.bootstrap import logger
+
+    logger.warning(
+        f"qwen4_exp: EXO_NGRAM_PACKED is set but {path} can't be used ({why}): reading "
+        "the n-gram table from the checkpoint's files; scripts/pack_ngram_table.py "
+        "writes the packed copy"
+    )
 
 
 def packed_table_path(model_path: Path, prefix: str) -> Path:
@@ -1948,6 +2023,34 @@ def _unfuse(
     return out
 
 
+def _has_folded_norms(weights: dict[str, mx.array]) -> bool:
+    """Whether a checkpoint that keeps block_inject_weight apart still stores the
+    zero-centred gains folded to ``1 + w`` (MTPLX packs, e.g. Youssofal's Qwen4, do). The
+    two conventions differ by exactly 1: over Qwen4-35B-A3B's 124 such gains the median
+    gain mean is 1.17 folded (mlx-community) and 0.17 as released, so the median is split
+    at 2/3."""
+    means = [
+        float(value.astype(mx.float32).mean())
+        for key, value in weights.items()
+        if key.endswith(_FOLDED_NORMS) and not key.startswith(_DROPPED_PREFIXES)
+    ]
+    return bool(means) and float(np.median(means)) > 2 / 3
+
+
+def is_folded_norm(key: str) -> bool:
+    """Whether ``key`` is one of the zero-centred gains that conversions may store folded
+    to ``1 + w`` (see _FOLDED_NORMS)."""
+    return key.endswith(_FOLDED_NORMS)
+
+
+def unfold_norms(weights: dict[str, mx.array]) -> dict[str, mx.array]:
+    """Undo the ``1 + w`` folding of the zero-centred gains (exactly, in float32)."""
+    return {
+        key: value.astype(mx.float32) - 1.0 if is_folded_norm(key) else value
+        for key, value in weights.items()
+    }
+
+
 class Model(nn.Module):
     def __init__(self, args: ModelArgs):
         super().__init__()
@@ -2158,8 +2261,9 @@ class Model(nn.Module):
     def attach_ngram_table(
         self, model_path: Path, prewarm: bool = True, table_path: Path | None = None
     ) -> None:
-        """Memory-map the n-gram tables in the checkpoint at ``model_path`` (both the
-        mlx-community and the official key layouts) for this model's PLE layers. With
+        """Memory-map the n-gram tables in the checkpoint at ``model_path`` (the
+        mlx-community and the official key layouts, or an MTPLX pack's separate file) for
+        this model's PLE layers. With
         ``prewarm``, the tables' files are read once in the background so that row
         reads come from the page cache. ``table_path`` (the card's ``ngram_table``), when
         given, is another checkpoint of the same model, e.g. an 8-bit conversion, to read
@@ -2176,16 +2280,7 @@ class Model(nn.Module):
 
             logger.info(f"qwen4_exp: n-gram tables from {table_path} (ngram_table)")
             model_path = table_path
-        index = cast(
-            dict[str, object],
-            json.loads((model_path / "model.safetensors.index.json").read_text()),
-        )
-        prefixes = {
-            match["prefix"]
-            for key in cast(dict[str, str], index["weight_map"])
-            if (match := _SHARD_KEY.match(key)) is not None
-            and not key.startswith("mtp.")
-        }
+        prefixes = ngram_table_prefixes(model_path)
         for layer in self.layers:
             if layer.ple is None:
                 continue
@@ -2208,12 +2303,15 @@ class Model(nn.Module):
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         """Map the official (Hugging Face; fused or per-expert experts) or mlx-community keys
         onto this model, undoing the merged hyper-connection rows and folded norm gains
-        of mlx-lm's converter (see _FOLDED_NORMS). Drops vision, MTP and the n-gram tables (read from the files, see
+        of mlx-lm's converter (see _FOLDED_NORMS), or folded gains alone (MTPLX packs).
+        Drops vision, MTP and the n-gram tables (read from the files, see
         attach_ngram_table) and checks the stored n-gram hash buffers."""
         text_args = self.language_model.args
         n_layers = text_args.num_hidden_layers
         if _is_fused_layout(weights, text_args.hc_lowrank, text_args.hc_count):
             weights = _unfuse(weights, text_args.hc_lowrank, text_args.hc_count)
+        elif _has_folded_norms(weights):
+            weights = unfold_norms(weights)
         out: dict[str, mx.array] = {}
         hash_buffers: dict[tuple[int, str], list[int]] = {}
         per_expert: dict[tuple[str, str], dict[int, mx.array]] = {}

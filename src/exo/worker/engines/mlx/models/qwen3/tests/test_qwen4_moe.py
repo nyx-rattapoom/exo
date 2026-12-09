@@ -43,6 +43,7 @@ from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
 )
 from exo.worker.engines.mlx.models.qwen3.tests.test_qwen4_exp import (
     PLE_PREFIX,
+    TINY,
     _tiny_model,
     _write_table,
 )
@@ -170,16 +171,53 @@ def test_packed_table_gives_the_rows_of_the_table(
         np.testing.assert_array_equal(packed(ids), plain(ids))
 
     out.with_suffix(".json").write_text('{"rows": 1}')
-    with pytest.raises(ValueError, match="does not match"):
-        NGramTable(path, PLE_PREFIX, width)
+    _assert_unpacked(path, width, rows, plain, monkeypatch, "does not match")
 
 
-def test_a_packed_table_of_changed_checkpoint_files_is_refused(
+def _assert_unpacked(
+    path: Path,
+    width: int,
+    rows: int,
+    plain: NGramTable,
+    monkeypatch: pytest.MonkeyPatch,
+    why: str,
+) -> None:
+    """With EXO_NGRAM_PACKED set and no usable packed copy, the table reads the
+    checkpoint's own rows, with one warning naming why."""
+    warnings: list[tuple[Path, str]] = []
+    monkeypatch.setattr(
+        qwen4_exp, "_warn_unpacked", lambda p, reason: warnings.append((p, reason))
+    )
+    table = NGramTable(path, PLE_PREFIX, width)
+    assert table.files == plain.files
+    assert len(warnings) == 1 and why in warnings[0][1], warnings
+    assert warnings[0][0] == packed_table_path(path, PLE_PREFIX)
+    ids = _ids(rows, 7)
+    np.testing.assert_array_equal(table(ids), plain(ids))
+
+
+def test_a_missing_packed_table_reads_the_checkpoints_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A plain download under EXO_NGRAM_PACKED=1 (production's env) loads: the rows come
+    from the checkpoint until scripts/pack_ngram_table.py has written the copy."""
+    path, width, rows = _per_head_table(tmp_path)
+    monkeypatch.setattr(qwen4_exp, "_PACKED_ROOT", tmp_path / "ngram")
+    plain = NGramTable(path, PLE_PREFIX, width)
+    monkeypatch.setenv("EXO_NGRAM_PACKED", "1")
+    _assert_unpacked(path, width, rows, plain, monkeypatch, "missing")
+    write_packed_table(plain, packed_table_path(path, PLE_PREFIX), chunk_rows=1000)
+    out = packed_table_path(path, PLE_PREFIX)
+    out.write_bytes(out.read_bytes()[:-1])
+    _assert_unpacked(path, width, rows, plain, monkeypatch, "truncated")
+
+
+def test_a_packed_table_of_changed_checkpoint_files_is_not_used(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Same rows and shard starts, different bytes (a re-download or a re-conversion):
     only the source files' fingerprint tells the stale copy apart."""
-    path, width, _ = _per_head_table(tmp_path)
+    path, width, rows = _per_head_table(tmp_path)
     monkeypatch.setattr(qwen4_exp, "_PACKED_ROOT", tmp_path / "ngram")
     plain = NGramTable(path, PLE_PREFIX, width)
     out = packed_table_path(path, PLE_PREFIX)
@@ -195,15 +233,15 @@ def test_a_packed_table_of_changed_checkpoint_files_is_refused(
     source = plain.files[0]
     stat = source.stat()
     os.utime(source, (stat.st_atime, stat.st_mtime + 60))
-    with pytest.raises(ValueError, match="packed from other checkpoint files"):
-        NGramTable(path, PLE_PREFIX, width)
+    stale = "packed from other checkpoint files"
+    _assert_unpacked(path, width, rows, plain, monkeypatch, stale)
     os.utime(source, (stat.st_atime, stat.st_mtime))
-    NGramTable(path, PLE_PREFIX, width)  # the same files again: accepted
+    # the same files again: used
+    assert NGramTable(path, PLE_PREFIX, width).files == [out]
 
     del meta["sources"]  # written before the fingerprint existed
     out.with_suffix(".json").write_text(json.dumps(meta))
-    with pytest.raises(ValueError, match="packed from other checkpoint files"):
-        NGramTable(path, PLE_PREFIX, width)
+    _assert_unpacked(path, width, rows, plain, monkeypatch, stale)
 
 
 def test_per_head_shards_must_start_at_the_heads_offsets(tmp_path: Path) -> None:
@@ -267,8 +305,12 @@ def test_sanitize_undoes_the_mlx_lm_conversion(quantized: bool) -> None:
         else:
             assert mx.array_equal(value, flat[name]), name
 
-    # A checkpoint that keeps block_inject_weight is the official layout: left alone
-    official = dict(converted)
+    # A checkpoint that keeps block_inject_weight with zero-centred gains is the official
+    # layout: left alone
+    official = {
+        key: flat[f"language_model.{key}"] if key.endswith(_FOLDED_NORMS) else value
+        for key, value in converted.items()
+    }
     official[down] = official[down][: args.hc_lowrank]
     official[down.replace("input_mix_weight_down", "block_inject_weight")] = mx.zeros(
         (args.hc_count, converted[down].shape[-1])
@@ -277,6 +319,117 @@ def test_sanitize_undoes_the_mlx_lm_conversion(quantized: bool) -> None:
     assert mx.array_equal(
         model.sanitize(official)[f"language_model.{norm}"], official[norm]
     )
+
+
+def test_sanitize_unfolds_the_gains_of_a_layout_that_keeps_block_inject() -> None:
+    """MTPLX packs (Youssofal/Qwen4-35B-A3B-MTPLX-*) keep block_inject_weight apart yet
+    store the zero-centred gains as ``1 + w``: unfolded, or they compute ``2 + w``."""
+    model = _tiny_model()
+    flat = dict(tree_flatten(model.parameters()))
+    folded = {
+        key: 1.0 + value if key.endswith(_FOLDED_NORMS) else value
+        for key, value in flat.items()
+    }
+    assert any(".block_inject_weight." in key for key in folded)
+    assert qwen4_exp._has_folded_norms(folded)
+    assert not qwen4_exp._has_folded_norms(flat)
+    sanitized = model.sanitize(folded)
+    assert set(sanitized) == set(flat)
+    for name, value in sanitized.items():
+        if name.endswith(_FOLDED_NORMS):
+            assert mx.allclose(value, flat[name], rtol=0, atol=1e-6).item(), name
+        else:
+            assert mx.array_equal(value, flat[name]), name
+
+
+def test_a_weight_scale_of_one_is_accepted_and_any_other_refused(
+    tmp_path: Path,
+) -> None:
+    """oMLX's oQ conversions (mlx-community/Qwen4-35B-A3B-oQ4e-mtp) store a scalar
+    ``weight_scale`` of 1 next to the shards."""
+    path, width, rows = _per_head_table(tmp_path)
+    plain = NGramTable(path, PLE_PREFIX, width)
+    ids = _ids(rows, 0)
+    expected = plain(ids)
+    index = json.loads((path / "model.safetensors.index.json").read_text())
+    for scale, accepted in ((1.0, True), (0.5, False)):
+        mx.save_safetensors(
+            str(path / "scale.safetensors"),
+            {f"{PLE_PREFIX}.weight_scale": mx.array([scale], dtype=mx.bfloat16)},
+        )
+        index["weight_map"][f"{PLE_PREFIX}.weight_scale"] = "scale.safetensors"
+        (path / "model.safetensors.index.json").write_text(json.dumps(index))
+        if accepted:
+            np.testing.assert_array_equal(
+                NGramTable(path, PLE_PREFIX, width)(ids), expected
+            )
+        else:
+            with pytest.raises(ValueError, match="weight_scale other than 1"):
+                NGramTable(path, PLE_PREFIX, width)
+
+
+def test_an_mtplx_separate_table_file_reads_the_same_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An MTPLX pack keeps the table out of the index, in ngram-table.safetensors, as one
+    tensor of all heads' rows: found for the model's one PLE layer, read like the
+    per-head shards, packed like them."""
+    model = _tiny_model()
+    ple = model.layers[1].ple
+    assert ple is not None
+    embedding = ple.ple_embedding
+    sizes = [int(s) for s in embedding.hasher.sizes.tolist()]
+    mx.random.seed(11)
+    table = mx.random.normal((sum(sizes), embedding.width))
+    _write_per_head_table(tmp_path / "per_head", table, sizes)
+    # Padded to the hasher's row count, as Youssofal's Qwen4 file is (160003584 rows)
+    padding = mx.zeros((embedding.hasher.rows - sum(sizes), embedding.width))
+    weight, scales, biases = mx.quantize(
+        mx.concatenate([table, padding]).astype(mx.bfloat16), group_size=32, bits=4
+    )
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    mx.save_safetensors(
+        str(pack / "ngram-table.safetensors"),
+        {"ngram.weight": weight, "ngram.scales": scales, "ngram.biases": biases},
+    )
+    trunk = "language_model.model.layers.1.ple.ple_embedding.ngram_heads_offsets"
+    mx.save_safetensors(
+        str(pack / "model-00001-of-00001.safetensors"), {trunk: mx.zeros(1)}
+    )
+    (pack / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {trunk: "model-00001-of-00001.safetensors"}})
+    )
+    (pack / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_moe", "text_config": TINY})
+    )
+    assert qwen4_exp.ngram_table_prefixes(pack) == [PLE_PREFIX]
+    separate = NGramTable(pack, PLE_PREFIX, embedding.width)
+    shards = NGramTable(tmp_path / "per_head", PLE_PREFIX, embedding.width)
+    assert separate.rows == embedding.hasher.rows > shards.rows
+    assert separate.files == [pack / "ngram-table.safetensors"]
+    ids = _ids(shards.rows, 1)
+    ids[2] = sizes[0]  # a head boundary
+    np.testing.assert_array_equal(separate(ids), shards(ids))
+
+    model.attach_ngram_table(pack, prewarm=False)
+    monkeypatch.setattr(qwen4_exp, "_PACKED_ROOT", tmp_path / "ngram")
+    write_packed_table(separate, packed_table_path(pack, PLE_PREFIX), chunk_rows=1000)
+    monkeypatch.setenv("EXO_NGRAM_PACKED", "1")
+    np.testing.assert_array_equal(
+        NGramTable(pack, PLE_PREFIX, embedding.width)(ids), shards(ids)
+    )
+
+    (pack / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen4_moe",
+                "text_config": {**TINY, "ple_layer_ids": [2, 3]},
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="holds one table"):
+        NGramTable(pack, PLE_PREFIX, embedding.width)
 
 
 def _task(

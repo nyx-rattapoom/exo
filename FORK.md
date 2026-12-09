@@ -147,10 +147,21 @@ in parentheses where it differs.
   to `1 + w`): unfixed, the load misses 80 tensors and every q/k/indexer/HC/PLE norm silently computes `2 + w`.
   The MTP head's `observe` embeds through `patch_embed_tokens`'s `__wrapped__` (the vision request's patched
   embedding is stateful). Opt-in n-gram knobs: `EXO_NGRAM_PACKED=1` reads a row-interleaved copy written by
-  `scripts/pack_ngram_table.py` to `~/.exo/ngram/<model>/` (refused if the checkpoint files changed since; proven
-  bit-identical to the checkpoint's rows), `EXO_NGRAM_STATS=1` logs read times. A card's `ngram_table` (2026-12-10)
+  `scripts/pack_ngram_table.py` to `~/.exo/ngram/<model>/` (not used if the checkpoint files changed since; proven
+  bit-identical to the checkpoint's rows; without a usable copy the rows are read from the checkpoint, with a warning,
+  since 2026-12-10), `EXO_NGRAM_STATS=1` logs read times. A card's `ngram_table` (2026-12-10)
   names another repo to read the table from (only its table files are downloaded; the packed copy is then under that
-  repo's dir name): the built-in card reads the 8-bit conversion's (under a quarter of the 4-bit table's error). A row cache and a pipeline
+  repo's dir name): the built-in card reads the 8-bit conversion's (under a quarter of the 4-bit table's error).
+  Third-party packs (fork issue #7; 2026-12-10) load from a plain download: built-in cards (`trust_remote_code = false`,
+  each on its own n-gram table) for oMLX's `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` and the MTPLX packs
+  (`Youssofal/Qwen4-35B-A3B-MTPLX-{Bare-Speed,Optimized-Speed,Optimized-Quality}`). `sanitize` also detects folded gains
+  on their own (MTPLX keeps `block_inject_weight` apart but folds the gains); an n-gram `weight_scale` of 1 (oQ) is
+  accepted; MTPLX's separate `ngram-table.safetensors` is read (and packed). Without a converted head in
+  `~/.exo/mtp/`, the MTP head comes from the checkpoint (an `mtp.safetensors` sidecar or `mtp.*` in the index, folded
+  gains unfolded; `qwen4_exp_mtp.head_weights`). The tokenizer comes from `tokenizer-compat/` when there is one, and for
+  a card without `trust_remote_code` a Python-only tokenizer is written from its `tiktoken.model` with Qwen4's
+  tokenizer-compat chat template (`engines/mlx/tokenizer_files.py`); the vision path passes the card's
+  `trust_remote_code` to the image processor loaders instead of `True`. A row cache and a pipeline
   layer-split override were tried and removed (slower; the 18/22 split runs out of memory at 128k). Measured:
   128k + MTP + vision pass at the default 20/20 split; prefill ~half Ornith's, 128k decode +17 %.
 - **Turn-boundary recurrent-state checkpoints** (`engines/mlx/cache.py`, `generator/generate.py`, `mtp/decode.py`,

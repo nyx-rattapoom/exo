@@ -1,0 +1,43 @@
+model_id = "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"
+n_layers = 40
+hidden_size = 2048
+num_key_value_heads = 2
+supports_tensor = true
+tasks = ["TextGeneration"]
+family = "qwen"
+model_type = "qwen4_moe"
+quantization = "4bit"
+base_model = "Qwen4 35B A3B"
+capabilities = ["text", "thinking", "thinking_toggle", "vision"]
+reasoning_dialect = "post_last_user"
+context_length = 262144
+backends = ["MlxMetal"]
+trust_remote_code = false
+# An MTPLX pack: 4-bit (group 32) routed experts, with the embeddings, LM head,
+# attention, GDN output projections, shared experts, routers and indexers at 8-bit.
+# The zero-centred gains are stored folded (1 + w) while block_inject_weight stays apart;
+# sanitize detects and unfolds them. The repo's tokenizer and processors are Python
+# (auto_map); none of it runs: its tokenizer-compat/ (Qwen's plain tokenizer files) is
+# used. The n-gram table (4-bit, group 32) is the separate ngram-table.safetensors, read
+# from the file. The MTP head is the mtp.safetensors sidecar (gains unfolded), attached on
+# the last stage.
+# memory_size: every tensor but the n-gram table (read from the file while running) and
+# the MTP head (loaded apart), from the safetensors headers at revision 29e856ba.
+[storage_size]
+in_bytes = 37447460609
+[memory_size]
+in_bytes = 24037950456
+
+[vision]
+image_token_id = 248056
+model_type = "qwen4_moe"
+weights_repo = "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"
+
+# Source: https://huggingface.co/Qwen/Qwen4-35B-A3B (generation_config.json)
+[sampling_defaults]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+repetition_penalty = 1.0
+presence_penalty = 0.0

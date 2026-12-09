@@ -1,6 +1,8 @@
 """The image processor loads even when processor_config.json names a class this
 transformers release does not have (mlx-community's Qwen3.8 bf16/8bit/mxfp4/nvfp4/mxfp8
-conversions name "Qwen3VLImageProcessor"); preprocessor_config.json names one it has."""
+conversions name "Qwen3VLImageProcessor"); preprocessor_config.json names one it has.
+For a card without trust_remote_code, a processor the repo provides as Python (auto_map)
+is never imported: transformers' own class named by preprocessor_config.json loads."""
 
 import json
 from pathlib import Path
@@ -43,8 +45,39 @@ def test_falls_back_to_preprocessor_config(tmp_path: Path) -> None:
     (tmp_path / "preprocessor_config.json").write_text(json.dumps(PREPROCESSOR_CONFIG))
     (tmp_path / "processor_config.json").write_text(json.dumps(PROCESSOR_CONFIG))
 
-    processor = _load_auto_image_processor(str(tmp_path))
+    processor = _load_auto_image_processor(str(tmp_path), trust_remote_code=True)
 
     assert type(processor).__name__.startswith("Qwen2VLImageProcessor")
     assert getattr(processor, "patch_size", None) == 16
     assert getattr(processor, "merge_size", None) == 2
+
+
+def test_no_repo_processor_code_without_trust_remote_code(tmp_path: Path) -> None:
+    marker = tmp_path / "IMPORTED"
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    (tmp_path / "image_processing_repo.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('repo code ran')\n"
+        "from transformers import Qwen2VLImageProcessorFast\n"
+        "class RepoImageProcessor(Qwen2VLImageProcessorFast):\n"
+        "    pass\n"
+    )
+    auto_map = {
+        "AutoImageProcessor": "image_processing_repo.RepoImageProcessor",
+        "AutoProcessor": "processing_repo.RepoProcessor",
+    }
+    (tmp_path / "preprocessor_config.json").write_text(
+        json.dumps({**PREPROCESSOR_CONFIG, "auto_map": auto_map})
+    )
+    (tmp_path / "processor_config.json").write_text(
+        json.dumps({"processor_class": "RepoProcessor", "auto_map": auto_map})
+    )
+
+    processor = _load_auto_image_processor(str(tmp_path), trust_remote_code=False)
+
+    assert type(processor).__name__.startswith("Qwen2VLImageProcessor")
+    assert getattr(processor, "patch_size", None) == 16
+    assert not marker.exists()
+    # What the vision path did for every card before: the repo's code ran
+    _load_auto_image_processor(str(tmp_path), trust_remote_code=True)
+    assert marker.exists()

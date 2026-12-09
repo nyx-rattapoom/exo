@@ -3,13 +3,15 @@
 generator/mtp_speculative.py), on the tiny model of test_qwen4_exp.py:
 - a verify step's rollback leaves the recurrent states exactly as without the rejected
   drafts (whatever they were), and decoding goes on as from plain one-token steps;
-- the converted head loads, and attaches only when its file is present;
+- the converted head loads, and attaches only when its file is present; without it the
+  checkpoint's own head (an MTPLX sidecar or oQ's mtp.* tensors) loads, gains unfolded;
 - the head's cache follows the trunk's through chunked prefill;
 - plain decode steps past the indexer's budget keep the head's memory flat;
 - speculative greedy decoding gives the plain greedy tokens whether every draft is kept,
   none is, or some are.
 """
 
+import json
 from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
 from typing import cast
@@ -29,6 +31,7 @@ from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
     QSAKVCache,
     Qwen4MoeModel,
     TextArgs,
+    is_folded_norm,
 )
 from exo.worker.engines.mlx.models.qwen3.qwen4_exp_mtp import (
     MTPTracker,
@@ -212,7 +215,7 @@ def test_the_head_attaches_only_with_its_converted_weights(
     path = qwen4_exp_mtp.mtp_weights_path(model_path)
     path.parent.mkdir(parents=True)
     mx.save_safetensors(str(path), weights)
-    loaded = load_mtp_head(args, path)
+    loaded = load_mtp_head(args, cast(dict[str, mx.array], mx.load(str(path))))
     streams = mx.random.normal((1, 5, args.hidden_size * args.hc_count))
     embeddings = mx.random.normal((1, 5, args.hidden_size))
     assert _same(
@@ -227,6 +230,98 @@ def test_the_head_attaches_only_with_its_converted_weights(
     caches = model.make_cache()
     assert len(caches) == layers + 1 and isinstance(caches[-1], QSAKVCache)
     assert model.spec_ready(caches) and not model.spec_ready(caches[:layers])
+
+
+def _quantized_head_weights(args: TextArgs) -> tuple[Qwen4ExpMTP, dict[str, mx.array]]:
+    """A random head, quantized as MTPLX's sidecars are (8-bit router gates, the rest 4-bit,
+    the fc projections left unquantized), and its "mtp." tensors."""
+    head = _random_head(args)
+    nn.quantize(
+        head,
+        class_predicate=lambda name, module: (
+            False
+            if name.startswith("fc_")
+            else {"group_size": 64, "bits": 8}
+            if name.endswith(("mlp.gate", "shared_expert_gate"))
+            else {"group_size": 32, "bits": 4}
+        )
+        if isinstance(module, nn.Linear) and module.weight.shape[-1] % 32 == 0
+        else False,
+    )
+    return head, {
+        "mtp." + k: v
+        for k, v in cast(list[tuple[str, mx.array]], tree_flatten(head.parameters()))
+    }
+
+
+def test_the_head_comes_from_the_checkpoint_without_a_converted_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MTPLX packs ship the head as an mtp.safetensors sidecar with folded gains (1 + w),
+    oMLX's oQ conversions as mtp.* tensors in the index with the gains as released: both
+    load as the head (gains unfolded where folded). A converted head in ~/.exo/mtp/ comes
+    first, as it always has."""
+    model = _attached_tiny_model(tmp_path / "model")
+    args = model.language_model.args
+    model_path = tmp_path / "Youssofal--tiny"
+    model_path.mkdir()
+    monkeypatch.setattr(qwen4_exp_mtp, "MTP_ROOT", tmp_path / "mtp")
+    head, weights = _quantized_head_weights(args)
+    gains = [k for k in weights if is_folded_norm(k)]
+    assert gains and not qwen4_exp_mtp.head_gains_folded(weights)
+    streams = mx.random.normal((1, 5, args.hidden_size * args.hc_count))
+    embeddings = mx.random.normal((1, 5, args.hidden_size))
+    want = head(streams, embeddings, QSAKVCache())
+
+    def drafts(found: tuple[dict[str, mx.array], str] | None) -> mx.array:
+        assert found is not None
+        return load_mtp_head(args, found[0])(streams, embeddings, QSAKVCache())
+
+    assert qwen4_exp_mtp.head_weights(model_path) is None
+    assert not attach_mtp(model, model_path)
+
+    # MTPLX: the sidecar, gains folded
+    folded = {k: 1.0 + v if k in gains else v for k, v in weights.items()}
+    assert qwen4_exp_mtp.head_gains_folded(folded)
+    mx.save_safetensors(str(model_path / "mtp.safetensors"), folded)
+    found = qwen4_exp_mtp.head_weights(model_path)
+    assert found is not None and "unfolded" in found[1]
+    assert _close(drafts(found), want)
+    assert attach_mtp(model, model_path)
+    assert model.language_model.mtp is not None
+
+    # oQ: mtp.* in the index, beside the trunk's tensors, gains as released
+    (model_path / "mtp.safetensors").unlink()
+    trunk_key = "language_model.model.norm.weight"
+    shards = {
+        "model-00001-of-00002.safetensors": {
+            trunk_key: mx.ones(4),
+            **dict(list(weights.items())[: len(weights) // 2]),
+        },
+        "model-00002-of-00002.safetensors": dict(
+            list(weights.items())[len(weights) // 2 :]
+        ),
+    }
+    weight_map: dict[str, str] = {}
+    for name, tensors in shards.items():
+        mx.save_safetensors(str(model_path / name), tensors)
+        weight_map.update(dict.fromkeys(tensors, name))
+    (model_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map})
+    )
+    found = qwen4_exp_mtp.head_weights(model_path)
+    assert found is not None and "unfolded" not in found[1]
+    assert set(found[0]) == set(weights)
+    assert _same(drafts(found), want)
+
+    # A converted head in ~/.exo/mtp/<model dir>/ comes first, loaded as written
+    converted = qwen4_exp_mtp.mtp_weights_path(model_path)
+    converted.parent.mkdir(parents=True)
+    other = {k: v + 0.5 if k in gains else v for k, v in weights.items()}
+    mx.save_safetensors(str(converted), other)
+    found = qwen4_exp_mtp.head_weights(model_path)
+    assert found is not None and found[1] == str(converted)
+    assert all(_same(found[0][k], other[k]) for k in gains)
 
 
 def _with_head(tmp_path: Path, model_class: type[Model] = Model) -> Model:
