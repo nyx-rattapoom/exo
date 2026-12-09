@@ -293,7 +293,9 @@ async def plan(
             present = await _io(locks, _present, model_dir, files)
         prefix = "" if repo == card.model_id else f"{repo}/"
         check_index = (
-            only is None and not part_plan.ngram_table and not store.is_image_model(card)
+            only is None
+            and not part_plan.ngram_table
+            and not store.is_image_model(card)
         )
         result.append(
             Part(repo, model_dir, manifest, prefix, check_index, owns_manifest)

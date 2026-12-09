@@ -145,9 +145,7 @@ async def test_a_pending_download_of_the_table_repo_is_left_as_it_is(
         store.write_manifest(table_dir, pending)
 
         await node.start_download(MODEL)
-        done = await node.wait_for(
-            MODEL, DownloadCompleted, timeout=15, fail_fast=True
-        )
+        done = await node.wait_for(MODEL, DownloadCompleted, timeout=15, fail_fast=True)
         assert isinstance(done, DownloadCompleted)
         assert node.files_on_disk(TABLE) == _table_wanted(table)
         assert hub.body_bytes(TABLE, "model-00003-of-00003.safetensors") == 0

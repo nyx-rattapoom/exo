@@ -246,7 +246,9 @@ class ModelCard(FrozenModel):
         target = self.weights_model_id()
         if target == self.model_id:
             return self
-        return self.model_copy(update={"model_id": target, "weights_repo": "", "mtp": None})
+        return self.model_copy(
+            update={"model_id": target, "weights_repo": "", "mtp": None}
+        )
 
     @property
     def resident_size(self) -> Memory:
