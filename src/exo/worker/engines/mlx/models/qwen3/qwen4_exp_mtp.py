@@ -251,10 +251,20 @@ class MTPTracker:
         self.recent = (
             self.recent + [(start + i, streams[:, i : i + 1]) for i in kept]
         )[-self.RING :]
+        # The indexer's pooled keys too: the head's attention rebuilds them lazily on
+        # every call and nothing else evaluates them here (only the cache is used), so on
+        # plain decode steps the unevaluated chain would grow a step per token and keep a
+        # whole index_keys buffer alive per completed block (~3.9 MiB a token at 63k
+        # context on Qwen4-35B-A3B), until the GPU runs out of memory
         mx.async_eval(
             *[
                 a
-                for a in (head_cache.keys, head_cache.values, head_cache.index_keys)
+                for a in (
+                    head_cache.keys,
+                    head_cache.values,
+                    head_cache.index_keys,
+                    head_cache.pooled,
+                )
                 if a is not None
             ]
         )
