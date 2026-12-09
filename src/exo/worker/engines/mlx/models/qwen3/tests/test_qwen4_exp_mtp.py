@@ -5,6 +5,7 @@ generator/mtp_speculative.py), on the tiny model of test_qwen4_exp.py:
   drafts (whatever they were), and decoding goes on as from plain one-token steps;
 - the converted head loads, and attaches only when its file is present;
 - the head's cache follows the trunk's through chunked prefill;
+- plain decode steps past the indexer's budget keep the head's memory flat;
 - speculative greedy decoding gives the plain greedy tokens whether every draft is kept,
   none is, or some are.
 """
@@ -281,6 +282,36 @@ def test_the_heads_cache_follows_chunked_prefill(tmp_path: Path) -> None:
     assert isinstance(head_cache, QSAKVCache) and head_cache.offset == 61
     assert head_cache.keys is not None and want.keys is not None
     assert _close(head_cache.keys[..., :61, :], want.keys[..., :61, :])
+
+
+def test_plain_decode_steps_keep_the_heads_memory_flat(tmp_path: Path) -> None:
+    """Plain decode steps (a request with an image or asking for logprobs, which the
+    speculative loop refuses) keep the head's cache in step through observe. Past the
+    indexer's budget the head's attention rebuilds its pooled keys lazily on each of them,
+    and nothing but observe evaluates them: left unevaluated, their chain kept one whole
+    index_keys buffer alive per completed block, until the GPU ran out of memory."""
+    model = _with_head(tmp_path)
+    tokens = [int(t) for t in np.random.default_rng(10).integers(0, 240, size=240)]
+    cache = model.make_cache()
+    # 40 tokens: more complete blocks than the indexer keeps (block_topk 4), and room
+    # in the caches' first 256-position allocation for every step below
+    mx.eval(model(mx.array([tokens[:40]]), cache))
+    head_cache = cache[-1]
+    assert isinstance(head_cache, QSAKVCache)
+
+    def decode(steps: Sequence[int]) -> None:
+        for token in steps:
+            mx.eval(model(mx.array([[token]]), cache))
+        mx.synchronize()
+
+    decode(tokens[40:48])
+    before = mx.get_active_memory()
+    decode(tokens[48:240])  # 192 steps, 48 completed blocks
+    grown = mx.get_active_memory() - before
+    assert head_cache.offset == 239 and head_cache.pooled is not None
+    assert head_cache.index_keys is not None
+    # The pooled keys gain 48 blocks of 64 bytes; one leaked buffer is 16 KiB
+    assert grown < head_cache.index_keys.nbytes, grown
 
 
 class _Detokenizer:
