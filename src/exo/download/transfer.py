@@ -198,6 +198,7 @@ class Part:
     manifest: Manifest
     key_prefix: str = ""
     check_index: bool = True
+    owns_manifest: bool = True
 
 
 @dataclass(frozen=True)
@@ -241,15 +242,12 @@ async def plan(
         repo, only = part_plan.repo, part_plan.only
         with _disk_errors(repo):
             existing = await _io(locks, _existing_manifest, repo)
-        # A dir with only another card's n-gram table has the commit but not the
-        # files a whole download wants; a whole one has the table too
-        reuse_files = existing is not None and (
-            part_plan.ngram_table or not existing[1].ngram_table_only
-        )
-        table_only = part_plan.ngram_table and (
-            existing is None or existing[1].ngram_table_only
-        )
-        if existing is not None and reuse_files:
+        # A table part never rewrites a whole download's manifest (finished or not):
+        # it fetches only the table's files beside it. A whole download doesn't reuse
+        # a table-only manifest's files.
+        whole_there = existing is not None and not existing[1].ngram_table_only
+        beside_whole = part_plan.ngram_table and whole_there
+        if existing is not None and part_plan.ngram_table != whole_there:
             commit, files = existing[1].commit, existing[1].files
         else:
             commit = (
@@ -269,7 +267,10 @@ async def plan(
         if unsafe := next((f.path for f in files if not is_safe_path(f.path)), None):
             raise PermanentError(f"{repo} lists a file exo won't write: {unsafe!r}.")
         manifest = Manifest(
-            repo=str(repo), commit=commit, files=files, ngram_table_only=table_only
+            repo=str(repo),
+            commit=commit,
+            files=files,
+            ngram_table_only=part_plan.ngram_table,
         )
         with _disk_errors(repo):
             async with locks.space:
@@ -278,16 +279,25 @@ async def plan(
                 )
                 model_dir = root / repo.normalize()
                 progress.needed[model_dir] = needed
-            if existing is not None and existing[0] != model_dir:
+            owns_manifest = not (
+                beside_whole and existing is not None and existing[0] == model_dir
+            )
+            if existing is not None and existing[0] != model_dir and not beside_whole:
                 # the old dir ran out of room: its partial files are of no more use
                 await _io(locks, store.drop_partials, existing[0])
             current = await _io(locks, store.read_manifest, model_dir)
-            if current is None or (current.commit, current.files) != (commit, files):
+            if owns_manifest and (
+                current is None or (current.commit, current.files) != (commit, files)
+            ):
                 await _io(locks, store.write_manifest, model_dir, manifest)
             present = await _io(locks, _present, model_dir, files)
         prefix = "" if repo == card.model_id else f"{repo}/"
-        check_index = only is None and not table_only and not store.is_image_model(card)
-        result.append(Part(repo, model_dir, manifest, prefix, check_index))
+        check_index = (
+            only is None and not part_plan.ngram_table and not store.is_image_model(card)
+        )
+        result.append(
+            Part(repo, model_dir, manifest, prefix, check_index, owns_manifest)
+        )
         for file, downloaded in zip(files, present, strict=True):
             progress.files[prefix + file.path] = FileProgress(
                 size=file.size, downloaded=downloaded
@@ -364,6 +374,8 @@ async def download(
                 # small files first: the index is checked before the weights arrive
                 for file in sorted(part.manifest.files, key=lambda f: f.size):
                     group.start_soon(one, part, file)
+            if not part.owns_manifest:
+                return
             with _disk_errors(part.repo):
                 await _io(
                     locks,

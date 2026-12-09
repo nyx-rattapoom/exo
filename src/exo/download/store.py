@@ -164,9 +164,14 @@ def is_complete(
     """
     manifest = read_manifest(model_dir)
     if manifest is not None:
+        if ngram_table:
+            table = ngram_table_listed(model_dir, manifest)
+            return table is not None and all(
+                file_size(model_dir / f.path) == f.size for f in table
+            )
         return (
             manifest.complete
-            and (ngram_table or not manifest.ngram_table_only)
+            and not manifest.ngram_table_only
             and all(file_size(model_dir / f.path) == f.size for f in manifest.files)
         )
     try:
@@ -215,6 +220,22 @@ def ngram_table_files(index: object) -> list[str] | None:
         }
     )
     return files or None
+
+
+def ngram_table_listed(model_dir: Path, manifest: Manifest) -> list[RepoFile] | None:
+    """The files of ``manifest`` holding the dir's n-gram table (named by the dir's
+    index), with the index and ``config.json``; None when the index isn't here or
+    names a table file the manifest doesn't list."""
+    try:
+        index = cast(object, json.loads((model_dir / INDEX).read_text()))
+    except (FileNotFoundError, ValueError):
+        return None
+    table = ngram_table_files(index)
+    listed = {f.path for f in manifest.files}
+    if table is None or any(name not in listed for name in table):
+        return None
+    wanted = {*table, INDEX, "config.json"}
+    return [f for f in manifest.files if f.path in wanted]
 
 
 def _legacy_ngram_table_complete(model_dir: Path) -> bool:
@@ -282,6 +303,22 @@ def find_complete(model_id: ModelId, card: ModelCard | None = None) -> Path | No
     if table is not None and find_ngram_table(table) is None:
         return None
     return found
+
+
+def ngram_table_bytes(repo: ModelId) -> tuple[int, int] | None:
+    """Bytes of the n-gram table of ``repo`` on disk and in all, from the first dir
+    whose manifest says which files hold it; None when none does."""
+    for model_dir in candidates(repo):
+        manifest = read_manifest(model_dir)
+        if manifest is None:
+            continue
+        files = ngram_table_listed(model_dir, manifest)
+        if files is None and manifest.ngram_table_only:
+            files = manifest.files
+        if files is not None:
+            present = sum(present_bytes(model_dir, f) for f in files)
+            return present, sum(f.size for f in files)
+    return None
 
 
 def find_ngram_table(repo: ModelId) -> Path | None:

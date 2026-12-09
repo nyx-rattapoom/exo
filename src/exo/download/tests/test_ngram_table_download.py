@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 
 from exo.download import store
+from exo.download.hub import RepoFile
+from exo.download.store import Manifest
 from exo.download.tests.fake_hub import (
     FakeHub,
     FakeRepo,
@@ -16,7 +18,12 @@ from exo.download.tests.fake_hub import (
 )
 from exo.download.tests.harness import DownloadNode, card_for, expected_files
 from exo.shared.types.common import ModelId
-from exo.shared.types.worker.downloads import DownloadCompleted, DownloadFailed
+from exo.shared.types.memory import Memory
+from exo.shared.types.worker.downloads import (
+    DownloadCompleted,
+    DownloadFailed,
+    DownloadPending,
+)
 
 MODEL = "fake-org/tiny-4bit"
 TABLE = "fake-org/tiny-8bit"
@@ -106,3 +113,78 @@ async def test_a_repo_without_an_ngram_table_fails_the_download(
         await node.start_download(MODEL)
         await node.wait_for(MODEL, DownloadFailed, timeout=15)
         assert "no n-gram table" in node.failures(MODEL)[0].error_message
+
+
+def _table_wanted(table: FakeRepo) -> dict[str, bytes]:
+    wanted = (*TABLE_FILES, "model.safetensors.index.json", "config.json")
+    return {p: c for p, c in expected_files(table).items() if p in wanted}
+
+
+async def test_a_pending_download_of_the_table_repo_is_left_as_it_is(
+    hub: FakeHub, tmp_path: Path
+) -> None:
+    model = hub.add_repo(FakeRepo(MODEL, model_repo_files(MODEL)))
+    table = hub.add_repo(FakeRepo(TABLE, _table_repo_files()))
+    card = card_for(model).model_copy(update={"ngram_table": TABLE})
+    async with DownloadNode(hub, tmp_path, [card, card_for(table)]) as node:
+        # a download of the whole table repo, started and stopped before any file
+        pending = Manifest(
+            repo=TABLE,
+            commit=table.main.sha,
+            files=[
+                RepoFile(
+                    path=path,
+                    size=blob.size,
+                    sha256=blob.sha256 if blob.lfs else None,
+                    git_sha1=blob.git_sha1,
+                )
+                for path, blob in sorted(table.main.files.items())
+            ],
+        )
+        table_dir = node.models_dir / ModelId(TABLE).normalize()
+        store.write_manifest(table_dir, pending)
+
+        await node.start_download(MODEL)
+        done = await node.wait_for(
+            MODEL, DownloadCompleted, timeout=15, fail_fast=True
+        )
+        assert isinstance(done, DownloadCompleted)
+        assert node.files_on_disk(TABLE) == _table_wanted(table)
+        assert hub.body_bytes(TABLE, "model-00003-of-00003.safetensors") == 0
+        assert store.read_manifest(table_dir) == pending
+        assert store.find_ngram_table(ModelId(TABLE)) == table_dir
+        assert store.find_complete(ModelId(MODEL), card) is not None
+        on_disk = [*node.files_on_disk(MODEL).values(), *_table_wanted(table).values()]
+        assert done.total.in_bytes == sum(len(c) for c in on_disk)
+
+        await node.start_download(TABLE)
+        await node.wait_for(TABLE, DownloadCompleted, timeout=15, fail_fast=True)
+        assert node.files_on_disk(TABLE) == expected_files(table)
+        assert store.find_complete(ModelId(TABLE)) is not None
+
+
+async def test_a_model_missing_its_table_reports_the_table_as_still_to_download(
+    hub: FakeHub, tmp_path: Path
+) -> None:
+    model = hub.add_repo(FakeRepo(MODEL, model_repo_files(MODEL)))
+    table = hub.add_repo(FakeRepo(TABLE, _table_repo_files()))
+    plain = card_for(model)
+    table_bytes = sum(len(c) for c in _table_wanted(table).values())
+    card = plain.model_copy(
+        update={
+            "ngram_table": TABLE,
+            "storage_size": Memory.from_bytes(
+                plain.storage_size.in_bytes + table_bytes
+            ),
+        }
+    )
+    async with DownloadNode(hub, tmp_path, [plain]) as node:
+        await node.start_download(MODEL)
+        await node.wait_for(MODEL, DownloadCompleted, timeout=15, fail_fast=True)
+    async with DownloadNode(hub, tmp_path, [card]) as node:
+        status = await node.wait_for(MODEL, DownloadPending, timeout=15)
+        assert isinstance(status, DownloadPending)
+        model_bytes = sum(len(c) for c in node.files_on_disk(MODEL).values())
+        assert status.downloaded.in_bytes == model_bytes
+        assert status.total == card.storage_size
+        assert status.downloaded.in_bytes < status.total.in_bytes

@@ -403,16 +403,14 @@ class DownloadCoordinator:
         )
 
     def _completed(self, model: _Model, directory: Path) -> DownloadCompleted:
+        card = model.shard.model_card.weights_card()
         manifest = store.read_manifest(directory)
-        total = (
-            Memory.from_bytes(manifest.total)
-            if manifest is not None
-            else model.shard.model_card.storage_size
-        )
+        total = manifest.total if manifest is not None else card.storage_size.in_bytes
+        _, total = _with_ngram_table(card, total, total)
         return DownloadCompleted(
             node_id=self.node_id,
             shard_metadata=model.shard,
-            total=total,
+            total=Memory.from_bytes(total),
             model_directory=str(directory),
             read_only=store.is_read_only(directory),
         )
@@ -437,6 +435,7 @@ class DownloadCoordinator:
                 )
             else:
                 downloaded = min(store.legacy_present_bytes(directory), total)
+        downloaded, total = _with_ngram_table(card, downloaded, total)
         return DownloadPending(
             node_id=self.node_id,
             shard_metadata=model.shard,
@@ -536,3 +535,15 @@ class DownloadCoordinator:
 
 def _eta_ms(remaining: int, speed: float) -> int:
     return int(remaining / speed * 1000) if speed > 0 and remaining > 0 else 0
+
+
+def _with_ngram_table(card: ModelCard, downloaded: int, total: int) -> tuple[int, int]:
+    """Bytes downloaded and in all with the n-gram table the card reads from another
+    repo; while no dir says which files hold it, the card's storage_size is the total."""
+    table = card.ngram_table_repo()
+    if table is None:
+        return downloaded, total
+    found = store.ngram_table_bytes(table)
+    if found is None:
+        return downloaded, max(total, card.storage_size.in_bytes)
+    return downloaded + found[0], total + found[1]
