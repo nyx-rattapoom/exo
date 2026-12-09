@@ -188,3 +188,32 @@ async def test_a_model_missing_its_table_reports_the_table_as_still_to_download(
         assert status.downloaded.in_bytes == model_bytes
         assert status.total == card.storage_size
         assert status.downloaded.in_bytes < status.total.in_bytes
+
+
+async def test_a_table_left_after_deleting_the_model_is_counted_once(
+    hub: FakeHub, tmp_path: Path
+) -> None:
+    model = hub.add_repo(FakeRepo(MODEL, model_repo_files(MODEL)))
+    table = hub.add_repo(FakeRepo(TABLE, _table_repo_files()))
+    plain = card_for(model)
+    table_bytes = sum(len(c) for c in _table_wanted(table).values())
+    card = plain.model_copy(
+        update={
+            "ngram_table": TABLE,
+            "storage_size": Memory.from_bytes(
+                plain.storage_size.in_bytes + table_bytes
+            ),
+        }
+    )
+    async with DownloadNode(hub, tmp_path, [card]) as node:
+        await node.start_download(MODEL)
+        await node.wait_for(MODEL, DownloadCompleted, timeout=15, fail_fast=True)
+        await node.delete(MODEL)
+        await node.wait_for(MODEL, DownloadPending, timeout=15)
+        assert node.files_on_disk(MODEL) == {}
+        assert node.files_on_disk(TABLE) == _table_wanted(table)
+    async with DownloadNode(hub, tmp_path, [card]) as node:
+        status = await node.wait_for(MODEL, DownloadPending, timeout=15)
+        assert isinstance(status, DownloadPending)
+        assert status.total == card.storage_size
+        assert status.downloaded.in_bytes == table_bytes

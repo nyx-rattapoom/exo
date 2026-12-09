@@ -405,8 +405,8 @@ class DownloadCoordinator:
     def _completed(self, model: _Model, directory: Path) -> DownloadCompleted:
         card = model.shard.model_card.weights_card()
         manifest = store.read_manifest(directory)
-        total = manifest.total if manifest is not None else card.storage_size.in_bytes
-        _, total = _with_ngram_table(card, total, total)
+        own = manifest.total if manifest is not None else None
+        _, total = _with_ngram_table(card, own or 0, own)
         return DownloadCompleted(
             node_id=self.node_id,
             shard_metadata=model.shard,
@@ -425,17 +425,17 @@ class DownloadCoordinator:
             (d for d in store.candidates(card.model_id) if not store.is_read_only(d)),
             None,
         )
-        downloaded, total = 0, card.storage_size.in_bytes
+        downloaded, own = 0, None
         if directory is not None:
             manifest = store.read_manifest(directory)
             if manifest is not None:
-                total = manifest.total
+                own = manifest.total
                 downloaded = sum(
                     store.present_bytes(directory, f) for f in manifest.files
                 )
             else:
-                downloaded = min(store.legacy_present_bytes(directory), total)
-        downloaded, total = _with_ngram_table(card, downloaded, total)
+                downloaded = store.legacy_present_bytes(directory)
+        downloaded, total = _with_ngram_table(card, downloaded, own)
         return DownloadPending(
             node_id=self.node_id,
             shard_metadata=model.shard,
@@ -537,13 +537,21 @@ def _eta_ms(remaining: int, speed: float) -> int:
     return int(remaining / speed * 1000) if speed > 0 and remaining > 0 else 0
 
 
-def _with_ngram_table(card: ModelCard, downloaded: int, total: int) -> tuple[int, int]:
-    """Bytes downloaded and in all with the n-gram table the card reads from another
-    repo; while no dir says which files hold it, the card's storage_size is the total."""
+def _with_ngram_table(
+    card: ModelCard, downloaded: int, own_total: int | None
+) -> tuple[int, int]:
+    """Bytes downloaded and in all, with the n-gram table the card reads from another
+    repo. ``own_total`` is the model's own bytes from its manifest; without one, or
+    while no dir says which files hold the table, the card's storage_size (which counts
+    the table) is the total."""
+    storage = card.storage_size.in_bytes
     table = card.ngram_table_repo()
+    found = store.ngram_table_bytes(table) if table is not None else None
+    if own_total is None:
+        present = found[0] if found is not None else 0
+        return min(downloaded + present, storage), storage
     if table is None:
-        return downloaded, total
-    found = store.ngram_table_bytes(table)
+        return downloaded, own_total
     if found is None:
-        return downloaded, max(total, card.storage_size.in_bytes)
-    return downloaded + found[0], total + found[1]
+        return downloaded, max(own_total, storage)
+    return downloaded + found[0], own_total + found[1]
