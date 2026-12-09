@@ -148,7 +148,9 @@ in parentheses where it differs.
   The MTP head's `observe` embeds through `patch_embed_tokens`'s `__wrapped__` (the vision request's patched
   embedding is stateful). Opt-in n-gram knobs: `EXO_NGRAM_PACKED=1` reads a row-interleaved copy written by
   `scripts/pack_ngram_table.py` to `~/.exo/ngram/<model>/` (refused if the checkpoint files changed since; proven
-  bit-identical to the checkpoint's rows), `EXO_NGRAM_STATS=1` logs read times. A row cache and a pipeline
+  bit-identical to the checkpoint's rows), `EXO_NGRAM_STATS=1` logs read times. A card's `ngram_table` (2026-12-10)
+  names another repo to read the table from (only its table files are downloaded; the packed copy is then under that
+  repo's dir name): the built-in card reads the 8-bit conversion's (under a quarter of the 4-bit table's error). A row cache and a pipeline
   layer-split override were tried and removed (slower; the 18/22 split runs out of memory at 128k). Measured:
   128k + MTP + vision pass at the default 20/20 split; prefill ~half Ornith's, 128k decode +17 %.
 - **Turn-boundary recurrent-state checkpoints** (`engines/mlx/cache.py`, `generator/generate.py`, `mtp/decode.py`,
@@ -210,10 +212,9 @@ in parentheses where it differs.
 
 ### Expected test failures
 
-`test_wire_schema.py` (2 tests) and `test_app_state_fixture.py` fail on this branch: our `ModelCard`
-carries `mtp` and `weightsRepo`, which upstream's wire-schema snapshot and app-state fixture do not have.
-`WIRE_VERSION` is deliberately not bumped: upstream's `build_id` gate (exo + mlx + mlx-lm versions)
-already keeps our nodes from joining an upstream cluster, and both of our nodes run the same build.
+`test_app_state_fixture.py` fails on this branch: our `ModelCard` carries `mtp`, `weightsRepo` and
+`ngramTable`, which upstream's app-state fixture does not have. The wire-schema snapshot does carry them
+(`WIRE_VERSION` 8).
 `test_event_ordering.py` can time out under full-suite load; it passes on its own.
 
 ## Upstream PRs merged before they land on `main`

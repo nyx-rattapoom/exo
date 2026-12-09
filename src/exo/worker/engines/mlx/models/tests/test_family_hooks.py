@@ -9,8 +9,11 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
+from exo.shared.models.model_cards import ModelCard, ModelTask
 from exo.shared.tests.conftest import get_pipeline_shard_metadata
+from exo.shared.types.backends import Backend
 from exo.shared.types.common import ModelId
+from exo.shared.types.memory import Memory
 from exo.shared.types.text_generation import (
     InputMessage,
     InputMessageContent,
@@ -27,6 +30,18 @@ class _Model(nn.Module):
     pass
 
 
+def _card() -> ModelCard:
+    return ModelCard(
+        model_id=ModelId("fake-org/hooked"),
+        storage_size=Memory.from_bytes(1),
+        n_layers=1,
+        hidden_size=1,
+        supports_tensor=False,
+        tasks=[ModelTask.TextGeneration],
+        backends=[Backend.MlxMetal],
+    )
+
+
 def _registered(
     architecture: Architecture | None,
 ) -> Callable[[nn.Module], Architecture | None]:
@@ -39,18 +54,19 @@ def _registered(
 def test_post_load_runs_with_the_checkpoint_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls: list[tuple[nn.Module, Path]] = []
+    calls: list[tuple[nn.Module, Path, ModelCard]] = []
 
-    def post_load(model: nn.Module, model_path: Path) -> None:
-        calls.append((model, model_path))
+    def post_load(model: nn.Module, model_path: Path, card: ModelCard) -> None:
+        calls.append((model, model_path, card))
 
     architecture = Architecture(
         model_type="hooked", model_class=_Model, post_load=post_load
     )
     monkeypatch.setattr(utils_mlx, "architecture_for_model", _registered(architecture))
     model = _Model()
-    utils_mlx.run_post_load(model, Path("/models/hooked"))
-    assert calls == [(model, Path("/models/hooked"))]
+    card = _card()
+    utils_mlx.run_post_load(model, Path("/models/hooked"), card)
+    assert calls == [(model, Path("/models/hooked"), card)]
 
 
 @pytest.mark.parametrize("registered", [True, False])
@@ -61,7 +77,7 @@ def test_post_load_is_a_no_op_without_the_hook(
         Architecture(model_type="plain", model_class=_Model) if registered else None
     )
     monkeypatch.setattr(utils_mlx, "architecture_for_model", _registered(architecture))
-    utils_mlx.run_post_load(_Model(), Path("/models/plain"))
+    utils_mlx.run_post_load(_Model(), Path("/models/plain"), _card())
 
 
 class _LayeredModel(nn.Module):

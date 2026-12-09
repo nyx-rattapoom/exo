@@ -13,10 +13,12 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import re
 import shutil
 import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
+from typing import cast
 
 from loguru import logger
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -34,6 +36,10 @@ from exo.utils.pydantic_ext import FrozenModel
 MANIFEST = ".exo-download.json"
 PARTIAL_SUFFIX = ".partial"
 SKIPPED = ("original/*", "metal/*")
+INDEX = "model.safetensors.index.json"
+# The tensors of a hashed n-gram table (Qwen4's PLE layers) in a checkpoint's index; the MTP
+# head's own are not read from another repo
+_NGRAM_TABLE_KEY = re.compile(r"^(?!mtp\.).*\.ple\.ple_embedding\.ngram_embedding\.")
 
 
 class Manifest(FrozenModel):
@@ -41,6 +47,9 @@ class Manifest(FrozenModel):
     commit: str
     files: list[RepoFile]
     complete: bool = False
+    # Only the files holding the repo's n-gram table (a card's ``ngram_table``), not the
+    # whole model: such a dir is not a complete copy of the model
+    ngram_table_only: bool = False
 
     @property
     def total(self) -> int:
@@ -136,7 +145,12 @@ def file_size(path: Path) -> int | None:
         return None
 
 
-def is_complete(model_dir: Path, *, vision_repo_id: ModelId | None = None) -> bool:
+def is_complete(
+    model_dir: Path,
+    *,
+    vision_repo_id: ModelId | None = None,
+    ngram_table: bool = False,
+) -> bool:
     """Whether every file exo downloads for this model is here and was verified.
 
     With a manifest: it says so, and every listed file has its listed size (files
@@ -144,13 +158,25 @@ def is_complete(model_dir: Path, *, vision_repo_id: ModelId | None = None) -> bo
     copied by hand, read-only dirs) older exo's local rule applies: a safetensors
     index and every weight file it names; for a separate vision weights repo, which
     older exo fetched without an index, ``config.json`` and its ``*.safetensors``.
+
+    With ``ngram_table``, only the n-gram table of the repo is wanted (a card's
+    ``ngram_table``): a dir holding just those files counts, which it doesn't otherwise.
     """
     manifest = read_manifest(model_dir)
     if manifest is not None:
-        return manifest.complete and all(
-            file_size(model_dir / f.path) == f.size for f in manifest.files
+        if ngram_table:
+            table = ngram_table_listed(model_dir, manifest)
+            return table is not None and all(
+                file_size(model_dir / f.path) == f.size for f in table
+            )
+        return (
+            manifest.complete
+            and not manifest.ngram_table_only
+            and all(file_size(model_dir / f.path) == f.size for f in manifest.files)
         )
     try:
+        if ngram_table:
+            return _legacy_ngram_table_complete(model_dir)
         if _legacy_complete(model_dir):
             return True
         return vision_repo_id is not None and _legacy_vision_complete(
@@ -176,6 +202,49 @@ def _legacy_complete(model_dir: Path) -> bool:
             if not (index_file.parent / str(name)).is_file():  # pyright: ignore[reportUnknownArgumentType]
                 return False
     return True
+
+
+def ngram_table_files(index: object) -> list[str] | None:
+    """The files a checkpoint's ``model.safetensors.index.json`` (parsed) puts the
+    n-gram table's tensors in, or None when it names none."""
+    if not isinstance(index, dict):
+        return None
+    weight_map = cast(dict[object, object], index).get("weight_map")
+    if not isinstance(weight_map, dict):
+        return None
+    files = sorted(
+        {
+            str(name)
+            for key, name in cast(dict[object, object], weight_map).items()
+            if _NGRAM_TABLE_KEY.match(str(key))
+        }
+    )
+    return files or None
+
+
+def ngram_table_listed(model_dir: Path, manifest: Manifest) -> list[RepoFile] | None:
+    """The files of ``manifest`` holding the dir's n-gram table (named by the dir's
+    index), with the index and ``config.json``; None when the index isn't here or
+    names a table file the manifest doesn't list."""
+    try:
+        index = cast(object, json.loads((model_dir / INDEX).read_text()))
+    except (FileNotFoundError, ValueError):
+        return None
+    table = ngram_table_files(index)
+    listed = {f.path for f in manifest.files}
+    if table is None or any(name not in listed for name in table):
+        return None
+    wanted = {*table, INDEX, "config.json"}
+    return [f for f in manifest.files if f.path in wanted]
+
+
+def _legacy_ngram_table_complete(model_dir: Path) -> bool:
+    try:
+        index = cast(object, json.loads((model_dir / INDEX).read_text()))
+    except (FileNotFoundError, ValueError):
+        return False
+    files = ngram_table_files(index)
+    return files is not None and all((model_dir / f).is_file() for f in files)
 
 
 def _legacy_vision_complete(model_dir: Path, repo: ModelId) -> bool:
@@ -220,7 +289,8 @@ def _old_file_list(repo: ModelId) -> list[tuple[str, int | None]] | None:
 
 
 def find_complete(model_id: ModelId, card: ModelCard | None = None) -> Path | None:
-    """The dir holding a complete copy of the model (and of its vision weights repo)."""
+    """The dir holding a complete copy of the model (and of its vision weights repo,
+    and of the n-gram table its card reads from another repo)."""
     found = next((d for d in candidates(model_id) if is_complete(d)), None)
     if found is None:
         return None
@@ -229,7 +299,32 @@ def find_complete(model_id: ModelId, card: ModelCard | None = None) -> Path | No
         is_complete(d, vision_repo_id=sibling) for d in candidates(sibling)
     ):
         return None
+    table = card.ngram_table_repo() if card is not None else None
+    if table is not None and find_ngram_table(table) is None:
+        return None
     return found
+
+
+def ngram_table_bytes(repo: ModelId) -> tuple[int, int] | None:
+    """Bytes of the n-gram table of ``repo`` on disk and in all, from the first dir
+    whose manifest says which files hold it; None when none does."""
+    for model_dir in candidates(repo):
+        manifest = read_manifest(model_dir)
+        if manifest is None:
+            continue
+        files = ngram_table_listed(model_dir, manifest)
+        if files is None and manifest.ngram_table_only:
+            files = manifest.files
+        if files is not None:
+            present = sum(present_bytes(model_dir, f) for f in files)
+            return present, sum(f.size for f in files)
+    return None
+
+
+def find_ngram_table(repo: ModelId) -> Path | None:
+    """The dir holding the n-gram table of ``repo`` (all of the repo, or only the
+    files that hold the table)."""
+    return next((d for d in candidates(repo) if is_complete(d, ngram_table=True)), None)
 
 
 def vision_repo(card: ModelCard | None) -> ModelId | None:

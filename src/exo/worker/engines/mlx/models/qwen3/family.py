@@ -8,6 +8,8 @@ from mlx_lm.models.qwen3_moe import Model as Qwen3MoeModel
 from mlx_lm.models.qwen3_next import Model as Qwen3NextModel
 from mlx_lm.models.qwen3_vl import Model as Qwen3VLModel
 
+from exo.download.download_utils import build_ngram_table_path
+from exo.shared.models.model_cards import ModelCard
 from exo.worker.engines.mlx.models.family import (
     Architecture,
     ModelClasses,
@@ -31,9 +33,14 @@ from exo.worker.engines.mlx.models.qwen3.sharding import (
 from exo.worker.engines.mlx.models.qwen3.spec import SPEC
 
 
-def _attach_ngram_table(model: nn.Module, model_path: Path) -> None:
+def _attach_ngram_table(model: nn.Module, model_path: Path, card: ModelCard) -> None:
     assert isinstance(model, Qwen4ExpModel)
-    model.attach_ngram_table(model_path)
+    # The card's ngram_table: the table of another conversion of the model (e.g. 8-bit)
+    table_repo = card.ngram_table_repo()
+    model.attach_ngram_table(
+        model_path,
+        table_path=None if table_repo is None else build_ngram_table_path(table_repo),
+    )
     # The MTP head for speculative decoding, when it has been converted (qwen4_exp_mtp.py)
     attach_mtp(model, model_path)
 
