@@ -32,6 +32,13 @@ def build_model_path(model_id: ModelId) -> Path:
     return found if found is not None else store.default_dir() / model_id.normalize()
 
 
+def build_ngram_table_path(repo: ModelId) -> Path:
+    """The dir holding the n-gram table of ``repo`` (a card's ``ngram_table``): a whole
+    copy of the repo or only the files with the table, else where it would go."""
+    found = store.find_ngram_table(repo)
+    return found if found is not None else store.default_dir() / repo.normalize()
+
+
 async def resolve_model_dir(model_id: ModelId) -> Path:
     """The model's dir (a complete copy, else the default one), created if needed."""
     target = await to_thread.run_sync(build_model_path, model_id)

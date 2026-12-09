@@ -220,6 +220,16 @@ class ModelCard(FrozenModel):
     weights_repo: str = ""
     # Native MTP speculative decoding for this card only; None = plain decode.
     mtp: MtpCardConfig | None = None
+    # A Hugging Face repo id to read the hashed n-gram table from (Qwen4) instead of the
+    # model's own checkpoint, e.g. an 8-bit conversion of the same model. Only the files
+    # holding the table are downloaded. Empty = the model's own table.
+    ngram_table: str = ""
+
+    def ngram_table_repo(self) -> ModelId | None:
+        """The repo the n-gram table is read from, when it isn't the model's own."""
+        if not self.ngram_table or self.ngram_table == self.weights_model_id():
+            return None
+        return ModelId(self.ngram_table)
 
     def weights_model_id(self) -> ModelId:
         """The id whose files this card loads (``weights_repo`` alias or ``model_id``)."""

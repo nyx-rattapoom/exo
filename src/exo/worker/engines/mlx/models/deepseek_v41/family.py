@@ -2,6 +2,7 @@ from pathlib import Path
 
 import mlx.nn as nn
 
+from exo.shared.models.model_cards import ModelCard
 from exo.worker.engines.mlx.models.deepseek_v41 import prompt
 from exo.worker.engines.mlx.models.deepseek_v41.model import Model, ModelArgs
 from exo.worker.engines.mlx.models.deepseek_v41.parser import parse_deepseek_v41
@@ -19,7 +20,7 @@ from exo.worker.engines.mlx.models.family import (
 )
 
 
-def _load_engram(model: nn.Module, model_path: Path) -> None:
+def _load_engram(model: nn.Module, model_path: Path, _card: ModelCard) -> None:
     assert isinstance(model, Model)
     model.load_engram(model_path)
 

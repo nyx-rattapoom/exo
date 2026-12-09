@@ -11,6 +11,7 @@ from typing import Any, Literal, final
 import mlx.nn as nn
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
+from exo.shared.models.model_cards import ModelCard
 from exo.shared.types.common import ModelId
 from exo.shared.types.text_generation import TextGenerationTaskParams
 from exo.shared.types.worker.runner_response import GenerationResponse, ToolCallResponse
@@ -89,9 +90,10 @@ class Architecture:
     pipeline_layer_count: Literal["num_layers", "num_hidden_layers"] | None = None
     output_parser: OutputParser | None = None
     # Called once the model is loaded (and sharded, on more than one node), with the
-    # checkpoint folder: for models that need more than their weights to run, e.g. a table
-    # built from the tokenizer, or weights read from the checkpoint files at run time.
-    post_load: Callable[[nn.Module, Path], None] | None = None
+    # checkpoint folder and the model card: for models that need more than their weights
+    # to run, e.g. a table built from the tokenizer, or weights read from the checkpoint
+    # files at run time.
+    post_load: Callable[[nn.Module, Path, ModelCard], None] | None = None
     # PromptEncoder.exact_think_tags for a model rendered through its Jinja chat template:
     # its template's think tags are exactly the model's format (e.g. a bare `</think>`
     # that closes thinking when it is off), so exo leaves an unmatched `</think>` as it is.

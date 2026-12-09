@@ -2155,12 +2155,27 @@ class Model(nn.Module):
         self.language_model.model(inputs, typed)
         return None
 
-    def attach_ngram_table(self, model_path: Path, prewarm: bool = True) -> None:
+    def attach_ngram_table(
+        self, model_path: Path, prewarm: bool = True, table_path: Path | None = None
+    ) -> None:
         """Memory-map the n-gram tables in the checkpoint at ``model_path`` (both the
         mlx-community and the official key layouts) for this model's PLE layers. With
         ``prewarm``, the tables' files are read once in the background so that row
-        reads come from the page cache."""
+        reads come from the page cache. ``table_path`` (the card's ``ngram_table``), when
+        given, is another checkpoint of the same model, e.g. an 8-bit conversion, to read
+        the tables from instead (its index and the files holding its tables); its packed
+        copy is ~/.exo/ngram/<that directory's name>/."""
         text_args = self.language_model.args
+        if table_path is not None:
+            if not (table_path / "model.safetensors.index.json").is_file():
+                raise ValueError(
+                    f"qwen4_exp: the card's ngram_table is not downloaded: {table_path} "
+                    "has no model.safetensors.index.json"
+                )
+            from exo.worker.runner.bootstrap import logger
+
+            logger.info(f"qwen4_exp: n-gram tables from {table_path} (ngram_table)")
+            model_path = table_path
         index = cast(
             dict[str, object],
             json.loads((model_path / "model.safetensors.index.json").read_text()),

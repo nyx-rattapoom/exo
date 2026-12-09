@@ -2618,9 +2618,22 @@
             }
           ]
         },
+        "mtp": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MtpCardConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "n_layers": {
           "exclusiveMinimum": 0,
           "type": "integer"
+        },
+        "ngram_table": {
+          "type": "string"
         },
         "num_key_value_heads": {
           "anyOf": [
@@ -2676,6 +2689,9 @@
               "type": "null"
             }
           ]
+        },
+        "weights_repo": {
+          "type": "string"
         }
       },
       "required": [
@@ -2698,6 +2714,28 @@
         "ImageToImage"
       ],
       "type": "string"
+    },
+    "MtpCardConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "draft_tokens": {
+          "exclusiveMinimum": 0,
+          "type": "integer"
+        },
+        "head_file": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object",
+      "x-extra": "forbid",
+      "x-strict": true
     },
     "Multiaddr": {
       "properties": {
@@ -5277,8 +5315,8 @@
   "code": {
     "exo.api.types.api:ImageEditsTaskParams.normalize_size": "9b6db2dee07d",
     "exo.api.types.api:ImageGenerationTaskParams.normalize_size": "9b6db2dee07d",
-    "exo.shared.models.model_cards:ModelCard._autodetect_vision": "759d25385472",
-    "exo.shared.models.model_cards:ModelCard._fill_vision_weights_repo": "68dd5228e75e",
+    "exo.shared.models.model_cards:ModelCard._autodetect_vision": "09d505f4ab34",
+    "exo.shared.models.model_cards:ModelCard._fill_vision_weights_repo": "cb1efcc4a3c8",
     "exo.shared.models.model_cards:ModelCard._validate_backends": "87c07e18f7f7",
     "exo.shared.models.model_cards:ModelCard._validate_tasks": "fc33c3b44d5f",
     "exo.shared.types.common:Host.check_port": "4db15c33a779",

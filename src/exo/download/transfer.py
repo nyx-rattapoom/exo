@@ -26,7 +26,7 @@ from contextlib import aclosing, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Protocol, final
+from typing import Protocol, cast, final
 
 import anyio
 from anyio import to_thread
@@ -190,7 +190,8 @@ class Progress:
 
 @dataclass(frozen=True)
 class Part:
-    """One repo's share of a download (a model, or its separate vision weights)."""
+    """One repo's share of a download (a model, its separate vision weights, or the
+    n-gram table its card reads from another repo)."""
 
     repo: ModelId
     model_dir: Path
@@ -199,10 +200,23 @@ class Part:
     check_index: bool = True
 
 
-def parts_of(card: ModelCard) -> list[tuple[ModelId, tuple[str, ...] | None]]:
-    parts: list[tuple[ModelId, tuple[str, ...] | None]] = [(card.model_id, None)]
+@dataclass(frozen=True)
+class PartPlan:
+    """Which files of a repo a download wants: all (``only`` None), those matching
+    ``only``, or with ``ngram_table`` those holding its n-gram table (read from its
+    index) with the index and ``config.json``."""
+
+    repo: ModelId
+    only: tuple[str, ...] | None = None
+    ngram_table: bool = False
+
+
+def parts_of(card: ModelCard) -> list[PartPlan]:
+    parts = [PartPlan(card.model_id)]
     if (vision := store.vision_repo(card)) is not None:
-        parts.append((vision, ("*.safetensors", "config.json")))
+        parts.append(PartPlan(vision, only=("*.safetensors", "config.json")))
+    if (table := card.ngram_table_repo()) is not None:
+        parts.append(PartPlan(table, ngram_table=True))
     return parts
 
 
@@ -223,23 +237,40 @@ async def plan(
     """
     progress.reset()
     result: list[Part] = []
-    for repo, only in parts_of(card):
+    for part_plan in parts_of(card):
+        repo, only = part_plan.repo, part_plan.only
         with _disk_errors(repo):
             existing = await _io(locks, _existing_manifest, repo)
-        if existing is not None:
+        # A dir with only another card's n-gram table has the commit but not the
+        # files a whole download wants; a whole one has the table too
+        reuse_files = existing is not None and (
+            part_plan.ngram_table or not existing[1].ngram_table_only
+        )
+        table_only = part_plan.ngram_table and (
+            existing is None or existing[1].ngram_table_only
+        )
+        if existing is not None and reuse_files:
             commit, files = existing[1].commit, existing[1].files
         else:
-            commit = await hub.resolve_commit(repo)
+            commit = (
+                existing[1].commit
+                if existing is not None
+                else await hub.resolve_commit(repo)
+            )
             files = store.wanted_files(
                 await hub.list_files(repo, commit),
                 image_model=store.is_image_model(card),
                 only=only,
             )
+            if part_plan.ngram_table:
+                files = await _ngram_table_files(hub, repo, commit, files)
             if not files:
                 raise PermanentError(f"{repo} has no files to download.")
         if unsafe := next((f.path for f in files if not is_safe_path(f.path)), None):
             raise PermanentError(f"{repo} lists a file exo won't write: {unsafe!r}.")
-        manifest = Manifest(repo=str(repo), commit=commit, files=files)
+        manifest = Manifest(
+            repo=str(repo), commit=commit, files=files, ngram_table_only=table_only
+        )
         with _disk_errors(repo):
             async with locks.space:
                 root, needed = await _io(
@@ -255,7 +286,7 @@ async def plan(
                 await _io(locks, store.write_manifest, model_dir, manifest)
             present = await _io(locks, _present, model_dir, files)
         prefix = "" if repo == card.model_id else f"{repo}/"
-        check_index = only is None and not store.is_image_model(card)
+        check_index = only is None and not table_only and not store.is_image_model(card)
         result.append(Part(repo, model_dir, manifest, prefix, check_index))
         for file, downloaded in zip(files, present, strict=True):
             progress.files[prefix + file.path] = FileProgress(
@@ -263,6 +294,34 @@ async def plan(
             )
     progress.model_dir = result[0].model_dir
     return result
+
+
+async def _ngram_table_files(
+    hub: Hub, repo: ModelId, commit: str, files: list[RepoFile]
+) -> list[RepoFile]:
+    """The files of ``repo`` that hold its n-gram table, worked out from its index,
+    with the index and ``config.json``."""
+    if not any(f.path == store.INDEX for f in files):
+        raise PermanentError(
+            f"{repo} has no {store.INDEX} to find its n-gram table in."
+        )
+    async with hub.open(repo, commit, store.INDEX) as response:
+        body = b"".join([chunk async for chunk in chunks(response, 1 << 20)])
+    try:
+        index = cast(object, json.loads(body))
+    except ValueError as error:
+        raise TransientError(f"{repo}'s {store.INDEX} is unreadable") from error
+    table = store.ngram_table_files(index)
+    if table is None:
+        raise PermanentError(f"{repo} has no n-gram table in its {store.INDEX}.")
+    listed = {f.path for f in files}
+    if missing := next((name for name in table if name not in listed), None):
+        raise PermanentError(
+            f"{repo} is incomplete on Hugging Face: {missing} is in its index "
+            "but not in the repo."
+        )
+    wanted = {*table, store.INDEX, "config.json"}
+    return [f for f in files if f.path in wanted]
 
 
 def _existing_manifest(repo: ModelId) -> tuple[Path, Manifest] | None:

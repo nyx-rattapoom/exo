@@ -17,7 +17,11 @@ from transformers.utils.chat_template_utils import (
     _compile_jinja_template,
 )
 
+from exo.download import store
+from exo.shared.models.model_cards import ModelCard, ModelTask
+from exo.shared.types.backends import Backend
 from exo.shared.types.common import ModelId
+from exo.shared.types.memory import Memory
 from exo.shared.types.text_generation import (
     InputMessage,
     InputMessageContent,
@@ -26,6 +30,7 @@ from exo.shared.types.text_generation import (
 )
 from exo.worker.engines.mlx.models import registry
 from exo.worker.engines.mlx.models.qwen3 import qwen4_exp, reasoning
+from exo.worker.engines.mlx.models.qwen3.family import _attach_ngram_table
 from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
     _FOLDED_NORMS,
     ModelArgs,
@@ -359,3 +364,99 @@ def test_qwen4_template_renders_every_effort(
     tokenizer = Qwen4Tokenizer()
     prompt = apply_chat_template(tokenizer, _task(QWEN4, effort, thinking))  # pyright: ignore[reportArgumentType]
     assert f"Reasoning effort is set to {line}." in prompt
+
+
+EIGHT_BIT = "fake-org/Qwen4-tiny-8bit"
+
+
+def _card(ngram_table: str = "") -> ModelCard:
+    return ModelCard(
+        model_id=ModelId("fake-org/Qwen4-tiny-4bit"),
+        storage_size=Memory.from_bytes(1),
+        n_layers=2,
+        hidden_size=32,
+        supports_tensor=False,
+        tasks=[ModelTask.TextGeneration],
+        backends=[Backend.MlxMetal],
+        ngram_table=ngram_table,
+    )
+
+
+def test_the_cards_ngram_table_reads_the_tables_of_another_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A card's ``ngram_table``: the model's own 4-bit per-head table is replaced by an
+    8-bit one (mlx-community's 8-bit conversion's layout) from that repo's models dir;
+    without it, the model's own table is read."""
+    models = tmp_path / "models"
+    monkeypatch.setattr(store, "writable_dirs", lambda: (models,))
+    monkeypatch.setattr(store, "read_only_dirs", lambda: ())
+    monkeypatch.setattr(store, "default_dir", lambda: models)
+    model = _tiny_model()
+    ple = model.layers[1].ple
+    assert ple is not None
+    embedding = ple.ple_embedding
+    sizes = [int(s) for s in embedding.hasher.sizes.tolist()]
+    mx.random.seed(11)
+    table = mx.random.normal((embedding.hasher.rows, embedding.width)) * 0.5
+    own = tmp_path / "model"
+    _write_per_head_table(own, table[: sum(sizes)], sizes)
+    tensors: dict[str, mx.array] = {}
+    for index, rows in enumerate(mx.split(table, 2, axis=0)):
+        # in groups of the tiny model's width (32)
+        weight, scales, biases = mx.quantize(
+            rows.astype(mx.bfloat16), group_size=32, bits=8
+        )
+        tensors[f"{PLE_PREFIX}.shards.{index}.weight"] = weight
+        tensors[f"{PLE_PREFIX}.shards.{index}.scales"] = scales
+        tensors[f"{PLE_PREFIX}.shards.{index}.biases"] = biases
+    # Only the file holding the table, as a download of the card's ngram_table leaves it
+    eight = models / ModelId(EIGHT_BIT).normalize()
+    eight.mkdir(parents=True)
+    mx.save_safetensors(str(eight / "table8.safetensors"), tensors)
+    weight_map = dict.fromkeys(tensors, "table8.safetensors")
+    weight_map["language_model.model.layers.0.mlp.gate.weight"] = "trunk.safetensors"
+    (eight / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": weight_map})
+    )
+
+    _attach_ngram_table(model, own, _card())
+    four_bit = embedding.table
+    assert four_bit is not None and four_bit.bits == 4
+    assert four_bit.files == [own / "table.safetensors"]
+
+    _attach_ngram_table(model, own, _card(EIGHT_BIT))
+    eight_bit = embedding.table
+    assert eight_bit is not None and eight_bit.bits == 8
+    assert eight_bit.files == [eight / "table8.safetensors"]
+    # Its packed copy is that checkpoint's, never the model's own
+    assert packed_table_path(eight, PLE_PREFIX) != packed_table_path(own, PLE_PREFIX)
+    ids = _ids(sum(sizes), 5)
+    expected = np.array(table.astype(mx.float32))[ids]
+    error_8 = np.abs(eight_bit(ids) - expected).max()
+    error_4 = np.abs(four_bit(ids) - expected).max()
+    assert error_8 < error_4 / 4
+
+
+def test_a_missing_ngram_table_stops_the_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never the model's own table in its place: the load fails, naming the setting."""
+    models = tmp_path / "models"
+    monkeypatch.setattr(store, "writable_dirs", lambda: (models,))
+    monkeypatch.setattr(store, "read_only_dirs", lambda: ())
+    monkeypatch.setattr(store, "default_dir", lambda: models)
+    model = _tiny_model()
+    ple = model.layers[1].ple
+    assert ple is not None
+    embedding = ple.ple_embedding
+    sizes = [int(s) for s in embedding.hasher.sizes.tolist()]
+    own = tmp_path / "model"
+    _write_per_head_table(own, mx.zeros((sum(sizes), embedding.width)), sizes)
+    with pytest.raises(ValueError, match="ngram_table is not downloaded"):
+        _attach_ngram_table(model, own, _card(EIGHT_BIT))
+    # A table of other rows (another model's) is refused too
+    other = models / ModelId(EIGHT_BIT).normalize()
+    _write_per_head_table(other, mx.zeros((sum(sizes), embedding.width)), sizes[::-1])
+    with pytest.raises(ValueError, match="shards start at"):
+        _attach_ngram_table(model, own, _card(EIGHT_BIT))
