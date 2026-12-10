@@ -214,6 +214,7 @@ from exo.shared.types.chunks import (
     PrefillProgressChunk,
     TokenChunk,
     ToolCallChunk,
+    ToolCallDeltaChunk,
 )
 from exo.shared.types.commands import (
     AddCustomModelCard,
@@ -1175,16 +1176,33 @@ class API:
     ) -> AsyncGenerator[
         TokenChunk | ErrorChunk | ToolCallChunk | PrefillProgressChunk, None
     ]:
-        """Yield a request's chunks until it completes.
+        """Yield a request's chunks until it completes, without the parts of tool calls
+        sent while they are written (ToolCallChunk has them whole).
 
         This is the internal low-level stream used by all API adapters.
         """
+        async with contextlib.aclosing(self._text_chunk_stream(stream)) as chunks:
+            async for chunk in chunks:
+                if not isinstance(chunk, ToolCallDeltaChunk):
+                    yield chunk
+
+    async def _text_chunk_stream(
+        self, stream: ServeStream
+    ) -> AsyncGenerator[
+        TokenChunk
+        | ErrorChunk
+        | ToolCallChunk
+        | ToolCallDeltaChunk
+        | PrefillProgressChunk,
+        None,
+    ]:
+        """Yield a request's chunks until it completes."""
         async with contextlib.aclosing(stream.chunks()) as chunks:
             async for chunk in chunks:
                 if isinstance(chunk, ImageChunk):
                     continue
                 yield chunk
-                if isinstance(chunk, PrefillProgressChunk):
+                if isinstance(chunk, (PrefillProgressChunk, ToolCallDeltaChunk)):
                     continue
                 if chunk.finish_reason is not None:
                     break
@@ -1287,7 +1305,7 @@ class API:
                 with_sse_keepalive(
                     generate_chat_stream(
                         stream.command_id,
-                        self._token_chunk_stream(stream),
+                        self._text_chunk_stream(stream),
                         include_usage=payload.stream_options is not None
                         and payload.stream_options.include_usage,
                     ),

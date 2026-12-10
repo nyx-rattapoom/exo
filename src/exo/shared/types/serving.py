@@ -17,6 +17,7 @@ from exo.shared.types.chunks import (
     PrefillProgressChunk,
     TokenChunk,
     ToolCallChunk,
+    ToolCallDeltaChunk,
 )
 from exo.shared.types.common import NodeId
 from exo.shared.types.tasks import GenerationTask
@@ -61,6 +62,7 @@ ServeFrame = Annotated[
     | TokenChunk
     | ImageChunk
     | ToolCallChunk
+    | ToolCallDeltaChunk
     | ErrorChunk
     | PrefillProgressChunk,
     ByTag(),

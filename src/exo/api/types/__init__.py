@@ -16,6 +16,7 @@ from .api import ChatCompletionMessageImageUrl as ChatCompletionMessageImageUrl
 from .api import ChatCompletionMessageText as ChatCompletionMessageText
 from .api import ChatCompletionRequest as ChatCompletionRequest
 from .api import ChatCompletionResponse as ChatCompletionResponse
+from .api import ChatCompletionToolCallsDelta as ChatCompletionToolCallsDelta
 from .api import CompletionTokensDetails as CompletionTokensDetails
 from .api import CreateInstanceParams as CreateInstanceParams
 from .api import CreateInstanceResponse as CreateInstanceResponse
@@ -57,6 +58,8 @@ from .api import StartDownloadParams as StartDownloadParams
 from .api import StartDownloadResponse as StartDownloadResponse
 from .api import StreamingChoiceResponse as StreamingChoiceResponse
 from .api import ToolCall as ToolCall
+from .api import ToolCallDelta as ToolCallDelta
+from .api import ToolCallFunctionDelta as ToolCallFunctionDelta
 from .api import ToolCallItem as ToolCallItem
 from .api import TopLogprobItem as TopLogprobItem
 from .api import TraceCategoryStats as TraceCategoryStats

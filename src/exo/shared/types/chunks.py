@@ -46,6 +46,16 @@ class ToolCallChunk(BaseChunk):
     stats: GenerationStats | None = None
 
 
+class ToolCallDeltaChunk(BaseChunk):
+    """Part of a tool call while the model writes it (see ToolCallDeltaResponse); the
+    ToolCallChunk that ends the reply carries the whole call."""
+
+    index: int
+    id: str
+    name: str | None = None
+    arguments: str = ""
+
+
 class ImageChunk(BaseChunk):
     data: str
     chunk_index: int
@@ -75,6 +85,8 @@ class PrefillProgressChunk(BaseChunk):
 
 
 StatusChunk = PrefillProgressChunk
-GenerationChunk = TokenChunk | ImageChunk | ToolCallChunk | ErrorChunk
+GenerationChunk = (
+    TokenChunk | ImageChunk | ToolCallChunk | ToolCallDeltaChunk | ErrorChunk
+)
 # Validated by tag (see ByTag): every token of a reply is one
 Chunk = Annotated[StatusChunk | GenerationChunk, ByTag()]

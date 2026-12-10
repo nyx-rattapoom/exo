@@ -14,6 +14,7 @@ from exo.api.types import (
     ChatCompletionMessageText,
     ChatCompletionRequest,
     ChatCompletionResponse,
+    ChatCompletionToolCallsDelta,
     ErrorInfo,
     ErrorResponse,
     FinishReason,
@@ -21,15 +22,20 @@ from exo.api.types import (
     LogprobsContentItem,
     StreamingChoiceResponse,
     ToolCall,
+    ToolCallDelta,
+    ToolCallFunctionDelta,
+    ToolCallItem,
     Usage,
 )
 from exo.download.download_utils import create_http_session
+from exo.shared.logging import logger
 from exo.shared.request_errors import generation_error_code
 from exo.shared.types.chunks import (
     ErrorChunk,
     PrefillProgressChunk,
     TokenChunk,
     ToolCallChunk,
+    ToolCallDeltaChunk,
 )
 from exo.shared.types.common import CommandId
 from exo.shared.types.text_generation import (
@@ -234,10 +240,75 @@ def usage_chunk(command_id: CommandId, model: str, usage: Usage) -> str:
     return f"data: {response.model_dump_json(exclude_none=True)}\n\n"
 
 
+def _tool_call_delta_response(
+    command_id: CommandId,
+    model: str,
+    tool_calls: list[ToolCallDelta],
+    finish_reason: FinishReason | None = None,
+    usage: Usage | None = None,
+) -> ChatCompletionResponse:
+    return ChatCompletionResponse(
+        id=command_id,
+        created=int(time.time()),
+        model=model,
+        choices=[
+            StreamingChoiceResponse(
+                index=0,
+                delta=ChatCompletionToolCallsDelta(tool_calls=tool_calls),
+                finish_reason=finish_reason,
+            )
+        ],
+        usage=usage,
+    )
+
+
+def _rest_of_tool_calls(
+    tool_calls: list[ToolCallItem], streamed: dict[str, tuple[int, str]]
+) -> list[ToolCallDelta]:
+    """What the client doesn't have yet of a reply's tool calls: the rest of the
+    arguments of those that streamed while they were written, and the others whole."""
+    deltas: list[ToolCallDelta] = []
+    for i, tool in enumerate(tool_calls):
+        if tool.id not in streamed:
+            deltas.append(
+                ToolCallDelta(
+                    index=i,
+                    id=tool.id,
+                    type="function",
+                    function=ToolCallFunctionDelta(
+                        name=tool.name, arguments=tool.arguments
+                    ),
+                )
+            )
+            continue
+        index, sent = streamed[tool.id]
+        if not tool.arguments.startswith(sent):
+            # Can't take back what was sent: the client is left with arguments that
+            # don't parse, which is better than a call with the wrong ones
+            logger.warning(
+                f"streamed arguments of tool call {tool.id} are not the start of its "
+                f"parsed arguments: sent {sent!r}, parsed {tool.arguments!r}"
+            )
+            continue
+        rest = tool.arguments[len(sent) :]
+        if rest:
+            deltas.append(
+                ToolCallDelta(
+                    index=index, function=ToolCallFunctionDelta(arguments=rest)
+                )
+            )
+    return deltas
+
+
 async def generate_chat_stream(
     command_id: CommandId,
     chunk_stream: AsyncGenerator[
-        PrefillProgressChunk | ErrorChunk | ToolCallChunk | TokenChunk, None
+        PrefillProgressChunk
+        | ErrorChunk
+        | ToolCallChunk
+        | ToolCallDeltaChunk
+        | TokenChunk,
+        None,
     ],
     include_usage: bool = False,
 ) -> AsyncGenerator[str, None]:
@@ -245,8 +316,13 @@ async def generate_chat_stream(
 
     With ``include_usage`` the usage goes in its own trailing event, per the
     OpenAI spec; without it, it stays on the finish chunk as before.
+
+    A tool call streams as it is written when the runner sends it in parts
+    (ToolCallDeltaChunk); the ToolCallChunk at the end then adds only the rest.
     """
     last_usage: Usage | None = None
+    # Tool calls the client has in part: their index and the arguments sent so far
+    streamed: dict[str, tuple[int, str]] = {}
 
     async for chunk in chunk_stream:
         match chunk:
@@ -268,33 +344,60 @@ async def generate_chat_stream(
                 yield "data: [DONE]\n\n"
                 return
 
+            case ToolCallDeltaChunk():
+                if chunk.name is not None:
+                    streamed[chunk.id] = (chunk.index, chunk.arguments)
+                    delta = ToolCallDelta(
+                        index=chunk.index,
+                        id=chunk.id,
+                        type="function",
+                        function=ToolCallFunctionDelta(
+                            name=chunk.name, arguments=chunk.arguments
+                        ),
+                    )
+                elif chunk.id in streamed:
+                    index, sent = streamed[chunk.id]
+                    streamed[chunk.id] = (index, sent + chunk.arguments)
+                    delta = ToolCallDelta(
+                        index=index,
+                        function=ToolCallFunctionDelta(arguments=chunk.arguments),
+                    )
+                else:
+                    continue
+                response = _tool_call_delta_response(command_id, chunk.model, [delta])
+                yield f"data: {response.model_dump_json(exclude_none=True)}\n\n"
+
             case ToolCallChunk():
                 last_usage = chunk.usage or last_usage
 
-                tool_call_deltas = [
-                    ToolCall(
-                        id=tool.id,
-                        index=i,
-                        function=tool,
+                if streamed:
+                    tool_response = _tool_call_delta_response(
+                        command_id,
+                        chunk.model,
+                        _rest_of_tool_calls(chunk.tool_calls, streamed),
+                        finish_reason="tool_calls",
+                        usage=None if include_usage else last_usage,
                     )
-                    for i, tool in enumerate(chunk.tool_calls)
-                ]
-                tool_response = ChatCompletionResponse(
-                    id=command_id,
-                    created=int(time.time()),
-                    model=chunk.model,
-                    choices=[
-                        StreamingChoiceResponse(
-                            index=0,
-                            delta=ChatCompletionMessage(
-                                role="assistant",
-                                tool_calls=tool_call_deltas,
-                            ),
-                            finish_reason="tool_calls",
-                        )
-                    ],
-                    usage=None if include_usage else last_usage,
-                )
+                else:
+                    tool_response = ChatCompletionResponse(
+                        id=command_id,
+                        created=int(time.time()),
+                        model=chunk.model,
+                        choices=[
+                            StreamingChoiceResponse(
+                                index=0,
+                                delta=ChatCompletionMessage(
+                                    role="assistant",
+                                    tool_calls=[
+                                        ToolCall(id=tool.id, index=i, function=tool)
+                                        for i, tool in enumerate(chunk.tool_calls)
+                                    ],
+                                ),
+                                finish_reason="tool_calls",
+                            )
+                        ],
+                        usage=None if include_usage else last_usage,
+                    )
                 yield f"data: {tool_response.model_dump_json(exclude_none=True)}\n\n"
                 if include_usage and last_usage is not None:
                     yield usage_chunk(command_id, chunk.model, last_usage)

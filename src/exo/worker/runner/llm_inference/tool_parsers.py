@@ -3,7 +3,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, cast
+from typing import Any, Callable, Literal, cast
 
 from exo.api.types import ToolCallItem
 
@@ -351,12 +351,9 @@ def _parse_xml_with_schema(
             if index + 1 < len(opening_tags)
             else len(body)
         )
-        value = body[opening_tag.end() : value_end]
-        closed_value = _xml_parameter_close_regex.sub("", value, count=1)
-        if closed_value == value:
-            # No close tag: the newline before the next tag is not part of the value
-            closed_value = value.rstrip(" \t").removesuffix("\n")
-        arguments[opening_tag.group(1).strip()] = closed_value.removeprefix("\n")
+        arguments[opening_tag.group(1).strip()] = _closed_parameter_value(
+            body[opening_tag.end() : value_end]
+        )
     properties = _tool_properties(name, tools)
     try:
         typed_arguments = {
@@ -375,10 +372,23 @@ def _parse_xml_with_schema(
     ]
 
 
+def _closed_parameter_value(value: str) -> str:
+    """A parameter's value as written between its opening tag and the next one, without
+    its close tag and the newlines the format puts around it."""
+    closed_value = _xml_parameter_close_regex.sub("", value, count=1)
+    if closed_value == value:
+        # No close tag: the newline before the next tag is not part of the value
+        closed_value = value.rstrip(" \t").removesuffix("\n")
+    return closed_value.removeprefix("\n")
+
+
 def _tool_properties(name: str, tools: list[dict[str, Any]]) -> dict[str, Any]:
     for tool in tools:
         function = cast(object, tool.get("function"))
-        if isinstance(function, dict) and cast(dict[str, object], function).get("name") == name:
+        if (
+            isinstance(function, dict)
+            and cast(dict[str, object], function).get("name") == name
+        ):
             parameters = cast(dict[str, object], function).get("parameters")
             if isinstance(parameters, dict):
                 properties = cast(dict[str, object], parameters).get("properties")
@@ -431,6 +441,277 @@ def _convert_qwen3_coder_value(value: str, schema: Any) -> Any:  # pyright: igno
         return ast.literal_eval(value)  # pyright: ignore[reportAny]
     except (ValueError, SyntaxError):
         return value
+
+
+_partial_function_open_regex = re.compile(r"<function=[^>\n]*")
+_partial_parameter_open_regex = re.compile(
+    r'<parameter(?:(?:=|\s+name=)"?[^">\n]*"?|\s+(?:n|na|nam|name)?)?'
+)
+_partial_parameter_close_regex = re.compile(r"</param[a-z]*")
+_parameter_close_then_space_regex = re.compile(r"</param[a-z]*>\s*")
+_tag_literals = ("<parameter", "</param", "<function=", "</function>", "</tool_call>")
+# How far back from the end of what has been written a value's end may still be undecided
+_undecided_tail_window = 512
+
+
+def _could_become_tag(text: str) -> bool:
+    """Whether more text could make `text` one of the tags that end a value"""
+    return (
+        any(literal.startswith(text) for literal in _tag_literals)
+        or _partial_parameter_open_regex.fullmatch(text) is not None
+        or _partial_parameter_close_regex.fullmatch(text) is not None
+    )
+
+
+def _may_be_cut_from_value(tail: str) -> bool:
+    """Whether `tail`, the end of a value written so far, may yet be cut off it: the
+    whitespace and close tag before the next tag, or the start of a tag."""
+    tail = tail.removeprefix("\n")
+    if tail.strip(" \t") == "":
+        return True
+    close = _parameter_close_then_space_regex.match(tail)
+    if close is not None:
+        tail = tail[close.end() :]
+        if tail == "":
+            return True
+    # Without a close tag, the spaces before the next tag are cut too
+    return _could_become_tag(tail.lstrip(" \t"))
+
+
+def _undecided_tail_start(text: str) -> int:
+    """Where the part of `text` (the end of a value written so far) that may yet be cut
+    off the value starts; len(text) when every character of it is part of the value."""
+    for index in range(max(0, len(text) - _undecided_tail_window), len(text)):
+        if text[index] in "\n< \t" and _may_be_cut_from_value(text[index:]):
+            return index
+    return len(text)
+
+
+def _json_string_body(text: str) -> str:
+    """`text` as it reads inside a JSON string: json.dumps escapes each character on its
+    own, so the bodies of the pieces of a string add up to the body of the whole."""
+    return json.dumps(text)[1:-1]
+
+
+@dataclass
+class _StreamedParameter:
+    name: str
+    # Opening `{` or `, `, then the key: sent along with the first part of the value
+    key: str
+    streams: bool
+    raw_parts: list[str]
+    sent_parts: list[str]
+    # The value's first characters, held while it could still be exactly "null"
+    unsent: str = ""
+    key_sent: bool = False
+    started: bool = False
+
+
+class XmlToolCallArgumentStream:
+    """Follows a Qwen3-Coder style call (`<function=name><parameter=key>value...`) as it
+    is written, for streaming clients: the call's name as soon as it is known, then the
+    JSON of its arguments as it grows.
+
+    What it sends is always the start of what `_parse_xml_with_schema` makes of the
+    whole call, so the rest is that parse's arguments past what was sent. Where it
+    can't tell what that parse will make of the text (a value that might still be
+    "null", the close tag and newlines around a value, a tag it doesn't know), it holds
+    the text back, and from anything unusual (a second `<function=`, `</function>`, a
+    parameter the tool doesn't have) it sends nothing more for the call. Only string
+    values stream as they are written: any other value goes out once it is complete.
+    """
+
+    def __init__(self, tools: list[dict[str, Any]]) -> None:
+        self._tools = tools
+        self._pending = ""
+        self._state: Literal["function", "body", "value", "stopped"] = "function"
+        self._parameters_schema: dict[str, Any] = {}
+        self._properties: dict[str, Any] = {}
+        self._seen: list[str] = []
+        self._parameter: _StreamedParameter | None = None
+        self._out: list[str] = []
+        self.name: str | None = None
+
+    def feed(self, text: str) -> tuple[str | None, str]:
+        """The call's name if this text made it known, and the next part of its arguments"""
+        if self._state == "stopped":
+            return None, ""
+        self._pending += text
+        self._out = []
+        known_before = self.name
+        if self._state == "function":
+            self._read_function()
+        if self._state == "body":
+            self._read_body()
+        while self._state == "value" and self._read_value():
+            pass
+        return (self.name if known_before is None else None), "".join(self._out)
+
+    def _stop(self) -> None:
+        self._state = "stopped"
+        self._pending = ""
+        self._parameter = None
+
+    def _read_function(self) -> None:
+        text = self._pending.lstrip()
+        match = _xml_function_open_regex.match(text)
+        if match is None:
+            if not (
+                "<function=".startswith(text)
+                or _partial_function_open_regex.fullmatch(text) is not None
+            ):
+                self._stop()
+            return
+        name = match.group(1).strip()
+        parameters = _tool_parameters(name, self._tools)
+        properties = parameters.get("properties")
+        if not isinstance(properties, dict) or not properties:
+            # _parse_xml_with_schema doesn't read calls to tools without parameters
+            self._stop()
+            return
+        self.name = name
+        self._parameters_schema = parameters
+        self._properties = cast(dict[str, Any], properties)
+        self._pending = text[match.end() :]
+        self._state = "body"
+
+    def _read_body(self) -> None:
+        """Before the first parameter"""
+        tag = _xml_parameter_open_regex.search(self._pending)
+        if tag is None:
+            text = self._pending.lstrip()
+            if text and not _could_become_tag(text):
+                self._stop()
+            return
+        if self._pending[: tag.start()].strip():
+            self._stop()
+            return
+        self._start_parameter(tag.group(1).strip())
+        self._pending = self._pending[tag.end() :]
+
+    def _start_parameter(self, name: str) -> None:
+        if name not in self._properties or name in self._seen:
+            # A name the tool doesn't have, or a second value for the same one
+            self._stop()
+            return
+        schema = cast(object, self._properties.get(name))
+        streams = (
+            isinstance(schema, dict)
+            and cast(dict[str, object], schema).get("type") == "string"
+        )
+        self._parameter = _StreamedParameter(
+            name=name,
+            key=("{" if not self._seen else ", ") + json.dumps(name) + ": ",
+            streams=streams,
+            raw_parts=[],
+            sent_parts=[],
+        )
+        self._seen.append(name)
+        self._state = "value"
+
+    def _read_value(self) -> bool:
+        """Read what is pending of the current value; True if a next value started"""
+        parameter = self._parameter
+        assert parameter is not None
+        pending = self._pending
+        tag = _xml_parameter_open_regex.search(pending)
+        stop_at = min(
+            (
+                index
+                for index in (pending.find("<function="), pending.find("</function>"))
+                if index != -1
+            ),
+            default=-1,
+        )
+        if stop_at != -1 and (tag is None or stop_at < tag.start()):
+            # The end of the call (or something the schema parser reads differently):
+            # the rest comes from the parse of the whole call
+            self._stop()
+            return False
+        if tag is not None:
+            name = tag.group(1).strip()
+            if name not in self._properties or name in self._seen:
+                # A name the tool doesn't have (the schema parser may read the tag as
+                # part of the value), or a second value for the same one
+                self._stop()
+                return False
+            parameter.raw_parts.append(pending[: tag.start()])
+            self._pending = pending[tag.end() :]
+            if not self._finish_value(parameter):
+                self._stop()
+                return False
+            self._start_parameter(name)
+            return True
+        decided = _undecided_tail_start(pending)
+        self._send_value_text(parameter, pending[:decided])
+        self._pending = pending[decided:]
+        return False
+
+    def _send_value_text(self, parameter: _StreamedParameter, text: str) -> None:
+        """Text that is part of the value, whatever follows it"""
+        if not text:
+            return
+        parameter.raw_parts.append(text)
+        if not parameter.started:
+            parameter.started = True
+            text = text.removeprefix("\n")
+        if not parameter.streams:
+            return
+        if not parameter.key_sent:
+            parameter.unsent += text
+            if "null".startswith(parameter.unsent.lower()):
+                return
+            text = parameter.unsent
+            parameter.unsent = ""
+            parameter.key_sent = True
+            self._out.append(parameter.key)
+            self._send_value_json(parameter, '"')
+        self._send_value_json(parameter, _json_string_body(text))
+
+    def _send_value_json(self, parameter: _StreamedParameter, json_text: str) -> None:
+        parameter.sent_parts.append(json_text)
+        self._out.append(json_text)
+
+    def _finish_value(self, parameter: _StreamedParameter) -> bool:
+        """Send the rest of a value whose end is known; False if what was sent of it
+        isn't the start of what the schema parser makes of it"""
+        value = _closed_parameter_value("".join(parameter.raw_parts))
+        try:
+            typed = cast(
+                object,
+                _convert_qwen3_coder_value(value, self._properties.get(parameter.name)),
+            )
+        except Exception:
+            # _parse_xml_with_schema gives up on the call, and another parser reads it
+            return False
+        coerced = cast(
+            dict[str, object],
+            _coerce_tool_arg_with_schema(
+                {parameter.name: typed}, self._parameters_schema
+            ),
+        )
+        value_json = json.dumps(coerced[parameter.name])
+        sent = "".join(parameter.sent_parts)
+        if not value_json.startswith(sent):
+            return False
+        if not parameter.key_sent:
+            parameter.key_sent = True
+            self._out.append(parameter.key)
+        self._out.append(value_json[len(sent) :])
+        return True
+
+
+def _tool_parameters(name: str, tools: list[dict[str, Any]]) -> dict[str, Any]:
+    for tool in tools:
+        function = cast(object, tool.get("function"))
+        if (
+            isinstance(function, dict)
+            and cast(dict[str, object], function).get("name") == name
+        ):
+            parameters = cast(dict[str, object], function).get("parameters")
+            if isinstance(parameters, dict):
+                return cast(dict[str, Any], parameters)
+    return {}
 
 
 def make_mlx_parser(

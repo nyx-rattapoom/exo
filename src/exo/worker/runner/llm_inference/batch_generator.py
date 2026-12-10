@@ -300,6 +300,7 @@ class SequentialGenerator(Engine):
                 type(self.model),
                 self.model_id,
                 task.task_params.tools,
+                stream_tool_calls=task.task_params.stream,
             )
         self._active = (task, gen, queue, output_generator)
 
@@ -513,6 +514,7 @@ class BatchGenerator(Engine):
                     type(self.model),
                     self.model_id,
                     task.task_params.tools,
+                    stream_tool_calls=task.task_params.stream,
                 )
             self._active_tasks[uid] = (task, queue, output_generator)
 
