@@ -46,7 +46,9 @@ Local changes against the fork's file:
   and lost: its memory came out of the page cache). With EXO_NGRAM_PACKED=1 the rows are
   read from a row-interleaved copy (scripts/pack_ngram_table.py), one page a row instead
   of three; without a valid copy they are read from the checkpoint's files, with a
-  warning. EXO_NGRAM_STATS=1 logs the read time of each long chunk.
+  warning. The pages of a call's rows are read ahead, many at a time, before the rows are
+  read (_PageReader; EXO_NGRAM_READAHEAD=0 turns it off). EXO_NGRAM_STATS=1 logs the
+  read time of each long chunk.
 - The checkpoint's MTP head is not part of this model: qwen4_exp_mtp.py loads it, when
   converted, for speculative decoding. Model.spec_* are the hooks it uses: verify steps of
   a few rows that also keep the recurrent states after each row, and their rollback.
@@ -70,6 +72,7 @@ import struct
 import threading
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self, cast
@@ -562,6 +565,93 @@ def ngram_table_prefixes(model_path: Path) -> list[str]:
     )
 
 
+# Read-ahead of the n-gram rows' pages (EXO_NGRAM_READAHEAD, on unless 0). Read through the
+# memory map, a row that is not in the page cache is a page fault, and the faults come one
+# after another: a 2,048-token prefill chunk reads some 25,000 rows from all over the table.
+# On the PLE rank, next to the model, the page cache holds a small part of the 23 GB oQ8e
+# table (about 15 %), so that took about 2 s a chunk. Reading the rows' pages first, one
+# byte of each from many threads, keeps many reads in flight: about 0.2 s. The rows are
+# then read from the map as before, so they are the same bytes (after strata-mlx's
+# PleTable._ahead). EXO_NGRAM_READAHEAD_FROM: the fewest row ids in one call that are read
+# ahead. Its default leaves decode out: a step reads 16 ids a token (48 for an MTP verify),
+# where read-ahead saved 0.3-0.8 ms a step cold and cost 0.25 ms warm. Reading a page's
+# byte brings in that page only (no read-around for these scattered reads), so the page
+# cache holds what the rows' own reads would have brought in.
+# EXO_NGRAM_READAHEAD_THREADS: the reads in flight.
+_READAHEAD_FROM = int(os.environ.get("EXO_NGRAM_READAHEAD_FROM", "256"))
+_READAHEAD_THREADS = int(os.environ.get("EXO_NGRAM_READAHEAD_THREADS", "32"))
+# Rows timed before a read-ahead of at least _READAHEAD_SAMPLE_FROM rows, and the seconds
+# a row above which they are taken not to be cached. A cached row reads in a microsecond
+# or two, a page from the SSD in about 100: where the whole table is cached (a machine
+# with memory to spare) the read-ahead is skipped.
+_READAHEAD_SAMPLE = 64
+_READAHEAD_SAMPLE_FROM = 1024
+_READAHEAD_SLOW_ROW_S = 20e-6
+_PAGE_BYTES = os.sysconf("SC_PAGE_SIZE")
+
+
+class _PageReader:
+    """Brings the pages holding given rows of memory-mapped arrays into the page cache,
+    many reads at a time, so that reading the rows through the maps doesn't fault on
+    them one by one. Reads only: the arrays' bytes are untouched."""
+
+    def __init__(self, threads: int):
+        self._threads = max(1, threads)
+        self._pool: ThreadPoolExecutor | None = None
+        self._fds: dict[str, int] = {}
+
+    def _fd(self, file_name: str) -> int:
+        fd = self._fds.get(file_name)
+        if fd is None:
+            fd = os.open(file_name, os.O_RDONLY)
+            self._fds[file_name] = fd
+        return fd
+
+    def __call__(
+        self, parts: Sequence[tuple[npt.NDArray[np.generic], IntArray]]
+    ) -> None:
+        """Read the pages of rows ``rows`` (row indices) of each memory-mapped array of
+        ``parts`` (C-contiguous along the rows)."""
+        reads: list[tuple[int, int]] = []
+        for array, rows in parts:
+            if not isinstance(array, np.memmap) or not len(rows):
+                continue
+            stride = int(array.strides[0])
+            start: IntArray = np.int64(array.offset) + rows * np.int64(stride)
+            first = start // _PAGE_BYTES
+            last = (start + stride - 1) // _PAGE_BYTES
+            # every page a row spans: its first and last, and any between
+            span = np.arange((stride - 1) // _PAGE_BYTES + 2, dtype=np.int64)
+            pages = np.unique(np.minimum(first[:, None] + span[None], last[:, None]))
+            fd = self._fd(cast(str, array.filename))
+            reads.extend(
+                (fd, offset)
+                for offset in cast(list[int], (pages * _PAGE_BYTES).tolist())
+            )
+        if not reads:
+            return
+        # the arrays of one file (a shard's weight, scales and biases) can share pages
+        reads = list(dict.fromkeys(reads))
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(
+                self._threads, thread_name_prefix="ngram-readahead"
+            )
+        pool = self._pool
+
+        def read(some: list[tuple[int, int]]) -> None:
+            for fd, offset in some:
+                os.pread(fd, 1, offset)
+
+        workers = min(self._threads, len(reads))
+        list(pool.map(read, [reads[i::workers] for i in range(workers)]))
+
+    def __del__(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=False)
+        for fd in self._fds.values():
+            os.close(fd)
+
+
 @dataclass(frozen=True)
 class _TableShard:
     weight: npt.NDArray[np.generic]
@@ -676,6 +766,11 @@ class NGramTable:
         self._groups = 0
         self._scale_numpy: np.dtype[np.generic] = np.dtype("<u2")
         self._stats = os.environ.get("EXO_NGRAM_STATS", "0") == "1"
+        self._readahead = (
+            _PageReader(_READAHEAD_THREADS)
+            if os.environ.get("EXO_NGRAM_READAHEAD", "1").strip() != "0"
+            else None
+        )
         if self.bits:
             self._words = int(np.size(first.weight, 1))
             self._groups = width // self.group_size
@@ -732,6 +827,43 @@ class NGramTable:
             with open(file, "rb", buffering=0) as fh:
                 while fh.readinto(buffer):
                     pass
+
+    def _row_parts(
+        self, rows: IntArray
+    ) -> list[tuple[npt.NDArray[np.generic], IntArray]]:
+        """The mapped arrays holding the sorted global row ids ``rows``, each with the
+        rows of it they are."""
+        if self._packed is not None:
+            return [(self._packed, rows)]
+        parts: list[tuple[npt.NDArray[np.generic], IntArray]] = []
+        shard_of = np.searchsorted(self.starts, rows, side="right") - 1
+        starts = cast(list[int], self.starts.tolist())
+        for shard in cast(list[int], np.unique(shard_of).tolist()):
+            local: IntArray = rows[np.equal(shard_of, shard)] - np.int64(starts[shard])
+            table = self.shards[shard]
+            parts.extend(
+                (array, local)
+                for array in (table.weight, table.scales, table.biases)
+                if array is not None
+            )
+        return parts
+
+    def read_ahead(self, rows: IntArray) -> None:
+        """Bring the pages of the sorted global row ids ``rows`` into the page cache, many
+        at a time (see _PageReader): unless read-ahead is off, the rows are too few, or a
+        sample of them reads as already cached."""
+        if self._readahead is None or len(rows) < _READAHEAD_FROM:
+            return
+        parts = self._row_parts(rows)
+        if len(rows) >= _READAHEAD_SAMPLE_FROM:
+            array, local = parts[0]
+            step = max(1, len(local) // _READAHEAD_SAMPLE)
+            sample = local[::step][:_READAHEAD_SAMPLE]
+            began = time.perf_counter()
+            np.asarray(array[sample])
+            if time.perf_counter() - began < len(sample) * _READAHEAD_SLOW_ROW_S:
+                return
+        self._readahead(parts)
 
     def read_raw(
         self, rows: IntArray
@@ -794,6 +926,8 @@ class NGramTable:
         """Rows (n, width) in float32 of the row ids ``ids`` (n,)."""
         began = time.perf_counter()
         unique, inverse = np.unique(ids, return_inverse=True)
+        self.read_ahead(unique)
+        ahead = time.perf_counter()
         if not self.bits:
             out = np.empty((len(unique), self.width), dtype=np.float32)
             shard_of = np.searchsorted(self.starts, unique, side="right") - 1
@@ -811,7 +945,8 @@ class NGramTable:
 
             logger.info(
                 f"n-gram rows: {len(ids)} ids, {len(unique)} unique, read "
-                f"{1000 * (read - began):.1f} ms, total "
+                f"{1000 * (read - began):.1f} ms (ahead {1000 * (ahead - began):.1f} "
+                f"ms), total "
                 f"{1000 * (time.perf_counter() - began):.1f} ms"
             )
         return out[inverse]
