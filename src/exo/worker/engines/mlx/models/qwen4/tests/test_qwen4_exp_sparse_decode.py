@@ -12,13 +12,13 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from exo.worker.engines.mlx.models.qwen3 import qwen4_exp
-from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
+from exo.worker.engines.mlx.models.qwen4 import qwen4_exp
+from exo.worker.engines.mlx.models.qwen4.qwen4_exp import (
     QSAIndexer,
     QSAKVCache,
     TextArgs,
 )
-from exo.worker.engines.mlx.models.qwen3.tests.test_qwen4_exp import (
+from exo.worker.engines.mlx.models.qwen4.tests.test_qwen4_exp import (
     TINY,
     _attached_tiny_model,
 )

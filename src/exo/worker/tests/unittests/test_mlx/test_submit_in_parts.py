@@ -21,7 +21,7 @@ from mlx_lm.models.cache import ArraysCache, KVCache
 from mlx_lm.models.qwen3_5 import ModelArgs as Qwen3_5MoeModelArgs
 from mlx_lm.models.qwen3_5_moe import Model as Qwen3_5MoeModel
 
-from exo.worker.engines.mlx.models.qwen3.qwen4_exp import Qwen4MoeModel
+from exo.worker.engines.mlx.models.qwen4.qwen4_exp import Qwen4MoeModel
 from exo.worker.engines.mlx.models.registry import architecture_for_model
 from exo.worker.engines.mlx.mtp.gdn_rollback import install_gdn_capture
 from exo.worker.engines.mlx.sharding import submit
@@ -201,7 +201,7 @@ def test_qwen3_6_mtp_capture_sees_every_gdn_layer_through_the_parts() -> None:
 def test_qwen4_moe_gives_the_same_bits_in_parts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from exo.worker.engines.mlx.models.qwen3.tests.test_qwen4_exp import (
+    from exo.worker.engines.mlx.models.qwen4.tests.test_qwen4_exp import (
         _attached_tiny_model,
     )
 

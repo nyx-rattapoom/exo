@@ -49,7 +49,7 @@ from mlx.utils import tree_flatten
 from mlx_lm.models.base import create_attention_mask
 from mlx_lm.models.cache import ArraysCache
 
-from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
+from exo.worker.engines.mlx.models.qwen4.qwen4_exp import (
     DecoderLayer,
     GatedResidual,
     Model,

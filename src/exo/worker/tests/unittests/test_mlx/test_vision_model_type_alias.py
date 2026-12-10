@@ -1,7 +1,7 @@
 # pyright: reportAny=false, reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false, reportMissingTypeStubs=false, reportPrivateUsage=false
 """Qwen3.8-Flash-Next's checkpoint names its vision config ``qwen4_exp``. Its vision tower is
 Qwen3.5's, and mlx-vlm's Qwen3.5 vision model refuses any other type name, so exo gives an
-aliased model's vision config its alias's name (models/qwen3/spec.py)."""
+aliased model's vision config its alias's name (models/qwen3/spec.py, models/qwen4/spec.py)."""
 
 from mlx_vlm.models.qwen3_5.config import VisionConfig
 from mlx_vlm.models.qwen3_5.vision import VisionModel

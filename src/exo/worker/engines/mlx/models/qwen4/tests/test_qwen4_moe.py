@@ -29,9 +29,10 @@ from exo.shared.types.text_generation import (
     TextGenerationTaskParams,
 )
 from exo.worker.engines.mlx.models import registry
-from exo.worker.engines.mlx.models.qwen3 import qwen4_exp, reasoning
-from exo.worker.engines.mlx.models.qwen3.family import _attach_ngram_table
-from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
+from exo.worker.engines.mlx.models.qwen3 import reasoning as qwen3_reasoning
+from exo.worker.engines.mlx.models.qwen4 import qwen4_exp, reasoning
+from exo.worker.engines.mlx.models.qwen4.loading import attach_ngram_table
+from exo.worker.engines.mlx.models.qwen4.qwen4_exp import (
     _FOLDED_NORMS,
     ModelArgs,
     NGramHasher,
@@ -41,7 +42,7 @@ from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
     packed_table_path,
     write_packed_table,
 )
-from exo.worker.engines.mlx.models.qwen3.tests.test_qwen4_exp import (
+from exo.worker.engines.mlx.models.qwen4.tests.test_qwen4_exp import (
     PLE_PREFIX,
     TINY,
     _tiny_model,
@@ -457,11 +458,11 @@ def test_qwen4_reasoning_effort_maps_onto_its_template() -> None:
     }
     for effort, template in expected.items():
         assert reasoning.template_effort(_task(QWEN4, effort)) == template
-    # Qwen3.8 keeps its own table
-    assert (
-        reasoning.template_effort(_task("mlx-community/Qwen3.8-27B-4bit", "medium"))
-        == "medium"
-    )
+    # Qwen3.8 keeps its own table, in the qwen3 family
+    qwen3_8 = _task("mlx-community/Qwen3.8-27B-4bit", "medium")
+    assert not reasoning.applies_to(qwen3_8)
+    assert qwen3_reasoning.applies_to(qwen3_8)
+    assert qwen3_reasoning.template_effort(qwen3_8) == "medium"
 
 
 @final
@@ -573,12 +574,12 @@ def test_the_cards_ngram_table_reads_the_tables_of_another_checkpoint(
         json.dumps({"metadata": {}, "weight_map": weight_map})
     )
 
-    _attach_ngram_table(model, own, _card())
+    attach_ngram_table(model, own, _card())
     four_bit = embedding.table
     assert four_bit is not None and four_bit.bits == 4
     assert four_bit.files == [own / "table.safetensors"]
 
-    _attach_ngram_table(model, own, _card(EIGHT_BIT))
+    attach_ngram_table(model, own, _card(EIGHT_BIT))
     eight_bit = embedding.table
     assert eight_bit is not None and eight_bit.bits == 8
     assert eight_bit.files == [eight / "table8.safetensors"]
@@ -607,9 +608,9 @@ def test_a_missing_ngram_table_stops_the_load(
     own = tmp_path / "model"
     _write_per_head_table(own, mx.zeros((sum(sizes), embedding.width)), sizes)
     with pytest.raises(ValueError, match="ngram_table is not downloaded"):
-        _attach_ngram_table(model, own, _card(EIGHT_BIT))
+        attach_ngram_table(model, own, _card(EIGHT_BIT))
     # A table of other rows (another model's) is refused too
     other = models / ModelId(EIGHT_BIT).normalize()
     _write_per_head_table(other, mx.zeros((sum(sizes), embedding.width)), sizes[::-1])
     with pytest.raises(ValueError, match="shards start at"):
-        _attach_ngram_table(model, own, _card(EIGHT_BIT))
+        attach_ngram_table(model, own, _card(EIGHT_BIT))

@@ -94,7 +94,7 @@ from mlx_lm.models.switch_layers import SwitchGLU
 from exo.worker.engines.mlx.moe_router import route_top_k
 
 if TYPE_CHECKING:
-    from exo.worker.engines.mlx.models.qwen3.qwen4_exp_mtp import MTPTracker
+    from exo.worker.engines.mlx.models.qwen4.qwen4_exp_mtp import MTPTracker
 
 IntArray = npt.NDArray[np.int64]
 FloatArray = npt.NDArray[np.float32]

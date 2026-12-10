@@ -14,7 +14,7 @@ from typing import cast
 
 import numpy as np
 
-from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
+from exo.worker.engines.mlx.models.qwen4.qwen4_exp import (
     NGramHasher,
     NGramTable,
     TextArgs,

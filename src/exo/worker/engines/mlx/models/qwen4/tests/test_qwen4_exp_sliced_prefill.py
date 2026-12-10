@@ -14,8 +14,8 @@ import numpy as np
 import pytest
 from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 
-from exo.worker.engines.mlx.models.qwen3 import qwen4_exp
-from exo.worker.engines.mlx.models.qwen3.tests.test_qwen4_exp import (
+from exo.worker.engines.mlx.models.qwen4 import qwen4_exp
+from exo.worker.engines.mlx.models.qwen4.tests.test_qwen4_exp import (
     EOS,
     TINY,
     _attached_tiny_model,

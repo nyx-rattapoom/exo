@@ -2,7 +2,7 @@
 request at a time, on one node or across pipeline stages.
 
 A model takes part by implementing ``MTPSpeculativeModel`` (qwen4_exp does, with the head
-in models/qwen3/qwen4_exp_mtp.py). Each step verifies the last token and up to two drafts
+in models/qwen4/qwen4_exp_mtp.py). Each step verifies the last token and up to two drafts
 in one forward on every stage, which reads the weights once. The last stage, which has the
 head, samples every row: a draft stands if the sample before it equals it, and the sample
 after a kept draft follows it. This is exact for any sampler: every kept token is the

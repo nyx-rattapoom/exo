@@ -10,7 +10,7 @@ Python (``auto_map``) next to, or instead of, plain files.
   data instead (write_tiktoken_tokenizer_files): ``tokenizer.json`` from ``tiktoken.model``
   with the pre-tokenizer regex and special tokens of its ``tokenizer_config.json``, and
   Qwen4's chat template (Qwen's ``tokenizer-compat/chat_template.jinja``, which these
-  checkpoints don't ship, see qwen3/qwen4_chat_template.jinja). No repo code runs.
+  checkpoints don't ship, see models/qwen4/qwen4_chat_template.jinja). No repo code runs.
 """
 
 import json
@@ -27,7 +27,7 @@ CHAT_TEMPLATE_FILE = "chat_template.jinja"
 
 # Chat templates for checkpoints (by config.json model_type) whose tokenizer is Python only
 _CHAT_TEMPLATES: dict[str, Path] = {
-    model_type: Path(__file__).parent / "models" / "qwen3" / "qwen4_chat_template.jinja"
+    model_type: Path(__file__).parent / "models" / "qwen4" / "qwen4_chat_template.jinja"
     for model_type in ("qwen4_moe",)
 }
 

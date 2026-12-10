@@ -26,21 +26,21 @@ from mlx_lm.models.cache import ArraysCache
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.worker.engines.mlx.generator import mtp_speculative
-from exo.worker.engines.mlx.models.qwen3 import qwen4_exp_mtp
-from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
+from exo.worker.engines.mlx.models.qwen4 import qwen4_exp_mtp
+from exo.worker.engines.mlx.models.qwen4.qwen4_exp import (
     Model,
     QSAKVCache,
     Qwen4MoeModel,
     TextArgs,
     is_folded_norm,
 )
-from exo.worker.engines.mlx.models.qwen3.qwen4_exp_mtp import (
+from exo.worker.engines.mlx.models.qwen4.qwen4_exp_mtp import (
     MTPTracker,
     Qwen4ExpMTP,
     attach_mtp,
     load_mtp_head,
 )
-from exo.worker.engines.mlx.models.qwen3.tests.test_qwen4_exp import (
+from exo.worker.engines.mlx.models.qwen4.tests.test_qwen4_exp import (
     _attached_tiny_model,
 )
 from exo.worker.engines.mlx.sharding.submit import submit_forward_in_parts

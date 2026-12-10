@@ -33,8 +33,8 @@ from exo.worker.engines.mlx.generator.generate import (
     prefill,
     save_to_prefix_cache,
 )
-from exo.worker.engines.mlx.models.qwen3.qwen4_exp import Model as Qwen4ExpModel
-from exo.worker.engines.mlx.models.qwen3.qwen4_exp import QSAKVCache
+from exo.worker.engines.mlx.models.qwen4.qwen4_exp import Model as Qwen4ExpModel
+from exo.worker.engines.mlx.models.qwen4.qwen4_exp import QSAKVCache
 from exo.worker.engines.mlx.mtp.decode import HeadPrimer, MtpRuntime
 from exo.worker.engines.mlx.types import KVCacheType, Model
 
