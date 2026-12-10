@@ -19,6 +19,7 @@ from exo.worker.engines.mlx.models.deepseek_v3.parser import parse_deepseek_v32
 from exo.worker.runner.llm_inference.model_output_parsers import (
     count_reasoning_tokens,
     parse_thinking_models,
+    ParsedResponse,
     parse_tool_calls,
 )
 from exo.worker.runner.llm_inference.tool_parsers import make_mlx_parser
@@ -43,10 +44,10 @@ def _queue_source(
 
 
 def _step_until_finish(
-    parser_gen: Generator[GenerationResponse | ToolCallResponse | None],
+    parser_gen: Generator[ParsedResponse | None],
     max_steps: int = 200,
-) -> list[GenerationResponse | ToolCallResponse]:
-    results: list[GenerationResponse | ToolCallResponse] = []
+) -> list[ParsedResponse]:
+    results: list[ParsedResponse] = []
     for _ in range(max_steps):
         try:
             result = next(parser_gen)
@@ -62,11 +63,11 @@ def _step_until_finish(
     return results
 
 
-def _got_finish(results: list[GenerationResponse | ToolCallResponse]) -> bool:
+def _got_finish(results: list[ParsedResponse]) -> bool:
     for r in results:
         if isinstance(r, ToolCallResponse):
             return True
-        if r.finish_reason is not None:
+        if isinstance(r, GenerationResponse) and r.finish_reason is not None:
             return True
     return False
 
