@@ -20,6 +20,7 @@ from exo.shared.types.chunks import (
     PrefillProgressChunk,
     TokenChunk,
     ToolCallChunk,
+    ToolCallDeltaChunk,
 )
 from exo.shared.types.common import CommandId, ModelId
 
@@ -37,11 +38,9 @@ def _make_usage(prompt_tokens: int = 1, completion_tokens: int = 1) -> Usage:
     )
 
 
-async def _stream(
-    chunks: list[PrefillProgressChunk | ErrorChunk | ToolCallChunk | TokenChunk],
-) -> AsyncGenerator[
-    PrefillProgressChunk | ErrorChunk | ToolCallChunk | TokenChunk, None
-]:
+async def _stream[ChunkType](
+    chunks: list[ChunkType],
+) -> AsyncGenerator[ChunkType, None]:
     for chunk in chunks:
         yield chunk
 
@@ -274,3 +273,210 @@ class TestStreamUsageChunk:
         assert events[1]["choices"] == []
         assert events[1]["usage"]["prompt_tokens_details"]["cached_tokens"] == 12042
         assert lines[-1] == "data: [DONE]\n\n"
+
+
+def _reassembled_tool_calls(
+    events: list[dict[str, Any]],
+) -> dict[int, dict[str, str]]:
+    """The tool calls as an OpenAI client puts them together from a stream's deltas"""
+    calls: dict[int, dict[str, str]] = {}
+    for event in events:
+        for choice in event["choices"]:
+            parts: list[dict[str, Any]] = choice["delta"].get("tool_calls") or []
+            for part in parts:
+                call = calls.setdefault(
+                    part["index"], {"id": "", "name": "", "arguments": ""}
+                )
+                if "id" in part:
+                    assert call["id"] == ""
+                    call["id"] = part["id"]
+                    assert part["type"] == "function"
+                function: dict[str, str] = part["function"]
+                if "name" in function:
+                    assert call["name"] == ""
+                    call["name"] = function["name"]
+                call["arguments"] += function.get("arguments", "")
+    return calls
+
+
+class TestStreamedToolCallDeltas:
+    """A tool call that the runner sends in parts while the model writes it"""
+
+    @staticmethod
+    def _deltas(
+        index: int, call_id: str, name: str, arguments: str, size: int
+    ) -> list[ToolCallDeltaChunk]:
+        return [
+            ToolCallDeltaChunk(model=_TEST_MODEL, index=index, id=call_id, name=name)
+        ] + [
+            ToolCallDeltaChunk(
+                model=_TEST_MODEL,
+                index=index,
+                id=call_id,
+                arguments=arguments[i : i + size],
+            )
+            for i in range(0, len(arguments), size)
+        ]
+
+    async def _events(
+        self,
+        chunks: list[
+            PrefillProgressChunk
+            | ErrorChunk
+            | ToolCallChunk
+            | ToolCallDeltaChunk
+            | TokenChunk
+        ],
+        include_usage: bool = False,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        lines = [
+            line
+            async for line in generate_chat_stream(
+                CommandId("test-cmd-deltas"), _stream(chunks), include_usage
+            )
+        ]
+        return _parse_data_events(lines), lines
+
+    async def test_a_large_argument_streams_in_many_parts(self):
+        content = "".join(f'<p>line {i} "quoted"</p>\n' for i in range(2000))
+        arguments = json.dumps({"path": "index.html", "content": content})
+        # What was written when the call completed: all but the end of the value
+        streamed = arguments[: -len(content) // 10]
+        chunks: list[
+            PrefillProgressChunk
+            | ErrorChunk
+            | ToolCallChunk
+            | ToolCallDeltaChunk
+            | TokenChunk
+        ] = [
+            TokenChunk(model=_TEST_MODEL, token_id=1, text="Writing it.", usage=None),
+            *self._deltas(0, "call_1", "write", streamed, 7),
+            ToolCallChunk(
+                model=_TEST_MODEL,
+                tool_calls=[
+                    ToolCallItem(id="call_1", name="write", arguments=arguments)
+                ],
+                usage=_make_usage(),
+            ),
+        ]
+
+        events, lines = await self._events(chunks)
+
+        assert len(events) > 1000
+        for event in events:
+            _assert_delta_spec_compliant(event["choices"][0]["delta"])
+        first_call = events[1]["choices"][0]["delta"]["tool_calls"][0]
+        assert first_call == {
+            "index": 0,
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "write", "arguments": ""},
+        }
+        # Later parts carry only the index and the next part of the arguments
+        assert events[2]["choices"][0]["delta"]["tool_calls"] == [
+            {"index": 0, "function": {"arguments": streamed[:7]}}
+        ]
+        assert all(e["choices"][0].get("finish_reason") is None for e in events[:-1])
+        last = events[-1]["choices"][0]
+        assert last["finish_reason"] == "tool_calls"
+        assert last["delta"]["tool_calls"] == [
+            {"index": 0, "function": {"arguments": arguments[len(streamed) :]}}
+        ]
+        assert events[-1]["usage"]["prompt_tokens"] == 1
+        assert _reassembled_tool_calls(events) == {
+            0: {"id": "call_1", "name": "write", "arguments": arguments}
+        }
+        assert lines[-1] == "data: [DONE]\n\n"
+
+    async def test_several_tool_calls_in_one_reply(self):
+        first = json.dumps({"path": "a.txt", "content": "a" * 300})
+        second = json.dumps({"command": "ls -la"})
+        chunks: list[
+            PrefillProgressChunk
+            | ErrorChunk
+            | ToolCallChunk
+            | ToolCallDeltaChunk
+            | TokenChunk
+        ] = [
+            *self._deltas(0, "call_a", "write", first[:-5], 11),
+            *self._deltas(1, "call_b", "bash", second[:-3], 4),
+            ToolCallChunk(
+                model=_TEST_MODEL,
+                tool_calls=[
+                    ToolCallItem(id="call_a", name="write", arguments=first),
+                    ToolCallItem(id="call_b", name="bash", arguments=second),
+                ],
+                usage=_make_usage(),
+            ),
+        ]
+
+        events, _ = await self._events(chunks, include_usage=True)
+
+        assert events[-1]["choices"] == []
+        assert events[-2]["choices"][0]["finish_reason"] == "tool_calls"
+        assert events[-2]["choices"][0]["delta"]["tool_calls"] == [
+            {"index": 0, "function": {"arguments": first[-5:]}},
+            {"index": 1, "function": {"arguments": second[-3:]}},
+        ]
+        assert _reassembled_tool_calls(events) == {
+            0: {"id": "call_a", "name": "write", "arguments": first},
+            1: {"id": "call_b", "name": "bash", "arguments": second},
+        }
+
+    async def test_a_call_that_did_not_stream_goes_out_whole_with_the_others(self):
+        streamed = json.dumps({"command": "make test"})
+        whole = json.dumps({"query": "weather"})
+        chunks: list[
+            PrefillProgressChunk
+            | ErrorChunk
+            | ToolCallChunk
+            | ToolCallDeltaChunk
+            | TokenChunk
+        ] = [
+            *self._deltas(0, "call_a", "bash", streamed, 5),
+            ToolCallChunk(
+                model=_TEST_MODEL,
+                tool_calls=[
+                    ToolCallItem(id="call_a", name="bash", arguments=streamed),
+                    ToolCallItem(id="call_b", name="search", arguments=whole),
+                ],
+                usage=_make_usage(),
+            ),
+        ]
+
+        events, _ = await self._events(chunks)
+
+        assert events[-1]["choices"][0]["delta"]["tool_calls"] == [
+            {
+                "index": 1,
+                "id": "call_b",
+                "type": "function",
+                "function": {"name": "search", "arguments": whole},
+            }
+        ]
+        assert _reassembled_tool_calls(events) == {
+            0: {"id": "call_a", "name": "bash", "arguments": streamed},
+            1: {"id": "call_b", "name": "search", "arguments": whole},
+        }
+
+    async def test_collected_response_is_the_parsed_call(self):
+        """A request that doesn't stream gets the call as parsed, as before"""
+        arguments = json.dumps({"command": "ls"})
+        chunks: list[PrefillProgressChunk | ErrorChunk | ToolCallChunk | TokenChunk] = [
+            ToolCallChunk(
+                model=_TEST_MODEL,
+                tool_calls=[
+                    ToolCallItem(id="call_1", name="bash", arguments=arguments)
+                ],
+                usage=_make_usage(),
+            ),
+        ]
+
+        body = [
+            part
+            async for part in collect_chat_response(CommandId("c"), _stream(chunks))
+        ]
+
+        message = json.loads(body[0])["choices"][0]["message"]
+        assert message["tool_calls"][0]["function"]["arguments"] == arguments
+        assert message["tool_calls"][0]["id"] == "call_1"

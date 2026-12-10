@@ -85,6 +85,26 @@ class ToolCall(BaseModel):
     function: ToolCallItem
 
 
+class ToolCallFunctionDelta(BaseModel):
+    name: str | None = None
+    arguments: str | None = None
+
+
+class ToolCallDelta(BaseModel):
+    """Part of a tool call in a Chat Completions stream: the first part of a call has
+    its id, type and name, and the parts' arguments add up to the call's."""
+
+    index: int
+    id: str | None = None
+    type: Literal["function"] | None = None
+    function: ToolCallFunctionDelta
+
+
+class ChatCompletionToolCallsDelta(BaseModel):
+    role: Literal["assistant"] = "assistant"
+    tool_calls: list[ToolCallDelta]
+
+
 class ChatCompletionMessage(BaseModel):
     role: Literal["system", "user", "assistant", "developer", "tool", "function"]
     content: (
@@ -140,7 +160,7 @@ class Usage(BaseModel):
 
 class StreamingChoiceResponse(BaseModel):
     index: int
-    delta: ChatCompletionMessage
+    delta: ChatCompletionMessage | ChatCompletionToolCallsDelta
     logprobs: Logprobs | None = None
     finish_reason: FinishReason | None = None
     usage: Usage | None = None

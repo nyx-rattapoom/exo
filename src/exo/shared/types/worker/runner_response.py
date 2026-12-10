@@ -62,6 +62,18 @@ class ToolCallResponse(BaseRunnerResponse):
     stats: GenerationStats | None = None
 
 
+class ToolCallDeltaResponse(BaseRunnerResponse):
+    """Part of a tool call while the model writes it, for streaming clients: the first
+    carries the call's name, the rest the next part of its arguments (JSON). The
+    ToolCallResponse that completes it carries the same id, and its arguments start
+    with these parts."""
+
+    index: int
+    id: str
+    name: str | None = None
+    arguments: str = ""
+
+
 class FinishedResponse(BaseRunnerResponse):
     pass
 

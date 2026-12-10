@@ -109,6 +109,9 @@ class TextGenerationTaskParams(BaseModel, frozen=True):
     temperature: float | None = None
     top_p: float | None = None
     stream: bool = False
+    # Send tool calls in parts while they are written: only the Chat Completions
+    # stream reads those parts
+    stream_tool_calls: bool = False
     tools: list[dict[str, Any]] | None = None
     bench: bool = False
     use_prefix_cache: bool = False

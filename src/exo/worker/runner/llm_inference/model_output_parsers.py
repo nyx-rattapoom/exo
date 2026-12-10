@@ -1,5 +1,6 @@
 from collections.abc import Generator, Iterator
 from typing import Any
+from uuid import uuid4
 
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
@@ -9,9 +10,14 @@ from exo.shared.types.chunks import (
     GenerationChunk,
     TokenChunk,
     ToolCallChunk,
+    ToolCallDeltaChunk,
 )
 from exo.shared.types.common import ModelId
-from exo.shared.types.worker.runner_response import GenerationResponse, ToolCallResponse
+from exo.shared.types.worker.runner_response import (
+    GenerationResponse,
+    ToolCallDeltaResponse,
+    ToolCallResponse,
+)
 from exo.worker.engines.mlx.models.registry import architecture_for_model_class
 from exo.worker.engines.mlx.types import Model
 from exo.worker.engines.mlx.utils_mlx import (
@@ -20,19 +26,22 @@ from exo.worker.engines.mlx.utils_mlx import (
 from exo.worker.runner.bootstrap import logger
 from exo.worker.runner.llm_inference.tool_parsers import (
     ToolParser,
+    XmlToolCallArgumentStream,
     coerce_tool_calls_to_schemas,
     tool_names,
 )
 
+ParsedResponse = GenerationResponse | ToolCallResponse | ToolCallDeltaResponse
+
 
 def count_reasoning_tokens(
-    responses: Generator[GenerationResponse | ToolCallResponse | None],
-) -> Generator[GenerationResponse | ToolCallResponse | None]:
+    responses: Generator[ParsedResponse | None],
+) -> Generator[ParsedResponse | None]:
     """Count tokens with is_thinking=True and patch the total into Usage on the final response."""
     reasoning_tokens = 0
     for response in responses:
-        if response is None:
-            yield None
+        if response is None or isinstance(response, ToolCallDeltaResponse):
+            yield response
             continue
         if isinstance(response, GenerationResponse) and response.is_thinking:
             reasoning_tokens += 1
@@ -59,7 +68,11 @@ def apply_all_parsers(
     model_type: type[Model],
     model_id: ModelId,
     tools: list[dict[str, Any]] | None,
+    stream_tool_calls: bool = False,
 ) -> Iterator[GenerationChunk | None]:
+    """The chunks of a reply. With stream_tool_calls, a tool call that is being written
+    also goes out in parts (ToolCallDeltaChunk) for streaming clients, where the parser
+    can follow it (see parse_tool_calls)."""
     generator = receiver
 
     normalized_id = model_id.normalize().lower()
@@ -95,7 +108,9 @@ def apply_all_parsers(
             )
 
         if tool_parser:
-            generator = parse_tool_calls(generator, tool_parser, tools)
+            generator = parse_tool_calls(
+                generator, tool_parser, tools, stream_arguments=stream_tool_calls
+            )
 
     generator = count_reasoning_tokens(generator)
 
@@ -119,7 +134,7 @@ def coerce_tool_call_responses(
 
 
 def map_responses_to_chunks(
-    response: GenerationResponse | ToolCallResponse | None, model_id: ModelId
+    response: ParsedResponse | None, model_id: ModelId
 ) -> GenerationChunk | None:
     match response:
         case None:
@@ -154,6 +169,14 @@ def map_responses_to_chunks(
                 model=model_id,
                 usage=response.usage,
                 stats=response.stats,
+            )
+        case ToolCallDeltaResponse():
+            return ToolCallDeltaChunk(
+                model=model_id,
+                index=response.index,
+                id=response.id,
+                name=response.name,
+                arguments=response.arguments,
             )
 
 
@@ -216,10 +239,20 @@ def parse_tool_calls(
     responses: Generator[GenerationResponse | None],
     tool_parser: ToolParser,
     tools: list[dict[str, Any]] | None,
-) -> Generator[GenerationResponse | ToolCallResponse | None]:
+    stream_arguments: bool = False,
+) -> Generator[ParsedResponse | None]:
+    """Tool calls out of the model's text. A call is parsed once it is complete; with
+    stream_arguments (and the request's tools), a Qwen3-Coder style call also goes out
+    in parts as it is written (ToolCallDeltaResponse), so that a streaming client sees
+    a large call grow instead of nothing for minutes."""
     in_tool_call = False
     tool_call_text_parts: list[str] = []
     accumulated_tool_calls: list[ToolCallItem] = []
+    # The call being written, followed for streaming: its id, once it has been announced
+    argument_stream: XmlToolCallArgumentStream | None = None
+    streamed_call_id: str | None = None
+    # Calls streamed in part that never parsed: the client has them at their index
+    orphaned_calls = 0
 
     for response in responses:
         if response is None:
@@ -228,10 +261,37 @@ def parse_tool_calls(
 
         if not in_tool_call and response.text.startswith(tool_parser.start_parsing):
             in_tool_call = True
+            if stream_arguments and tools:
+                argument_stream = XmlToolCallArgumentStream(tools)
+                streamed_call_id = None
+
+        if (
+            in_tool_call
+            and argument_stream is not None
+            and not response.text.endswith(tool_parser.end_parsing)
+            and response.finish_reason is None
+        ):
+            text = response.text
+            if not tool_call_text_parts:
+                text = text.removeprefix(tool_parser.start_parsing)
+            name, arguments = argument_stream.feed(text)
+            if name is not None:
+                streamed_call_id = str(uuid4())
+                yield ToolCallDeltaResponse(
+                    index=len(accumulated_tool_calls) + orphaned_calls,
+                    id=streamed_call_id,
+                    name=name,
+                )
+            if arguments and streamed_call_id is not None:
+                yield ToolCallDeltaResponse(
+                    index=len(accumulated_tool_calls) + orphaned_calls,
+                    id=streamed_call_id,
+                    arguments=arguments,
+                )
 
         if (
             not in_tool_call
-            and accumulated_tool_calls
+            and (accumulated_tool_calls or orphaned_calls)
             and (response.stats is not None or response.finish_reason is not None)
         ):
             yield ToolCallResponse(
@@ -254,6 +314,19 @@ def parse_tool_calls(
             logger.info(f"parsed {tool_call_text_parts=} into {parsed=}")
             in_tool_call = False
             tool_call_text_parts = []
+            argument_stream = None
+            if parsed and streamed_call_id is not None:
+                # The client already has the call under this id
+                parsed[0] = parsed[0].model_copy(update={"id": streamed_call_id})
+            elif streamed_call_id is not None:
+                # The client has the call in part and can't take it back: it stays as
+                # it is, and the reply ends with the tool calls
+                logger.warning(
+                    f"tool call {streamed_call_id} was streamed but its text doesn't parse"
+                )
+                orphaned_calls += 1
+                parsed = []
+            streamed_call_id = None
 
             is_terminal = (
                 response.finish_reason is not None or response.stats is not None
@@ -262,7 +335,7 @@ def parse_tool_calls(
                 # What the model wrote isn't a tool call we can read: give it back as text, as
                 # other OpenAI-compatible servers do, rather than failing the request
                 logger.warning(f"tool call parsing failed for text {combined}")
-                if not (accumulated_tool_calls and is_terminal):
+                if not ((accumulated_tool_calls or orphaned_calls) and is_terminal):
                     yield response.model_copy(update={"text": combined, "token": 0})
                     continue
                 # Earlier calls in this turn parsed: without this they would be dropped when
@@ -279,7 +352,7 @@ def parse_tool_calls(
                 )
             else:
                 accumulated_tool_calls.extend(parsed)
-            if accumulated_tool_calls and is_terminal:
+            if (accumulated_tool_calls or orphaned_calls) and is_terminal:
                 yield ToolCallResponse(
                     tool_calls=accumulated_tool_calls,
                     usage=response.usage,
@@ -289,6 +362,11 @@ def parse_tool_calls(
             continue
 
         if response.finish_reason is not None:
+            if streamed_call_id is not None:
+                # The client has the call in part: it stays as it is, cut off
+                logger.info(f"streamed tool call {streamed_call_id} interrupted")
+                yield response.model_copy(update={"text": "", "token": 0})
+                continue
             logger.info(
                 "tool call parsing interrupted, yield partial tool call as text"
             )
