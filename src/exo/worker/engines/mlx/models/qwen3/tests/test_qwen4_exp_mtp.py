@@ -348,9 +348,7 @@ def test_a_checkpoint_head_that_does_not_fit_leaves_the_model_without_one(
         [weights[experts + "gate_proj.weight"], weights[experts + "up_proj.weight"]],
         axis=-2,
     )
-    fused["mtp.layers.0.mlp.experts.down_proj"] = weights[
-        experts + "down_proj.weight"
-    ]
+    fused["mtp.layers.0.mlp.experts.down_proj"] = weights[experts + "down_proj.weight"]
     mx.save_safetensors(str(model_path / "model.safetensors"), fused)
     (model_path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": dict.fromkeys(fused, "model.safetensors")})

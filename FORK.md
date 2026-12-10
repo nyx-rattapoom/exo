@@ -158,7 +158,8 @@ in parentheses where it differs.
   on their own (MTPLX keeps `block_inject_weight` apart but folds the gains); an n-gram `weight_scale` of 1 (oQ) is
   accepted; MTPLX's separate `ngram-table.safetensors` is read (and packed). Without a converted head in
   `~/.exo/mtp/`, the MTP head comes from the checkpoint (an `mtp.safetensors` sidecar or `mtp.*` in the index, folded
-  gains unfolded; `qwen4_exp_mtp.head_weights`). The tokenizer comes from `tokenizer-compat/` when there is one, and for
+  gains unfolded; `qwen4_exp_mtp.head_weights`; one that doesn't load as stored, e.g. Qwen's fused experts, is skipped
+  with a warning). The tokenizer comes from `tokenizer-compat/` when there is one, and for
   a card without `trust_remote_code` a Python-only tokenizer is written from its `tiktoken.model` with Qwen4's
   tokenizer-compat chat template (`engines/mlx/tokenizer_files.py`); the vision path passes the card's
   `trust_remote_code` to the image processor loaders instead of `True`. A row cache and a pipeline
