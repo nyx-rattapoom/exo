@@ -1,23 +1,15 @@
-"""The built-in cards of the third-party Qwen4-35B-A3B packs (oMLX's oQ4e-mtp, MTPLX):
-no remote code, their own n-gram table, the Qwen4 card's sampling defaults and vision,
-and a resident size that leaves out the n-gram table and the MTP head."""
+"""The built-in card of oMLX's Qwen4-35B-A3B oQ4e-mtp conversion: no remote code, its own
+n-gram table, the Qwen4 card's sampling defaults and vision, and a resident size that
+leaves out the n-gram table and the MTP head."""
 
 import tomllib
 from pathlib import Path
-
-import pytest
 
 from exo.shared.constants import RESOURCES_DIR
 from exo.shared.models.model_cards import ModelCard
 
 _CARDS = Path(RESOURCES_DIR) / "inference_model_cards/qwen3"
-_PACKS = [
-    "mlx-community--Qwen4-35B-A3B-oQ4e-mtp",
-    "Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed",
-    "Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Speed",
-    "Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Quality",
-]
-# Each pack's n-gram table: 12,800,286,7xx bytes, outside memory_size
+# The checkpoint's n-gram table: 12,800,286,7xx bytes, outside memory_size
 _TABLE_BYTES = 12_800_286_720
 
 
@@ -27,11 +19,10 @@ def _load(name: str) -> ModelCard:
     )
 
 
-@pytest.mark.parametrize("name", _PACKS)
-def test_a_qwen4_pack_card(name: str) -> None:
-    card = _load(name)
+def test_the_qwen4_oq4e_card() -> None:
+    card = _load("mlx-community--Qwen4-35B-A3B-oQ4e-mtp")
     qwen4 = _load("mlx-community--Qwen4-35B-A3B-4bit")
-    assert card.model_id == name.replace("--", "/")
+    assert card.model_id == "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
     assert not card.trust_remote_code
     assert card.ngram_table_repo() is None
     assert card.model_type == "qwen4_moe"

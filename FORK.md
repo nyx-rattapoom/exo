@@ -152,9 +152,9 @@ in parentheses where it differs.
   since 2026-12-10), `EXO_NGRAM_STATS=1` logs read times. A card's `ngram_table` (2026-12-10)
   names another repo to read the table from (only its table files are downloaded; the packed copy is then under that
   repo's dir name): the built-in card reads the 8-bit conversion's (under a quarter of the 4-bit table's error).
-  Third-party packs (fork issue #7; 2026-12-10) load from a plain download: built-in cards (`trust_remote_code = false`,
-  each on its own n-gram table) for oMLX's `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` and the MTPLX packs
-  (`Youssofal/Qwen4-35B-A3B-MTPLX-{Bare-Speed,Optimized-Speed,Optimized-Quality}`). `sanitize` also detects folded gains
+  Third-party packs (fork issue #7; 2026-12-10) load from a plain download. oMLX's
+  `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` has a built-in card (`trust_remote_code = false`, its own n-gram table);
+  the MTPLX packs (`Youssofal/Qwen4-35B-A3B-MTPLX-*`) have none but load the same way. `sanitize` also detects folded gains
   on their own (MTPLX keeps `block_inject_weight` apart but folds the gains); an n-gram `weight_scale` of 1 (oQ) is
   accepted; MTPLX's separate `ngram-table.safetensors` is read (and packed). Without a converted head in
   `~/.exo/mtp/`, the MTP head comes from the checkpoint (an `mtp.safetensors` sidecar or `mtp.*` in the index, folded
