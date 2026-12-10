@@ -17,6 +17,7 @@ from exo.worker.engines.mlx.models.deepseek_v3.dsml_encoding import (
 )
 from exo.worker.engines.mlx.models.deepseek_v3.parser import parse_deepseek_v32
 from exo.worker.runner.llm_inference.model_output_parsers import (
+    ParsedResponse,
     count_reasoning_tokens,
     parse_thinking_models,
     parse_tool_calls,
@@ -43,10 +44,10 @@ def _queue_source(
 
 
 def _step_until_finish(
-    parser_gen: Generator[GenerationResponse | ToolCallResponse | None],
+    parser_gen: Generator[ParsedResponse | None],
     max_steps: int = 200,
-) -> list[GenerationResponse | ToolCallResponse]:
-    results: list[GenerationResponse | ToolCallResponse] = []
+) -> list[ParsedResponse]:
+    results: list[ParsedResponse] = []
     for _ in range(max_steps):
         try:
             result = next(parser_gen)
@@ -62,11 +63,11 @@ def _step_until_finish(
     return results
 
 
-def _got_finish(results: list[GenerationResponse | ToolCallResponse]) -> bool:
+def _got_finish(results: list[ParsedResponse]) -> bool:
     for r in results:
         if isinstance(r, ToolCallResponse):
             return True
-        if r.finish_reason is not None:
+        if isinstance(r, GenerationResponse) and r.finish_reason is not None:
             return True
     return False
 
@@ -497,7 +498,7 @@ class TestBatchGeneratorSingleNext:
             _make_response("", 2, finish_reason="stop"),
         ]
 
-        collected: list[GenerationResponse | ToolCallResponse] = []
+        collected: list[ParsedResponse] = []
         for token in tokens:
             queue.push(token)
             while (parsed := next(parser, None)) is not None:
@@ -514,7 +515,7 @@ class TestBatchGeneratorSingleNext:
 
 
 def _drain_text(
-    results: list[GenerationResponse | ToolCallResponse],
+    results: list[ParsedResponse],
 ) -> str:
     return "".join(
         r.text

@@ -31,6 +31,7 @@ from exo.api.adapters.chat_completions import (
 )
 from exo.api.types import (
     ChatCompletionChoice,
+    ChatCompletionMessage,
     ChatCompletionRequest,
     ChatCompletionResponse,
     StreamingChoiceResponse,
@@ -712,10 +713,14 @@ def test_the_api_returns_openai_tool_calls_streaming_and_not() -> None:
     streamed = asyncio.run(_streaming(chunks))
     [last] = [choice for choice in streamed if choice.finish_reason is not None]
     assert last.finish_reason == "tool_calls"
+    assert isinstance(last.delta, ChatCompletionMessage)
     [streamed_call] = last.delta.tool_calls or []
     assert streamed_call.function.name == "get_weather"
     assert _arguments(streamed_call) == expected
-    assert all(not choice.delta.content for choice in streamed)
+    assert all(
+        isinstance(choice.delta, ChatCompletionMessage) and not choice.delta.content
+        for choice in streamed
+    )
 
     everything = choice.model_dump_json() + "".join(
         choice.model_dump_json() for choice in streamed
