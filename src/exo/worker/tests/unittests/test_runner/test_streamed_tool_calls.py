@@ -506,7 +506,14 @@ def _chunks_for(
 async def test_other_streaming_apis_still_get_a_call_that_does_not_parse_as_text():
     """Only the Chat Completions stream reads a call in parts: a streaming Claude or
     Responses client gets what the model wrote back as text, as before"""
-    tokens = _tokens(_write_without_path("<html>unfinished page</html>"), 5)
+    # The model wrote the page straight into the call, with no parameter tags: no
+    # parser finds any arguments, and a write with none doesn't parse
+    unparseable = (
+        "<tool_call>\n<function=write>\n<html>unfinished page</html>\n"
+        "</function>\n</tool_call>"
+    )
+    assert QWEN_PARSER.parse(unparseable, TOOLS) is None
+    tokens = _tokens(unparseable, 5)
 
     for read in (_claude_stream_text, _responses_stream_text):
         text = await read(tokens, "stop")
