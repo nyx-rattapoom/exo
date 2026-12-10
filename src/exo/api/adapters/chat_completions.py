@@ -1,6 +1,7 @@
 """OpenAI Chat Completions API adapter for converting requests/responses."""
 
 import base64
+import itertools
 import re
 import time
 from collections.abc import AsyncGenerator
@@ -268,11 +269,13 @@ def _rest_of_tool_calls(
     """What the client doesn't have yet of a reply's tool calls: the rest of the
     arguments of those that streamed while they were written, and the others whole."""
     deltas: list[ToolCallDelta] = []
-    for i, tool in enumerate(tool_calls):
+    taken = {index for index, _ in streamed.values()}
+    free_indices = (index for index in itertools.count() if index not in taken)
+    for tool in tool_calls:
         if tool.id not in streamed:
             deltas.append(
                 ToolCallDelta(
-                    index=i,
+                    index=next(free_indices),
                     id=tool.id,
                     type="function",
                     function=ToolCallFunctionDelta(

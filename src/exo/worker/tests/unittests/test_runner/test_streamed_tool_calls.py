@@ -10,6 +10,7 @@ from typing import Any
 from mlx_lm.tool_parsers import qwen3_coder
 
 from exo.api.adapters.chat_completions import generate_chat_stream
+from exo.api.types import FinishReason
 from exo.shared.models.model_cards import ModelId
 from exo.shared.types.chunks import (
     ErrorChunk,
@@ -280,3 +281,115 @@ async def test_a_streaming_client_puts_the_parsed_call_together():
     assert len(with_tool_calls) > len(tokens) // 2
     assert events[-1]["choices"][0]["finish_reason"] == "tool_calls"
     assert lines[-1] == "data: [DONE]\n\n"
+
+
+def _write_without_path(content: str) -> str:
+    """A write call the model got wrong: it has no path, which the tool requires, so
+    it doesn't parse once complete, though it starts out like any other"""
+    return (
+        "<tool_call>\n<function=write>\n<parameter=content>\n"
+        f"{content}\n</parameter>\n</function>\n</tool_call>"
+    )
+
+
+async def _client_view(
+    tokens: list[str], finish_reason: FinishReason = "stop"
+) -> tuple[dict[int, dict[str, str]], str, str | None]:
+    """What a Chat Completions client puts together from the stream: its tool calls by
+    index, its content and the reply's finish reason"""
+
+    def responses() -> Generator[GenerationResponse | None]:
+        for i, text in enumerate(tokens):
+            yield GenerationResponse(text=text, token=i, usage=None)
+        yield GenerationResponse(
+            text="", token=len(tokens), finish_reason=finish_reason, usage=None
+        )
+
+    chunks = [
+        chunk
+        for response in parse_tool_calls(
+            responses(), QWEN_PARSER, TOOLS, stream_arguments=True
+        )
+        if (chunk := map_responses_to_chunks(response, MODEL)) is not None
+    ]
+    events: list[dict[str, Any]] = [
+        json.loads(line.removeprefix("data: "))
+        async for line in generate_chat_stream(
+            CommandId("client-view"), _chunk_stream(chunks)
+        )
+        if line.startswith("data: {")
+    ]
+    calls: dict[int, dict[str, str]] = {}
+    content = ""
+    finish: str | None = None
+    for event in events:
+        choice: dict[str, Any] = event["choices"][0]
+        delta: dict[str, Any] = choice["delta"]
+        content += delta.get("content") or ""
+        finish = choice.get("finish_reason") or finish
+        parts: list[dict[str, Any]] = delta.get("tool_calls") or []
+        for part in parts:
+            call = calls.setdefault(
+                part["index"], {"id": "", "name": "", "arguments": ""}
+            )
+            call["id"] += part.get("id", "")
+            function: dict[str, str] = part["function"]
+            call["name"] += function.get("name", "")
+            call["arguments"] += function.get("arguments", "")
+    return calls, content, finish
+
+
+BASH_CALL = (
+    "<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n"
+    "</function>\n</tool_call>"
+)
+
+
+async def test_a_call_after_one_that_streamed_and_failed_keeps_its_own_index():
+    tokens = _tokens(_write_without_path(PAGE) + "\n" + BASH_CALL, 5)
+
+    calls, content, finish = await _client_view(tokens)
+
+    # The failed call stays where the client has it, the next one is whole at its own
+    assert set(calls) == {0, 1}
+    assert calls[0]["name"] == "write" and calls[1]["name"] == "bash"
+    assert calls[0]["id"] != calls[1]["id"]
+    assert json.loads(calls[1]["arguments"]) == {"command": "ls -la"}
+    assert "<function=" not in content
+    assert finish == "tool_calls"
+
+
+async def test_a_streamed_call_that_does_not_parse_still_ends_the_reply_as_a_call():
+    tokens = _tokens("Writing.\n" + _write_without_path(PAGE), 5)
+
+    calls, content, finish = await _client_view(tokens)
+
+    assert list(calls) == [0] and calls[0]["name"] == "write"
+    assert content == "Writing.\n"
+    assert finish == "tool_calls"
+
+
+async def test_a_streamed_call_cut_off_by_max_tokens_is_left_cut_off():
+    whole = _write_call("index.html", PAGE)
+    parsed = QWEN_PARSER.parse(whole, TOOLS)
+    assert parsed is not None
+    tokens = _tokens(whole, 5)
+    cut = tokens[: len(tokens) // 2]
+
+    calls, content, finish = await _client_view(cut, "length")
+
+    # As OpenAI does: the call as far as it got, no copy of it as text
+    assert list(calls) == [0] and calls[0]["name"] == "write"
+    assert parsed[0].arguments.startswith(calls[0]["arguments"])
+    assert len(calls[0]["arguments"]) > len(PAGE) // 4
+    assert content == ""
+    assert finish == "length"
+    # Without streaming nothing was sent of the call, so it goes out as text as before
+    collected = [
+        r
+        for r in parse_tool_calls(
+            _responses(cut), QWEN_PARSER, TOOLS, stream_arguments=False
+        )
+        if isinstance(r, GenerationResponse)
+    ]
+    assert "".join(r.text for r in collected).startswith("<tool_call>")

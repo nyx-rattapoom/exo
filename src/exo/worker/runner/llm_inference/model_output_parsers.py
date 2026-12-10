@@ -251,6 +251,8 @@ def parse_tool_calls(
     # The call being written, followed for streaming: its id, once it has been announced
     argument_stream: XmlToolCallArgumentStream | None = None
     streamed_call_id: str | None = None
+    # Calls streamed in part that never parsed: the client has them at their index
+    orphaned_calls = 0
 
     for response in responses:
         if response is None:
@@ -276,18 +278,20 @@ def parse_tool_calls(
             if name is not None:
                 streamed_call_id = str(uuid4())
                 yield ToolCallDeltaResponse(
-                    index=len(accumulated_tool_calls), id=streamed_call_id, name=name
+                    index=len(accumulated_tool_calls) + orphaned_calls,
+                    id=streamed_call_id,
+                    name=name,
                 )
             if arguments and streamed_call_id is not None:
                 yield ToolCallDeltaResponse(
-                    index=len(accumulated_tool_calls),
+                    index=len(accumulated_tool_calls) + orphaned_calls,
                     id=streamed_call_id,
                     arguments=arguments,
                 )
 
         if (
             not in_tool_call
-            and accumulated_tool_calls
+            and (accumulated_tool_calls or orphaned_calls)
             and (response.stats is not None or response.finish_reason is not None)
         ):
             yield ToolCallResponse(
@@ -315,9 +319,13 @@ def parse_tool_calls(
                 # The client already has the call under this id
                 parsed[0] = parsed[0].model_copy(update={"id": streamed_call_id})
             elif streamed_call_id is not None:
+                # The client has the call in part and can't take it back: it stays as
+                # it is, and the reply ends with the tool calls
                 logger.warning(
                     f"tool call {streamed_call_id} was streamed but its text doesn't parse"
                 )
+                orphaned_calls += 1
+                parsed = []
             streamed_call_id = None
 
             is_terminal = (
@@ -327,7 +335,7 @@ def parse_tool_calls(
                 # What the model wrote isn't a tool call we can read: give it back as text, as
                 # other OpenAI-compatible servers do, rather than failing the request
                 logger.warning(f"tool call parsing failed for text {combined}")
-                if not (accumulated_tool_calls and is_terminal):
+                if not ((accumulated_tool_calls or orphaned_calls) and is_terminal):
                     yield response.model_copy(update={"text": combined, "token": 0})
                     continue
                 # Earlier calls in this turn parsed: without this they would be dropped when
@@ -344,7 +352,7 @@ def parse_tool_calls(
                 )
             else:
                 accumulated_tool_calls.extend(parsed)
-            if accumulated_tool_calls and is_terminal:
+            if (accumulated_tool_calls or orphaned_calls) and is_terminal:
                 yield ToolCallResponse(
                     tool_calls=accumulated_tool_calls,
                     usage=response.usage,
@@ -354,6 +362,11 @@ def parse_tool_calls(
             continue
 
         if response.finish_reason is not None:
+            if streamed_call_id is not None:
+                # The client has the call in part: it stays as it is, cut off
+                logger.info(f"streamed tool call {streamed_call_id} interrupted")
+                yield response.model_copy(update={"text": "", "token": 0})
+                continue
             logger.info(
                 "tool call parsing interrupted, yield partial tool call as text"
             )
