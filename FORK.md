@@ -151,7 +151,8 @@ in parentheses where it differs.
   bit-identical to the checkpoint's rows; without a usable copy the rows are read from the checkpoint, with a warning,
   since 2026-12-10), `EXO_NGRAM_STATS=1` logs read times. A card's `ngram_table` (2026-12-10)
   names another repo to read the table from (only its table files are downloaded; the packed copy is then under that
-  repo's dir name): the built-in card reads the 8-bit conversion's (under a quarter of the 4-bit table's error).
+  repo's dir name): the built-in card reads oMLX's oQ8e conversion's (8-bit, group 32; since 2026-12-10, before that
+  mlx-community's 8-bit: about 12 % less error against BF16 at the same speed and memory).
   Since 2026-12-10 Qwen4 is its own `qwen4` family (cards in `inference_model_cards/qwen4/`); the `qwen4_exp` model,
   its sharding and post-load step, which Qwen3.8-Flash-Next (the `qwen3` family) also uses, live in `models/qwen4/`.
   Third-party packs (fork issue #7; 2026-12-10) load from a plain download. oMLX's
