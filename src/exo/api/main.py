@@ -1296,7 +1296,9 @@ class API:
         """OpenAI Chat Completions API - adapter."""
         task_params = await chat_request_to_text_generation(payload)
         validated_model = await self._validate_model_has_instance(task_params.model)
-        task_params = task_params.model_copy(update={"model": validated_model})
+        task_params = task_params.model_copy(
+            update={"model": validated_model, "stream_tool_calls": payload.stream}
+        )
 
         stream = await self._start_text(task_params)
 

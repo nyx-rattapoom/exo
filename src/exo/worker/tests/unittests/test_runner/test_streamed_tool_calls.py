@@ -10,7 +10,21 @@ from typing import Any
 from mlx_lm.tool_parsers import qwen3_coder
 
 from exo.api.adapters.chat_completions import generate_chat_stream
+from exo.api.adapters.claude import (
+    claude_request_to_text_generation,
+    generate_claude_stream,
+)
+from exo.api.adapters.responses import (
+    generate_responses_stream,
+    responses_request_to_text_generation,
+)
 from exo.api.types import FinishReason
+from exo.api.types.claude_api import (
+    ClaudeMessage,
+    ClaudeMessagesRequest,
+    ClaudeToolDefinition,
+)
+from exo.api.types.openai_responses import ResponsesRequest
 from exo.shared.models.model_cards import ModelId
 from exo.shared.types.chunks import (
     ErrorChunk,
@@ -21,6 +35,7 @@ from exo.shared.types.chunks import (
     ToolCallDeltaChunk,
 )
 from exo.shared.types.common import CommandId
+from exo.shared.types.text_generation import TextGenerationTaskParams
 from exo.shared.types.worker.runner_response import (
     GenerationResponse,
     ToolCallDeltaResponse,
@@ -393,3 +408,116 @@ async def test_a_streamed_call_cut_off_by_max_tokens_is_left_cut_off():
         if isinstance(r, GenerationResponse)
     ]
     assert "".join(r.text for r in collected).startswith("<tool_call>")
+
+
+WRITE_SCHEMA: dict[str, Any] = TOOLS[0]["function"]["parameters"]
+
+
+async def _claude_stream_text(tokens: list[str], finish_reason: FinishReason) -> str:
+    """The text a streaming Claude Messages client reads of the reply"""
+    params = await claude_request_to_text_generation(
+        ClaudeMessagesRequest(
+            model=MODEL,
+            max_tokens=100,
+            messages=[ClaudeMessage(role="user", content="write the page")],
+            stream=True,
+            tools=[ClaudeToolDefinition(name="write", input_schema=WRITE_SCHEMA)],
+        )
+    )
+    chunks = _chunks_for(params, tokens, finish_reason)
+    text = ""
+    async for line in generate_claude_stream(
+        CommandId("claude"), MODEL, _whole_calls_stream(chunks)
+    ):
+        data = line.partition("data: ")[2].strip()
+        event: dict[str, Any] = json.loads(data) if data else {}
+        if event.get("type") == "content_block_delta":
+            delta: dict[str, Any] = event["delta"]
+            if delta.get("type") == "text_delta":
+                text += delta["text"]
+        assert not (
+            event.get("type") == "message_delta"
+            and event["delta"].get("stop_reason") == "tool_use"
+        )
+    return text
+
+
+async def _responses_stream_text(tokens: list[str], finish_reason: FinishReason) -> str:
+    """The text a streaming Responses client reads of the reply"""
+    params = await responses_request_to_text_generation(
+        ResponsesRequest(
+            model=MODEL,
+            input="write the page",
+            stream=True,
+            tools=[{"type": "function", "name": "write", "parameters": WRITE_SCHEMA}],
+        )
+    )
+    chunks = _chunks_for(params, tokens, finish_reason)
+    text = ""
+    async for line in generate_responses_stream(
+        CommandId("responses"), MODEL, _whole_calls_stream(chunks)
+    ):
+        data = line.partition("data: ")[2].strip()
+        event: dict[str, Any] = json.loads(data) if data else {}
+        if event.get("type") == "response.output_text.delta":
+            text += event["delta"]
+        assert event.get("type") != "response.output_item.added" or (
+            event["item"].get("type") != "function_call"
+        )
+    return text
+
+
+async def _whole_calls_stream(
+    chunks: list[GenerationChunk],
+) -> AsyncGenerator[
+    ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk, None
+]:
+    for chunk in chunks:
+        # No parts of a call for a request other than a Chat Completions stream
+        assert not isinstance(chunk, ToolCallDeltaChunk)
+        if isinstance(chunk, (TokenChunk, ToolCallChunk, ErrorChunk)):
+            yield chunk
+
+
+def _chunks_for(
+    params: TextGenerationTaskParams, tokens: list[str], finish_reason: FinishReason
+) -> list[GenerationChunk]:
+    """The chunks the runner makes of `tokens` for a request with these params"""
+
+    def responses() -> Generator[GenerationResponse | None]:
+        for i, text in enumerate(tokens):
+            yield GenerationResponse(text=text, token=i, usage=None)
+        yield GenerationResponse(
+            text="", token=len(tokens), finish_reason=finish_reason, usage=None
+        )
+
+    return [
+        chunk
+        for response in parse_tool_calls(
+            responses(),
+            QWEN_PARSER,
+            params.tools,
+            stream_arguments=params.stream_tool_calls,
+        )
+        if (chunk := map_responses_to_chunks(response, MODEL)) is not None
+    ]
+
+
+async def test_other_streaming_apis_still_get_a_call_that_does_not_parse_as_text():
+    """Only the Chat Completions stream reads a call in parts: a streaming Claude or
+    Responses client gets what the model wrote back as text, as before"""
+    tokens = _tokens(_write_without_path("<html>unfinished page</html>"), 5)
+
+    for read in (_claude_stream_text, _responses_stream_text):
+        text = await read(tokens, "stop")
+        assert "<function=write>" in text
+        assert "<html>unfinished page</html>" in text
+
+
+async def test_other_streaming_apis_still_get_a_call_cut_off_by_max_tokens_as_text():
+    tokens = _tokens(_write_call("index.html", PAGE), 5)
+    cut = tokens[: len(tokens) // 2]
+
+    for read in (_claude_stream_text, _responses_stream_text):
+        text = await read(cut, "length")
+        assert text == "".join(cut)
