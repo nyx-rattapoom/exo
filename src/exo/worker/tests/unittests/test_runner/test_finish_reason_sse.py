@@ -498,7 +498,7 @@ class TestBatchGeneratorSingleNext:
             _make_response("", 2, finish_reason="stop"),
         ]
 
-        collected: list[GenerationResponse | ToolCallResponse] = []
+        collected: list[ParsedResponse] = []
         for token in tokens:
             queue.push(token)
             while (parsed := next(parser, None)) is not None:
@@ -515,7 +515,7 @@ class TestBatchGeneratorSingleNext:
 
 
 def _drain_text(
-    results: list[GenerationResponse | ToolCallResponse],
+    results: list[ParsedResponse],
 ) -> str:
     return "".join(
         r.text
