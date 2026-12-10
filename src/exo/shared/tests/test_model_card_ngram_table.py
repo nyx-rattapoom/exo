@@ -9,7 +9,7 @@ from exo.shared.types.common import ModelId
 
 _QWEN4 = (
     Path(RESOURCES_DIR)
-    / "inference_model_cards/qwen3/mlx-community--Qwen4-35B-A3B-4bit.toml"
+    / "inference_model_cards/qwen4/mlx-community--Qwen4-35B-A3B-4bit.toml"
 )
 
 
@@ -40,6 +40,6 @@ def test_ngram_table_names_another_repo() -> None:
     assert _card(ngram_table="fake-org/tiny-4bit").ngram_table_repo() is None
 
 
-def test_the_qwen4_card_reads_the_8bit_table() -> None:
+def test_the_qwen4_card_reads_the_oq8e_table() -> None:
     card = ModelCard.model_validate(tomllib.loads(_QWEN4.read_text()))
-    assert card.ngram_table_repo() == ModelId("mlx-community/Qwen4-35B-A3B-8bit")
+    assert card.ngram_table_repo() == ModelId("mlx-community/Qwen4-35B-A3B-oQ8e-mtp")

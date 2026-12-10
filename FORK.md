@@ -138,7 +138,7 @@ in parentheses where it differs.
   fix itself is upstream now (see below); the test stays as the gate, since the type checker cannot see the
   tuple shape. Since the merge it also accepts `None` `left_padding`/`lengths`.
 
-- **Qwen4 MoE (Qwen4-35B-A3B)** (`models/qwen3/`, `vision.py`, `scripts/`; 2026-12-04/05, on top of
+- **Qwen4 MoE (Qwen4-35B-A3B)** (`models/qwen4/`, `vision.py`, `scripts/`; 2026-12-04/05, on top of
   exo#2608–#2610, see the PR table below; not upstream) — config `model_type: qwen4_moe` is the `qwen4_exp` architecture:
   `Qwen4MoeModel` + registry, the per-head n-gram table layout of mlx-community's conversions, the vision tower
   under `model.vision_tower.` with its Conv3d patch embedding unflattened, the template's reasoning efforts
@@ -147,14 +147,29 @@ in parentheses where it differs.
   to `1 + w`): unfixed, the load misses 80 tensors and every q/k/indexer/HC/PLE norm silently computes `2 + w`.
   The MTP head's `observe` embeds through `patch_embed_tokens`'s `__wrapped__` (the vision request's patched
   embedding is stateful). Opt-in n-gram knobs: `EXO_NGRAM_PACKED=1` reads a row-interleaved copy written by
-  `scripts/pack_ngram_table.py` to `~/.exo/ngram/<model>/` (refused if the checkpoint files changed since; proven
-  bit-identical to the checkpoint's rows), `EXO_NGRAM_STATS=1` logs read times. A card's `ngram_table` (2026-12-10)
+  `scripts/pack_ngram_table.py` to `~/.exo/ngram/<model>/` (not used if the checkpoint files changed since; proven
+  bit-identical to the checkpoint's rows; without a usable copy the rows are read from the checkpoint, with a warning,
+  since 2026-12-10), `EXO_NGRAM_STATS=1` logs read times. A card's `ngram_table` (2026-12-10)
   names another repo to read the table from (only its table files are downloaded; the packed copy is then under that
-  repo's dir name): the built-in card reads the 8-bit conversion's (under a quarter of the 4-bit table's error). A row cache and a pipeline
+  repo's dir name): the built-in card reads oMLX's oQ8e conversion's (8-bit, group 32; since 2026-12-10, before that
+  mlx-community's 8-bit: about 12 % less error against BF16 at the same speed and memory).
+  Since 2026-12-10 Qwen4 is its own `qwen4` family (cards in `inference_model_cards/qwen4/`); the `qwen4_exp` model,
+  its sharding and post-load step, which Qwen3.8-Flash-Next (the `qwen3` family) also uses, live in `models/qwen4/`.
+  Third-party packs (fork issue #7; 2026-12-10) load from a plain download. oMLX's
+  `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` has a built-in card (`trust_remote_code = false`, its own n-gram table);
+  the MTPLX packs (`Youssofal/Qwen4-35B-A3B-MTPLX-*`) have none but load the same way. `sanitize` also detects folded gains
+  on their own (MTPLX keeps `block_inject_weight` apart but folds the gains); an n-gram `weight_scale` of 1 (oQ) is
+  accepted; MTPLX's separate `ngram-table.safetensors` is read (and packed). Without a converted head in
+  `~/.exo/mtp/`, the MTP head comes from the checkpoint (an `mtp.safetensors` sidecar or `mtp.*` in the index, folded
+  gains unfolded; `qwen4_exp_mtp.head_weights`; one that doesn't load as stored, e.g. Qwen's fused experts, is skipped
+  with a warning). The tokenizer comes from `tokenizer-compat/` when there is one, and for
+  a card without `trust_remote_code` a Python-only tokenizer is written from its `tiktoken.model` with Qwen4's
+  tokenizer-compat chat template (`engines/mlx/tokenizer_files.py`); the vision path passes the card's
+  `trust_remote_code` to the image processor loaders instead of `True`. A row cache and a pipeline
   layer-split override were tried and removed (slower; the 18/22 split runs out of memory at 128k). Measured:
   128k + MTP + vision pass at the default 20/20 split; prefill ~half Ornith's, 128k decode +17 %.
 - **Turn-boundary recurrent-state checkpoints** (`engines/mlx/cache.py`, `generator/generate.py`, `mtp/decode.py`,
-  `models/qwen3/qwen4_exp.py`, `test_turn_checkpoints.py`; 2026-12-06; not upstream) — for hybrid models (a top-level
+  `models/qwen4/qwen4_exp.py`, `test_turn_checkpoints.py`; 2026-12-06; not upstream) — for hybrid models (a top-level
   `ArraysCache`) whose tokenizer has `<|im_start|>` (Qwen3.6/Ornith and Qwen4, also Qwen3-Next/Qwen3.5-style hybrids)
   prefill also ends a chunk and snapshots the GDN/`ArraysCache` state at the end of the system prompt (the root,
   pinned: after every leading system message, since Qwen4's template puts the effort and tools in one of their own;
@@ -175,7 +190,7 @@ in parentheses where it differs.
   Same graph, same bits. `EXO_SUBMIT_EVERY` sets the layers per part, `0` turns it off. Not under tensor
   parallelism (a rank would start its GPU before the others reach the all-reduces). strata-mlx measured −2.4–3.0 ms
   per one-token pass on an M4 Max.
-- **Sparse prefill attention for Qwen4** (`models/qwen3/qwen4_exp.py` `Attention._prefill`,
+- **Sparse prefill attention for Qwen4** (`models/qwen4/qwen4_exp.py` `Attention._prefill`,
   `QSAIndexer.select_cells`; 2026-12-07; after strata-mlx `attention.py`; not upstream) — once a prefill chunk's keys
   (cached plus new) reach `EXO_QSA_SPARSE_PREFILL_FROM` (default 36864, where the two paths cross on an M4; strata-mlx
   uses 12k on an M4 Max), each query row attends to the keys the indexer
@@ -190,7 +205,7 @@ in parentheses where it differs.
   32k (in the dense chunks, cause not found), +10 % at 64k, +49 % at 128k and +81 % at 160k (time to first token 20.5 →
   11.4 min); peak memory, decode and Ornith were unchanged. Gated by `test_qwen4_exp_sliced_prefill.py` (parity with the
   dense path across chunk and part boundaries, at the threshold edge and on two pipeline stages).
-- **Fused MoE router** (`engines/mlx/moe_router.py`, `patches/fused_moe_router.py`, `models/qwen3/qwen4_exp.py`
+- **Fused MoE router** (`engines/mlx/moe_router.py`, `patches/fused_moe_router.py`, `models/qwen4/qwen4_exp.py`
   `SparseMoeBlock`; 2026-12-08; after oMLX `patches/qwen35_moe_router.py`; not upstream) — for rows of up to 8 (decode
   and MTP verify) on a Metal GPU stream, one `mx.fast.metal_kernel` launch per row, on that stream, does the top-k,
   gather and renormalisation that follow the router softmax (mlx-lm's `Qwen3NextSparseMoeBlock`, so Qwen3.6/Ornith and

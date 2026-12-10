@@ -40,7 +40,7 @@ from typing import cast
 import mlx.core as mx
 import numpy as np
 
-from exo.worker.engines.mlx.models.qwen3.qwen4_exp_mtp import (
+from exo.worker.engines.mlx.models.qwen4.qwen4_exp_mtp import (
     DRAFT_VOCAB_FILE,
     mtp_weights_path,
 )

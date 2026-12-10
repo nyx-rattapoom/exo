@@ -1,0 +1,41 @@
+model_id = "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
+n_layers = 40
+hidden_size = 2048
+num_key_value_heads = 2
+supports_tensor = true
+tasks = ["TextGeneration"]
+family = "qwen"
+model_type = "qwen4_moe"
+quantization = "oQ4e"
+base_model = "Qwen4 35B A3B"
+capabilities = ["text", "thinking", "thinking_toggle", "vision"]
+reasoning_dialect = "post_last_user"
+context_length = 262144
+backends = ["MlxMetal"]
+trust_remote_code = false
+# oMLX oQe mixed precision: 4/6/8-bit by layer sensitivity with importance-matrix rounding,
+# about 4.96 bits a weight. The repo's tokenizer and processors are Python (auto_map);
+# none of it runs: the tokenizer is written from its tiktoken.model and tokenizer_config.json,
+# with Qwen4's tokenizer-compat chat template (exo.worker.engines.mlx.tokenizer_files).
+# The n-gram table (4-bit, group 32, a weight_scale of 1) is read from this checkpoint's own
+# files. The MTP head is the checkpoint's mtp.* tensors, attached on the last stage.
+# memory_size: every tensor but the n-gram table (read from the files while running) and
+# the MTP head (loaded apart), from the safetensors headers at revision b2ba2a33.
+[storage_size]
+in_bytes = 35221034500
+[memory_size]
+in_bytes = 21904671736
+
+[vision]
+image_token_id = 248056
+model_type = "qwen4_moe"
+weights_repo = "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
+
+# Source: https://huggingface.co/Qwen/Qwen4-35B-A3B (generation_config.json)
+[sampling_defaults]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+repetition_penalty = 1.0
+presence_penalty = 0.0

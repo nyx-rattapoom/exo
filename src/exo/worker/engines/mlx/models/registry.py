@@ -40,6 +40,7 @@ from exo.worker.engines.mlx.models.minimax.family import FAMILY as MINIMAX
 from exo.worker.engines.mlx.models.muse_spark.family import FAMILY as MUSE_SPARK
 from exo.worker.engines.mlx.models.nemotron_h.family import FAMILY as NEMOTRON_H
 from exo.worker.engines.mlx.models.qwen3.family import FAMILY as QWEN3
+from exo.worker.engines.mlx.models.qwen4.family import FAMILY as QWEN4
 from exo.worker.engines.mlx.models.spec_registry import FAMILY_SPECS
 from exo.worker.engines.mlx.models.step.family import FAMILY as STEP
 
@@ -50,6 +51,7 @@ FAMILIES: tuple[ModelFamily, ...] = (
     GLM,
     GPT_OSS,
     QWEN3,
+    QWEN4,
     GEMMA,
     DEEPSEEK_V3,
     DEEPSEEK_V41,

@@ -19,7 +19,7 @@ from mlx_lm.models.qwen3_5_moe import Model as Qwen3_5MoeModel
 from mlx_lm.models.qwen3_next import Qwen3NextSparseMoeBlock
 
 from exo.worker.engines.mlx import moe_router
-from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
+from exo.worker.engines.mlx.models.qwen4.qwen4_exp import (
     Qwen4MoeModel,
     SparseMoeBlock,
     TextArgs,
@@ -465,7 +465,7 @@ def test_qwen3_6_moe_model_gives_the_same_bits(
 def test_qwen4_moe_model_gives_the_same_bits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from exo.worker.engines.mlx.models.qwen3.tests.test_qwen4_exp import (
+    from exo.worker.engines.mlx.models.qwen4.tests.test_qwen4_exp import (
         TINY,
         _attached_tiny_model,
     )

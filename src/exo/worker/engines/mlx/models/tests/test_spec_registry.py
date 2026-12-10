@@ -132,7 +132,8 @@ _CARDS = [card for _, card in _CARD_FILES]
 
 
 def test_there_are_builtin_cards() -> None:
-    assert len(_CARDS) == 159  # + mlx-community/Qwen4-35B-A3B-4bit
+    # + mlx-community/Qwen4-35B-A3B-4bit and its oQ4e-mtp
+    assert len(_CARDS) == 160
 
 
 @pytest.mark.parametrize(

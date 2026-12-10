@@ -18,7 +18,7 @@ import pytest
 from mlx.utils import tree_flatten, tree_map
 
 from exo.worker.engines.mlx.models import registry
-from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
+from exo.worker.engines.mlx.models.qwen4.qwen4_exp import (
     IntArray,
     Model,
     ModelArgs,

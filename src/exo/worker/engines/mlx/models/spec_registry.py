@@ -21,6 +21,7 @@ from exo.worker.engines.mlx.models.minimax.spec import SPEC as MINIMAX
 from exo.worker.engines.mlx.models.muse_spark.spec import SPEC as MUSE_SPARK
 from exo.worker.engines.mlx.models.nemotron_h.spec import SPEC as NEMOTRON_H
 from exo.worker.engines.mlx.models.qwen3.spec import SPEC as QWEN3
+from exo.worker.engines.mlx.models.qwen4.spec import SPEC as QWEN4
 from exo.worker.engines.mlx.models.spec import FamilySpec, PlacementRules
 from exo.worker.engines.mlx.models.step.spec import SPEC as STEP
 
@@ -32,6 +33,7 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
     GLM,
     GPT_OSS,
     QWEN3,
+    QWEN4,
     GEMMA,
     DEEPSEEK_V3,
     DEEPSEEK_V41,

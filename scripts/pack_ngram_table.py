@@ -14,11 +14,11 @@ from typing import cast
 
 import numpy as np
 
-from exo.worker.engines.mlx.models.qwen3.qwen4_exp import (
-    _SHARD_KEY,  # pyright: ignore[reportPrivateUsage]
+from exo.worker.engines.mlx.models.qwen4.qwen4_exp import (
     NGramHasher,
     NGramTable,
     TextArgs,
+    ngram_table_prefixes,
     packed_table_path,
     write_packed_table,
 )
@@ -35,20 +35,7 @@ def main() -> None:
     text = cast(dict[str, object], config.get("text_config", config))
     args = TextArgs.from_dict(text)
     width = args.ple_dim // NGramHasher(args, 0).ngram_heads
-    weight_map = cast(
-        dict[str, str],
-        json.loads((model_dir / "model.safetensors.index.json").read_text())[
-            "weight_map"
-        ],
-    )
-    prefixes = sorted(
-        {
-            match["prefix"]
-            for key in weight_map
-            if (match := _SHARD_KEY.match(key)) is not None
-            and not key.startswith("mtp.")
-        }
-    )
+    prefixes = ngram_table_prefixes(model_dir)
     for prefix in prefixes:
         table = NGramTable(model_dir, prefix, width)
         out = packed_table_path(model_dir, prefix)

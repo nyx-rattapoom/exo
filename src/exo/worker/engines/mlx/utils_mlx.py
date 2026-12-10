@@ -82,6 +82,12 @@ from exo.worker.engines.mlx.sharding.submit import (
     submit_every,
     submit_forward_in_parts,
 )
+from exo.worker.engines.mlx.tokenizer_files import (
+    TIKTOKEN_FILE,
+    needs_tiktoken_conversion,
+    tokenizer_files_dir,
+    write_tiktoken_tokenizer_files,
+)
 from exo.worker.engines.mlx.types import Model
 from exo.worker.runner.bootstrap import logger
 
@@ -307,8 +313,9 @@ def load_mlx_items(
 
         vision_start_time = time.perf_counter()
         try:
+            card = bound_instance.bound_shard.model_card
             vision_processor: VisionProcessor | None = VisionProcessor(
-                vision_config, bound_instance.bound_shard.model_card.weights_model_id()
+                vision_config, card.weights_model_id(), card.trust_remote_code
             )
             vision_processor.load()
             logger.info(
@@ -463,12 +470,26 @@ def load_tokenizer_for_model_id(
     if tokenizer_loader is not None:
         tokenizer = tokenizer_loader.load(model_path, eos_token_ids)
     else:
-        # We should really consider going back to mlx lm load to get tokenizer
-        tokenizer = load_tokenizer(
-            model_path,
-            tokenizer_config_extra={"trust_remote_code": trust_remote_code},
-            eos_token_ids=eos_token_ids,
-        )
+        # A checkpoint whose tokenizer is Python may also ship plain files (Qwen4's
+        # tokenizer-compat/), or, without remote code, get them from its data
+        # (tokenizer_files.py)
+        tokenizer_dir = tokenizer_files_dir(model_path)
+        with tempfile.TemporaryDirectory() as scratch:
+            if not trust_remote_code and needs_tiktoken_conversion(tokenizer_dir):
+                write_tiktoken_tokenizer_files(tokenizer_dir, Path(scratch))
+                logger.info(
+                    f"Tokenizer of {model_path} written from its {TIKTOKEN_FILE} "
+                    "without running its code"
+                )
+                tokenizer_dir = Path(scratch)
+            elif tokenizer_dir != model_path:
+                logger.info(f"Tokenizer from {tokenizer_dir}")
+            # We should really consider going back to mlx lm load to get tokenizer
+            tokenizer = load_tokenizer(
+                tokenizer_dir,
+                tokenizer_config_extra={"trust_remote_code": trust_remote_code},
+                eos_token_ids=eos_token_ids,
+            )
     add_eos_tokens(tokenizer, added_eos_tokens_for_model_id(model_id))
 
     return tokenizer

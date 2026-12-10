@@ -12,17 +12,19 @@ capabilities = ["text", "thinking", "thinking_toggle", "vision"]
 reasoning_dialect = "post_last_user"
 context_length = 262144
 backends = ["MlxMetal"]
-# The hashed n-gram table is read from the 8-bit conversion (under a quarter of the 4-bit
-# table's error; prefill 7-12% slower): only its 5 files holding the table (26.2 GB) are
-# downloaded, and storage_size counts them. Remove ngram_table to read this checkpoint's own.
-# Deleting this model leaves the table-only mlx-community--Qwen4-35B-A3B-8bit dir on disk;
-# deleting that dir makes this model incomplete (its table is downloaded again).
-ngram_table = "mlx-community/Qwen4-35B-A3B-8bit"
+# The hashed n-gram table is read from oMLX's oQ8e conversion (8-bit, group 32: about 12%
+# less error against BF16 than mlx-community's 8-bit table, at the same speed and memory;
+# prefill 6-13% slower than with this checkpoint's own 4-bit table): only its 6 files holding
+# the table (30.4 GB) are downloaded, and storage_size counts them. Remove ngram_table to
+# read this checkpoint's own. Deleting this model leaves the table-only
+# mlx-community--Qwen4-35B-A3B-oQ8e-mtp dir on disk; deleting that dir makes this model
+# incomplete (its table is downloaded again).
+ngram_table = "mlx-community/Qwen4-35B-A3B-oQ8e-mtp"
 # The hashed n-gram table stays in the downloaded files: its rows are read while running,
 # so memory_size leaves it out. The MTP head is not in this conversion;
 # scripts/convert_qwen4_exp_mtp.py --repo Qwen/Qwen4-35B-A3B adds it.
 [storage_size]
-in_bytes = 58425424110
+in_bytes = 62574831764
 [memory_size]
 in_bytes = 20634411744
 
