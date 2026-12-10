@@ -16,6 +16,7 @@ from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
 from typing import cast
 
+import loguru
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
@@ -322,6 +323,48 @@ def test_the_head_comes_from_the_checkpoint_without_a_converted_one(
     found = qwen4_exp_mtp.head_weights(model_path)
     assert found is not None and found[1] == str(converted)
     assert all(_same(found[0][k], other[k]) for k in gains)
+
+
+def test_a_checkpoint_head_that_does_not_fit_leaves_the_model_without_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Qwen's own release stores the head's experts fused (experts.gate_up_proj,
+    experts.down_proj), which the head doesn't load as stored: the model loads without a
+    head, with a warning naming the conversion script."""
+    model = _attached_tiny_model(tmp_path / "model")
+    args = model.language_model.args
+    model_path = tmp_path / "Qwen--tiny"
+    model_path.mkdir()
+    monkeypatch.setattr(qwen4_exp_mtp, "MTP_ROOT", tmp_path / "mtp")
+    weights = {
+        "mtp." + k: v
+        for k, v in cast(
+            list[tuple[str, mx.array]], tree_flatten(_random_head(args).parameters())
+        )
+    }
+    experts = "mtp.layers.0.mlp.switch_mlp."
+    fused = {k: v for k, v in weights.items() if not k.startswith(experts)}
+    fused["mtp.layers.0.mlp.experts.gate_up_proj"] = mx.concatenate(
+        [weights[experts + "gate_proj.weight"], weights[experts + "up_proj.weight"]],
+        axis=-2,
+    )
+    fused["mtp.layers.0.mlp.experts.down_proj"] = weights[
+        experts + "down_proj.weight"
+    ]
+    mx.save_safetensors(str(model_path / "model.safetensors"), fused)
+    (model_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(fused, "model.safetensors")})
+    )
+
+    warnings: list[str] = []
+    sink = loguru.logger.add(lambda m: warnings.append(str(m)), level="WARNING")
+    try:
+        assert not attach_mtp(model, model_path)
+    finally:
+        loguru.logger.remove(sink)
+    assert model.language_model.mtp is None
+    assert len(model.make_cache()) == len(model.layers)
+    assert any("scripts/convert_qwen4_exp_mtp.py" in m for m in warnings)
 
 
 def _with_head(tmp_path: Path, model_class: type[Model] = Model) -> Model:

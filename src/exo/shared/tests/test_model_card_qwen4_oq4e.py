@@ -8,7 +8,7 @@ from pathlib import Path
 from exo.shared.constants import RESOURCES_DIR
 from exo.shared.models.model_cards import ModelCard
 
-_CARDS = Path(RESOURCES_DIR) / "inference_model_cards/qwen3"
+_CARDS = Path(RESOURCES_DIR) / "inference_model_cards/qwen4"
 # The checkpoint's n-gram table: 12,800,286,7xx bytes, outside memory_size
 _TABLE_BYTES = 12_800_286_720
 

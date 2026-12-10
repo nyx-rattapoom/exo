@@ -374,7 +374,9 @@ class MTPTracker:
 
 def attach_mtp(model: Model, model_path: Path) -> bool:
     """Attach the head (head_weights) on this rank if it holds the last pipeline stage (or
-    the whole model) and there is one. Tensor parallelism is left alone."""
+    the whole model) and there is one that loads. A checkpoint whose ``mtp.*`` tensors
+    don't fit the head as stored (Qwen's release, fused experts) loads without it. Tensor
+    parallelism is left alone."""
     if os.environ.get("EXO_QWEN4_EXP_MTP", "1").strip().lower() in ("0", "false", "no"):
         return False
     if model.model.tensor_group is not None or not model.spec_is_last_stage():
@@ -386,7 +388,14 @@ def attach_mtp(model: Model, model_path: Path) -> bool:
 
     weights, origin = found
     text = model.language_model
-    head = load_mtp_head(text.args, weights)
+    try:
+        head = load_mtp_head(text.args, weights)
+    except ValueError as error:
+        logger.warning(
+            f"MTP head from {origin} not loaded ({error}); convert it with "
+            "scripts/convert_qwen4_exp_mtp.py for speculative decoding"
+        )
+        return False
     vocab: tuple[mx.array, nn.Module] | None = None
     vocab_path = mtp_weights_path(model_path).with_name(DRAFT_VOCAB_FILE)
     if vocab_path.exists() and not text.args.tie_word_embeddings:

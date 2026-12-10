@@ -41,7 +41,8 @@ def _attach_ngram_table(model: nn.Module, model_path: Path, card: ModelCard) -> 
         model_path,
         table_path=None if table_repo is None else build_ngram_table_path(table_repo),
     )
-    # The MTP head for speculative decoding, when it has been converted (qwen4_exp_mtp.py)
+    # The MTP head for speculative decoding: converted, or the checkpoint's own when it
+    # loads as stored (qwen4_exp_mtp.attach_mtp)
     attach_mtp(model, model_path)
 
 

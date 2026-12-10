@@ -9,7 +9,7 @@ from exo.shared.types.common import ModelId
 
 _QWEN4 = (
     Path(RESOURCES_DIR)
-    / "inference_model_cards/qwen3/mlx-community--Qwen4-35B-A3B-4bit.toml"
+    / "inference_model_cards/qwen4/mlx-community--Qwen4-35B-A3B-4bit.toml"
 )
 
 
