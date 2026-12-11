@@ -239,6 +239,22 @@ in parentheses where it differs.
   2026-12-11 on the two-node cluster (oQ4e, MTP on, against production first and last): decode tok/s +1 to +4 % (time
   per MTP step -2 to -5 % at 4K-32K), prefill, TTFT and MLX peak unchanged, 0 errors; gated by `test_qwen4_hc_kernels.py`.
   NAX (M5-only) paths, the prefill fusion and oMLX's dense-arm attention are not ported.
+- **Qwen4 oQh v2 (trellis) checkpoints** (`engines/mlx/trellis/`, `models/qwen4/trellis.py`, `qwen4_exp.py` `sanitize`,
+  `loading.py`, `sharding.py`; 2026-12-11; ported from oMLX at jundot/omlx `5872dbca`, Apache-2.0, FITQ codes CC BY 4.0;
+  not upstream) — a Qwen4 checkpoint whose config carries `omlx_oqh.version` 2 and whose matrices are stored as trellis
+  codes (`tq_words`/`tq_rscale`/`tq_isign`/`tq_osign`: 16x16 tiles, code types t2-t6, block-Hadamard rotations on the
+  input and output) loads with `trust_remote_code` false: `sanitize` swaps each matching linear for a `TrellisLinear`
+  and each MoE block with trellis `switch_mlp.gate_up_proj`/`down_proj` for a `TrellisSparseMoeBlock`, and
+  `build_trellis_kernels` compiles oMLX's JIT Metal kernels after load (dense gemv for up to 4 rows, chunked decode up to
+  12, a GEMM for prefill; the fused MoE decode up to 64 rows and its prefill path). Any other `omlx_oqh` version is
+  refused, oQh v1 and NAX/M5 kernels are not ported, and tensor parallel is refused for trellis checkpoints (pipeline
+  only). Other checkpoints never reach this code. Gated by `test_trellis_kernels.py` (every code type and shape of
+  `zviratko/Qwen4-35B-A3B-Uncensored-oQ4h-mtp` against oMLX's NumPy reference decode) and `test_qwen4_trellis.py`
+  (a tiny trellis checkpoint through `load_model_checked` against its dense twin). Measured 2026-12-11 on the two-node
+  cluster, that checkpoint (rev `248fa135`, card `local/qwen4-35b-a3b-uncensored-oq4h` with production's oQ8e n-gram
+  table) against oQ4e, interleaved, both on this build with HC kernels on: decode tok/s -5 to +3 %, prefill -1.4 to
+  -4.3 % (the trellis GEMM decodes codes inline), TTFT +1.4 to +4.4 %, MLX peak the same, quality 25/27 on both, 0
+  errors in 154 requests.
 
 ### Expected test failures
 
