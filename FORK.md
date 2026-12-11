@@ -226,19 +226,6 @@ in parentheses where it differs.
   per-request timings. oMLX measured ~51 → ~5 µs per layer on an M3 Ultra; on the M4 pipeline the step is GPU bound.
   oMLX's MoE gate/up fusion (one `gather_qmm` for gate and up) was measured in the same A/B with no gain (neutral to
   1.3 % slower per step than the router alone, Ornith's MLX peak up to 0.14 GiB higher) and is not shipped.
-- **Qwen4 hyper-connection kernels** (`models/qwen4/hc_kernels.py`, `qwen4_exp.py` `GatedResidual`/`DecoderLayer`;
-  2026-12-11; ported from oMLX `hc_fused.py`/`hc_projection.py` at jundot/omlx `020e17c5`, Apache-2.0, as vendored by
-  unslothai/unsloth#21846; not upstream) — for rows of up to 4 on the M4 (decode and the MTP verify steps; oMLX's 16 on
-  the M5 class it was tuned on) each hyper-connection's stream norm, down/inject projections, activations and stream
-  mix run in two `mx.fast.metal_kernel` launches (one row) or three (2-4 rows) instead of 5-7 ops, and the attention
-  block's residual write folds into the MLP hyper-connection's norm (the same bits). A one-row HC the kernels don't
-  take runs its plain ops under `mx.compile`, with oMLX's one-launch down/inject projection (the same bits). Prefill,
-  unquantized or float32 layouts and the CPU keep the plain ops; each kernel specialization is run once on zeros and a
-  failure falls back for the process (logged). The float32 epilogues differ from the plain ops by about two bfloat16
-  ulps, so greedy text differs from the plain path. `EXO_QWEN4_HC_KERNELS=0` restores the plain ops. Measured
-  2026-12-11 on the two-node cluster (oQ4e, MTP on, against production first and last): decode tok/s +1 to +4 % (time
-  per MTP step -2 to -5 % at 4K-32K), prefill, TTFT and MLX peak unchanged, 0 errors; gated by `test_qwen4_hc_kernels.py`.
-  NAX (M5-only) paths, the prefill fusion and oMLX's dense-arm attention are not ported.
 - **Qwen4 oQh v2 (trellis) checkpoints** (`engines/mlx/trellis/`, `models/qwen4/trellis.py`, `qwen4_exp.py` `sanitize`,
   `loading.py`, `sharding.py`; 2026-12-11; ported from oMLX at jundot/omlx `5872dbca`, Apache-2.0, FITQ codes CC BY 4.0;
   not upstream) — a Qwen4 checkpoint whose config carries `omlx_oqh.version` 2 and whose matrices are stored as trellis
@@ -252,9 +239,9 @@ in parentheses where it differs.
   `zviratko/Qwen4-35B-A3B-Uncensored-oQ4h-mtp` against oMLX's NumPy reference decode) and `test_qwen4_trellis.py`
   (a tiny trellis checkpoint through `load_model_checked` against its dense twin). Measured 2026-12-11 on the two-node
   cluster, that checkpoint (rev `248fa135`, card `local/qwen4-35b-a3b-uncensored-oq4h` with production's oQ8e n-gram
-  table) against oQ4e, interleaved, both on this build with HC kernels on: decode tok/s -5 to +3 %, prefill -1.4 to
-  -4.3 % (the trellis GEMM decodes codes inline), TTFT +1.4 to +4.4 %, MLX peak the same, quality 25/27 on both, 0
-  errors in 154 requests.
+  table) against oQ4e, interleaved, both on this build with the since-reverted HC kernels on: decode tok/s -5 to +3 %,
+  prefill -1.4 to -4.3 % (the trellis GEMM decodes codes inline), TTFT +1.4 to +4.4 %, MLX peak the same, quality 25/27
+  on both, 0 errors in 154 requests.
 
 ### Expected test failures
 
