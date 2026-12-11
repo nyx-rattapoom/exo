@@ -572,21 +572,14 @@ def ngram_table_prefixes(model_path: Path) -> list[str]:
 # table (about 15 %), so that took about 2 s a chunk. Reading the rows' pages first, one
 # byte of each from many threads, keeps many reads in flight: about 0.2 s. The rows are
 # then read from the map as before, so they are the same bytes (after strata-mlx's
-# PleTable._ahead). EXO_NGRAM_READAHEAD_FROM: the fewest row ids in one call that are read
-# ahead. Its default leaves decode out: a step reads 16 ids a token (48 for an MTP verify),
-# where read-ahead saved 0.3-0.8 ms a step cold and cost 0.25 ms warm. Reading a page's
-# byte brings in that page only (no read-around for these scattered reads), so the page
-# cache holds what the rows' own reads would have brought in.
-# EXO_NGRAM_READAHEAD_THREADS: the reads in flight.
-_READAHEAD_FROM = int(os.environ.get("EXO_NGRAM_READAHEAD_FROM", "256"))
-_READAHEAD_THREADS = int(os.environ.get("EXO_NGRAM_READAHEAD_THREADS", "32"))
-# Rows timed before a read-ahead of at least _READAHEAD_SAMPLE_FROM rows, and the seconds
-# a row above which they are taken not to be cached. A cached row reads in a microsecond
-# or two, a page from the SSD in about 100: where the whole table is cached (a machine
-# with memory to spare) the read-ahead is skipped.
-_READAHEAD_SAMPLE = 64
-_READAHEAD_SAMPLE_FROM = 1024
-_READAHEAD_SLOW_ROW_S = 20e-6
+# PleTable._ahead). _READAHEAD_FROM: the fewest unique row ids in one call that are read
+# ahead. It leaves decode out: a step reads 16 ids a token (48 for an MTP verify), where
+# read-ahead saved 0.3-0.8 ms a step cold and cost 0.25 ms warm. Reading a page's byte
+# brings in that page only (no read-around for these scattered reads), so the page cache
+# holds what the rows' own reads would have brought in. _READAHEAD_THREADS: the reads in
+# flight.
+_READAHEAD_FROM = 256
+_READAHEAD_THREADS = 32
 _PAGE_BYTES = os.sysconf("SC_PAGE_SIZE")
 
 
@@ -850,20 +843,10 @@ class NGramTable:
 
     def read_ahead(self, rows: IntArray) -> None:
         """Bring the pages of the sorted global row ids ``rows`` into the page cache, many
-        at a time (see _PageReader): unless read-ahead is off, the rows are too few, or a
-        sample of them reads as already cached."""
+        at a time (see _PageReader): unless read-ahead is off or the rows are too few."""
         if self._readahead is None or len(rows) < _READAHEAD_FROM:
             return
-        parts = self._row_parts(rows)
-        if len(rows) >= _READAHEAD_SAMPLE_FROM:
-            array, local = parts[0]
-            step = max(1, len(local) // _READAHEAD_SAMPLE)
-            sample = local[::step][:_READAHEAD_SAMPLE]
-            began = time.perf_counter()
-            np.asarray(array[sample])
-            if time.perf_counter() - began < len(sample) * _READAHEAD_SLOW_ROW_S:
-                return
-        self._readahead(parts)
+        self._readahead(self._row_parts(rows))
 
     def read_raw(
         self, rows: IntArray

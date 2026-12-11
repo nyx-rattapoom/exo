@@ -156,7 +156,6 @@ def test_read_ahead_gives_the_rows_and_outputs_of_the_plain_read(
     (the card's table's, not the model's own)."""
     model, attach, files = _tables(tmp_path, monkeypatch, layout)
     monkeypatch.setattr(qwen4_exp, "_READAHEAD_FROM", 1)  # decode's few rows too
-    monkeypatch.setattr(qwen4_exp, "_READAHEAD_SLOW_ROW_S", 0.0)  # never "cached"
     rng = np.random.default_rng(2)
     tokens = rng.integers(0, 240, size=(1, 32 * 3 + 7 + 6))
     tokens[0, 40] = EOS
@@ -181,24 +180,23 @@ def test_read_ahead_gives_the_rows_and_outputs_of_the_plain_read(
         assert mx.array_equal(with_ahead, without).item()
 
 
-def test_read_ahead_is_skipped_when_a_sample_of_the_rows_reads_as_cached(
+def test_read_ahead_starts_at_256_unique_row_ids(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A call of fewer than 256 unique row ids (decode's, however many ids repeat) is
+    read without read-ahead; one of 256 or more is read ahead. The rows are the same."""
     model, attach, _ = _tables(tmp_path, monkeypatch, "packed")
     attach()
     ple = model.layers[1].ple
     assert ple is not None and ple.ple_embedding.table is not None
     table = ple.ple_embedding.table
-    ids = np.arange(0, table.rows, 2, dtype=np.int64)[:2000]
-    reads = _spy_reads(monkeypatch)
-    monkeypatch.setattr(qwen4_exp, "_READAHEAD_SLOW_ROW_S", 1.0)  # any read is fast
+    ids = np.arange(0, 2 * 256, 2, dtype=np.int64)
     expected = table(ids)
+    reads = _spy_reads(monkeypatch)
+    np.testing.assert_array_equal(table(ids[:255]), expected[:255])
+    np.testing.assert_array_equal(
+        table(np.tile(ids[:100], 3)), np.tile(expected[:100], (3, 1))
+    )
     assert reads == []
-    monkeypatch.setattr(qwen4_exp, "_READAHEAD_SLOW_ROW_S", 0.0)  # any read is slow
     np.testing.assert_array_equal(table(ids), expected)
-    assert len(reads) > 0
-    # Under the sample's size every call reads ahead, without timing a sample
-    reads.clear()
-    monkeypatch.setattr(qwen4_exp, "_READAHEAD_SLOW_ROW_S", 1.0)
-    np.testing.assert_array_equal(table(ids[:500]), expected[:500])
     assert len(reads) > 0
