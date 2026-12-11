@@ -149,7 +149,9 @@ in parentheses where it differs.
   embedding is stateful). Opt-in n-gram knobs: `EXO_NGRAM_PACKED=1` reads a row-interleaved copy written by
   `scripts/pack_ngram_table.py` to `~/.exo/ngram/<model>/` (not used if the checkpoint files changed since; proven
   bit-identical to the checkpoint's rows; without a usable copy the rows are read from the checkpoint, with a warning,
-  since 2026-12-10), `EXO_NGRAM_STATS=1` logs read times. A card's `ngram_table` (2026-12-10)
+  since 2026-12-10), `EXO_NGRAM_STATS=1` logs read times. A prefill chunk's rows (a call of at least 256 unique row
+  ids) have their pages read ahead first, 32 reads in flight (`EXO_NGRAM_READAHEAD=0` turns it off; 2026-12-11): the
+  rows are the same bytes, a cold chunk's read is about 10x faster. A card's `ngram_table` (2026-12-10)
   names another repo to read the table from (only its table files are downloaded; the packed copy is then under that
   repo's dir name): the built-in card reads oMLX's oQ8e conversion's (8-bit, group 32; since 2026-12-10, before that
   mlx-community's 8-bit: about 12 % less error against BF16 at the same speed and memory).
