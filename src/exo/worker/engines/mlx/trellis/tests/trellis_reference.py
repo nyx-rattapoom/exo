@@ -9,16 +9,52 @@ converter's ``codes.repack`` (``omlx/custom_kernels/trellis/codes.py``), jundot/
 5872dbca35ec1f74e64229e7c0caa9c8f33b6c2f, Copyright 2025 oMLX contributors,
 Apache-2.0. Local changes: the Hadamard products run as fast Walsh-Hadamard transforms
 (the same Sylvester matrix) so the reference stays quick at the production checkpoint's
-4096-wide rotations.
+4096-wide rotations, and the code-type table and multiplier constants are written out
+here from FITQ FORMAT.md section 6 (https://github.com/Morrowmake/fitq, CC BY 4.0)
+rather than imported from the module under test, so a mistranscribed constant there
+makes the kernels disagree with this reference.
 """
+
+from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 import numpy.typing as npt
 
-from exo.worker.engines.mlx.trellis import codes
-
 UInt32Array = npt.NDArray[np.uint32]
 FloatArray = npt.NDArray[np.float64]
+
+
+@dataclass(frozen=True)
+class _Code:
+    """FITQ FORMAT.md 6.1-6.3: ``step_bits`` is kS (SyAv) or kS_c (split-trellis),
+    ``window_bits`` L, ``fine_bits`` f, ``coarse_scale`` sc, ``fine_step`` delta,
+    ``multiplies`` 2 for Q2 and 3 for Q3, ``words`` W per 16 x 16 tile, ``centre``
+    c256 / 256."""
+
+    kind: Literal["syav", "step"]
+    step_bits: int
+    words: int
+    centre: float
+    window_bits: int = 32
+    fine_bits: int = 0
+    multiplies: int = 0
+    coarse_scale: int = 1
+    fine_step: int = 0
+
+
+_CODES: dict[str, _Code] = {
+    "t2": _Code("syav", step_bits=8, words=16, centre=32347 / 256),
+    "t2p5": _Code("syav", step_bits=10, words=20, centre=32347 / 256),
+    "t3": _Code("syav", step_bits=12, words=24, centre=32347 / 256),
+    "t3p5": _Code("step", 6, 28, 5376 / 256, 24, 2, 2, 1, 4),
+    "t4": _Code("step", 8, 32, 7296 / 256, 32, 2, 3, 1, 4),
+    "t5": _Code("step", 8, 40, 29312 / 256, 32, 3, 3, 4, 7),
+    "t6": _Code("step", 8, 48, 28800 / 256, 32, 4, 3, 4, 3),
+}
+_SYAV_K = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
+_FITQ_K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
+_FITQ_K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
 
 
 def sign_bits(rng: np.random.Generator, n: int) -> UInt32Array:
@@ -49,7 +85,7 @@ def _fine(fw: npt.NDArray[np.uint64], bits: int, q: int) -> npt.NDArray[np.uint6
 
 def trellis_codes(words: UInt32Array, code: str) -> npt.NDArray[np.uint8]:
     """FITQ tile-major words -> the code bytes of each 16 x 16 tile."""
-    s, m, u = codes.SPEC[code], np.uint64(0xFFFFFFFF), np.uint64
+    s, m, u = _CODES[code], np.uint64(0xFFFFFFFF), np.uint64
     w = words.reshape(-1, s.words).astype(np.uint64)
     ring = w if s.kind == "syav" else w[:, : 2 * s.step_bits]
     out = np.zeros((len(w), 64), np.uint32)
@@ -58,14 +94,14 @@ def trellis_codes(words: UInt32Array, code: str) -> npt.NDArray[np.uint8]:
         hi, lo = ring[:, b >> 5], ring[:, ((b >> 5) + 1) % ring.shape[1]]
         x = ((hi << u(b & 31)) | (lo >> u(32 - (b & 31)))) & m
         if s.kind == "syav":
-            r = (x * u(codes.SYAV_K[q & 3])) & m
+            r = (x * u(_SYAV_K[q & 3])) & m
             out[:, q] = ((r & u(0x87878787)) * u(0x11) + r) & m
             continue
         x &= u((1 << s.window_bits) - 1)
-        a, nib = (x * u(codes.STEP_K0[q & 3])) & m, u(0x0F0F0F0F)
+        a, nib = (x * u(_FITQ_K0[q & 3])) & m, u(0x0F0F0F0F)
         c = (a & nib) + ((a >> u(4)) & nib)
         if s.multiplies == 3:
-            c += ((x * u(codes.STEP_K1[q & 3])) & m) & nib
+            c += ((x * u(_FITQ_K1[q & 3])) & m) & nib
         f = _fine(w[:, 2 * s.step_bits :], s.fine_bits, q)
         out[:, q] = (c * u(s.coarse_scale) + f * u(s.fine_step)) & m
     return out.view(np.uint8).reshape(-1, 16, 16)
@@ -73,7 +109,7 @@ def trellis_codes(words: UInt32Array, code: str) -> npt.NDArray[np.uint8]:
 
 def repack(words: UInt32Array, code: str, n: int, k: int) -> UInt32Array:
     """FITQ tile-major words of an [n, k] matrix -> the kernels' group order."""
-    s = codes.SPEC[code]
+    s = _CODES[code]
     nw = s.words
     w = np.asarray(words, np.uint32).reshape(n // 16, k // 16, nw)
     if s.kind == "step":
@@ -126,10 +162,10 @@ def trellis_matrix(
     """Random trellis tensors of an [n, k] matrix (as a checkpoint stores them) and the
     dense matrix they decode to, in float64."""
     words = rng.integers(
-        0, 2**32, (n // 16) * (k // 16) * codes.SPEC[code].words, dtype=np.uint64
+        0, 2**32, (n // 16) * (k // 16) * _CODES[code].words, dtype=np.uint64
     ).astype(np.uint32)
     q = trellis_codes(words, code).reshape(n // 16, k // 16, 16, 16)
-    q = q.transpose(0, 2, 1, 3).reshape(n, k) - codes.CENTRE[code]
+    q = q.transpose(0, 2, 1, 3).reshape(n, k) - _CODES[code].centre
     rscale = (rng.uniform(0.5, 1.5, n) * 0.03 / q.std()).astype(np.float16)
     isign = sign_bits(rng, k) if isign is None else isign
     osign = sign_bits(rng, n)
