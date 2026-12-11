@@ -239,9 +239,9 @@ in parentheses where it differs.
   `zviratko/Qwen4-35B-A3B-Uncensored-oQ4h-mtp` against oMLX's NumPy reference decode) and `test_qwen4_trellis.py`
   (a tiny trellis checkpoint through `load_model_checked` against its dense twin). Measured 2026-12-11 on the two-node
   cluster, that checkpoint (rev `248fa135`, card `local/qwen4-35b-a3b-uncensored-oq4h` with production's oQ8e n-gram
-  table) against oQ4e, interleaved, both on this build with the since-reverted HC kernels on: decode tok/s -5 to +3 %, prefill -1.4 to
-  -4.3 % (the trellis GEMM decodes codes inline), TTFT +1.4 to +4.4 %, MLX peak the same, quality 25/27 on both, 0
-  errors in 154 requests.
+  table) against oQ4e, interleaved, both on this build with the since-reverted HC kernels on: decode tok/s -5 to +3 %,
+  prefill -1.4 to -4.3 % (the trellis GEMM decodes codes inline), TTFT +1.4 to +4.4 %, MLX peak the same, quality 25/27
+  on both, 0 errors in 154 requests.
 
 ### Expected test failures
 
