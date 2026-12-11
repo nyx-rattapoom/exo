@@ -476,6 +476,8 @@ class _HCKernelState:
             layout = found
             hc_kernels.log_once("qwen4_exp: hyper-connection kernels on")
         dtype = norm.weight.dtype
+        # The one-dispatch projection is the deliberate fallback for a one-row HC whose
+        # fused kernel failed its check on this device: the compiled path then uses it.
         projection = (
             layout
             if layout is not None and hc_kernels.projection_usable(layout)

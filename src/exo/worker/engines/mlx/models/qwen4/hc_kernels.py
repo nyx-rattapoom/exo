@@ -70,6 +70,7 @@ SOFTWARE.
 
 import functools
 import os
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import cast
@@ -816,7 +817,7 @@ _WND_SOURCE = _WN_SOURCE.replace("metal::precise::rsqrt", "metal::rsqrt")
 _V2_HEADER = _QMV_HEADER + _TG_HEADER
 
 # Two-launch decode geometry, tuned by oMLX on an 80-core M5 Ultra and a 40-core M5 Max
-# (GPU class "s"); none of it changes an output bit. Down rows per simdgroup: 1 for one
+# (the M5 class); none of it changes an output bit. Down rows per simdgroup: 1 for one
 # or two rows, 2 above (on the M5 Max 2 from two rows and 4 from four). Up rows per
 # threadgroup: 32 (on the M5 Max 128 from two rows). From 7 rows on, the per-row
 # threadgroups re-read the weights more often than the three-launch kernels, which are
@@ -966,14 +967,27 @@ def _pack_factor(bits: int) -> int:
     return 8 if bits == 5 else (4 if bits == 6 else 32 // bits)
 
 
+_ARCHITECTURE = re.compile(r"applegpu_g(\d+)[a-z]")
+# M5 GPUs are generation 17 (the M4's are 16); the letter after it is the tier
+# (g base, s Pro, c Max, d Ultra), not the generation.
+_M5_GENERATION = 17
+
+
+def is_m5_class(architecture: str) -> bool:
+    """Whether ``mx.device_info()["architecture"]`` (e.g. ``applegpu_g16g``) names an M5
+    or later GPU, the class oMLX tuned on; an unrecognised name is not."""
+    match = _ARCHITECTURE.fullmatch(architecture)
+    return match is not None and int(match.group(1)) >= _M5_GENERATION
+
+
 @functools.cache
-def _gpu_class() -> str:
-    return str(mx.device_info().get("architecture", ""))[-1:]
+def _m5_class() -> bool:
+    return is_m5_class(str(mx.device_info().get("architecture", "")))
 
 
 def fast_rows() -> int:
     """The most rows ``fused_mix`` takes on this GPU (see MAX_ROWS)."""
-    return MAX_ROWS if _gpu_class() == "s" else _FAST_ROWS_OTHER
+    return MAX_ROWS if _m5_class() else _FAST_ROWS_OTHER
 
 
 def _up_chunks(bits: int, lowrank: int) -> int:
@@ -981,13 +995,13 @@ def _up_chunks(bits: int, lowrank: int) -> int:
 
 
 def _down_rps(rows: int) -> int:
-    if _gpu_class() == "s":
+    if _m5_class():
         return 1 if rows == 1 else (2 if rows < 4 else 4)
     return 1 if rows <= 2 else 2
 
 
 def _up_outputs(rows: int) -> int:
-    return 128 if rows > 1 and _gpu_class() == "s" else 32
+    return 128 if rows > 1 and _m5_class() else 32
 
 
 def _down_row_groups(lowrank: int, inject: bool, rps: int) -> int:
@@ -1000,7 +1014,7 @@ def _decode_v2(layout: HCLayout, rows: int) -> bool:
     rps = _down_rps(rows)
     chunks = _up_chunks(layout.up.bits, layout.lowrank)
     inject = layout.inject is not None
-    v2_rows = _V2_MAX_ROWS if _gpu_class() == "s" else _V2_MAX_ROWS_OTHER
+    v2_rows = _V2_MAX_ROWS if _m5_class() else _V2_MAX_ROWS_OTHER
     return (
         rows <= v2_rows
         and layout.lowrank % (8 * rps) == 0
