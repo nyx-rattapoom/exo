@@ -17,6 +17,10 @@ from exo.worker.engines.mlx.models.qwen4.qwen4_exp import (
 from exo.worker.engines.mlx.models.qwen4.qwen4_exp import (
     SparseMoeBlock as Qwen4ExpSparseMoeBlock,
 )
+from exo.worker.engines.mlx.models.qwen4.trellis import (
+    TRELLIS_VERSION,
+    trellis_version,
+)
 from exo.worker.engines.mlx.sharding.blocks import LayerCallable, ShardedMoE
 from exo.worker.engines.mlx.sharding.tensor import TensorParallelShardingStrategy
 
@@ -31,6 +35,11 @@ class Qwen4ExpShardingStrategy(TensorParallelShardingStrategy):
         model: nn.Module,
     ) -> Generator[ModelLoadingResponse, None, nn.Module]:
         assert isinstance(model, Qwen4ExpModel)
+        if trellis_version(model.args.omlx_oqh) == TRELLIS_VERSION:
+            raise ValueError(
+                "Tensor parallelism does not split oQh (trellis-coded) checkpoints; "
+                "run the model pipeline parallel"
+            )
         kv_heads = model.language_model.args.num_key_value_heads
         if kv_heads % self.N:
             raise ValueError(

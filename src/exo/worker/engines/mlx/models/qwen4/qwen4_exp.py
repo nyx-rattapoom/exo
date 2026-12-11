@@ -64,6 +64,9 @@ Local changes against the fork's file:
   scores and masks of a long prompt fit in GPU memory. At long context
   (EXO_QSA_SPARSE_PREFILL_FROM keys) each row instead attends to its selected keys,
   gathered in parts (EXO_QSA_SPARSE_PREFILL, EXO_QSA_SPARSE_PREFILL_BYTES).
+- oMLX oQh v2 checkpoints (``omlx_oqh.version`` 2): their trellis-coded projections and
+  experts run in oMLX's trellis kernels (trellis.py, exo.worker.engines.mlx.trellis);
+  Model.sanitize swaps the modules in. Pipeline parallel only.
 - Strict typing.
 """
 
@@ -101,6 +104,11 @@ from mlx_lm.models.qwen3_next import Qwen3NextMLP, Qwen3NextRMSNormGated
 from mlx_lm.models.switch_layers import SwitchGLU
 
 from exo.worker.engines.mlx.models.qwen4 import hc_kernels
+from exo.worker.engines.mlx.models.qwen4.trellis import (
+    has_trellis_tensors,
+    swap_trellis_modules,
+    trellis_version,
+)
 from exo.worker.engines.mlx.moe_router import route_top_k
 
 if TYPE_CHECKING:
@@ -278,6 +286,9 @@ class TextArgs(BaseModelArgs):
 class ModelArgs(BaseModelArgs):
     model_type: str
     text_config: dict[str, object]
+    # oMLX's oQh format section (config.json ``omlx_oqh``): version 2 stores trellis
+    # codes (trellis.py); None for every other checkpoint
+    omlx_oqh: dict[str, object] | None = None
 
     @classmethod
     def from_dict(cls, params: dict[str, object]) -> Self:
@@ -2562,7 +2573,8 @@ class Model(nn.Module):
         onto this model, undoing the merged hyper-connection rows and folded norm gains
         of mlx-lm's converter (see _FOLDED_NORMS), or folded gains alone (MTPLX packs).
         Drops vision, MTP and the n-gram tables (read from the files, see
-        attach_ngram_table) and checks the stored n-gram hash buffers."""
+        attach_ngram_table) and checks the stored n-gram hash buffers. For an oQh v2
+        (trellis) checkpoint, also replaces the trellis-coded modules (trellis.py)."""
         text_args = self.language_model.args
         n_layers = text_args.num_hidden_layers
         if _is_fused_layout(weights, text_args.hc_lowrank, text_args.hc_count):
@@ -2619,6 +2631,10 @@ class Model(nn.Module):
             out[f"{mlp}.switch_mlp.{proj}.weight"] = mx.stack(stacked)
         if text_args.tie_word_embeddings:
             out.pop("language_model.lm_head.weight", None)
+        if has_trellis_tensors(out):
+            # oQh v2: the trellis-coded projections and experts get their modules
+            # before mlx-lm quantizes and loads the rest
+            swap_trellis_modules(self, out, trellis_version(self.args.omlx_oqh))
         for index, layer in enumerate(self.layers):
             if layer.ple is None:
                 continue
