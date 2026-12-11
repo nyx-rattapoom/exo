@@ -9,6 +9,7 @@ from exo.download.download_utils import build_ngram_table_path
 from exo.shared.models.model_cards import ModelCard
 from exo.worker.engines.mlx.models.qwen4.qwen4_exp import Model as Qwen4ExpModel
 from exo.worker.engines.mlx.models.qwen4.qwen4_exp_mtp import attach_mtp
+from exo.worker.engines.mlx.models.qwen4.trellis import build_trellis_kernels
 
 
 def attach_ngram_table(model: nn.Module, model_path: Path, card: ModelCard) -> None:
@@ -22,3 +23,5 @@ def attach_ngram_table(model: nn.Module, model_path: Path, card: ModelCard) -> N
     # The MTP head for speculative decoding: converted, or the checkpoint's own when it
     # loads as stored (qwen4_exp_mtp.attach_mtp)
     attach_mtp(model, model_path)
+    # oQh v2: this stage's trellis launchers, now rather than on the first request
+    build_trellis_kernels(model)
