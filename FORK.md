@@ -226,6 +226,19 @@ in parentheses where it differs.
   per-request timings. oMLX measured ~51 → ~5 µs per layer on an M3 Ultra; on the M4 pipeline the step is GPU bound.
   oMLX's MoE gate/up fusion (one `gather_qmm` for gate and up) was measured in the same A/B with no gain (neutral to
   1.3 % slower per step than the router alone, Ornith's MLX peak up to 0.14 GiB higher) and is not shipped.
+- **Qwen4 hyper-connection kernels** (`models/qwen4/hc_kernels.py`, `qwen4_exp.py` `GatedResidual`/`DecoderLayer`;
+  2026-12-11; ported from oMLX `hc_fused.py`/`hc_projection.py` at jundot/omlx `020e17c5`, Apache-2.0, as vendored by
+  unslothai/unsloth#21846; not upstream) — for rows of up to 4 on the M4 (decode and the MTP verify steps; oMLX's 16 on
+  the M5 class it was tuned on) each hyper-connection's stream norm, down/inject projections, activations and stream
+  mix run in two `mx.fast.metal_kernel` launches (one row) or three (2-4 rows) instead of 5-7 ops, and the attention
+  block's residual write folds into the MLP hyper-connection's norm (the same bits). A one-row HC the kernels don't
+  take runs its plain ops under `mx.compile`, with oMLX's one-launch down/inject projection (the same bits). Prefill,
+  unquantized or float32 layouts and the CPU keep the plain ops; each kernel specialization is run once on zeros and a
+  failure falls back for the process (logged). The float32 epilogues differ from the plain ops by about two bfloat16
+  ulps, so greedy text differs from the plain path. `EXO_QWEN4_HC_KERNELS=0` restores the plain ops. Measured
+  2026-12-11 on the two-node cluster (oQ4e, MTP on, against production first and last): decode tok/s +1 to +4 % (time
+  per MTP step -2 to -5 % at 4K-32K), prefill, TTFT and MLX peak unchanged, 0 errors; gated by `test_qwen4_hc_kernels.py`.
+  NAX (M5-only) paths, the prefill fusion and oMLX's dense-arm attention are not ported.
 
 ### Expected test failures
 
