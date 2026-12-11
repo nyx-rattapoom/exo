@@ -29,11 +29,6 @@ Local changes against the fork's file:
   hyper-connection injection rows fused into the mix projection, the deferred block
   combine). Projections keep the checkpoint's names and shapes, so tensor parallelism shards
   them like Qwen3.5's.
-- At decode (and the MTP verify steps) each hyper-connection runs oMLX's Metal kernels
-  instead (hc_kernels.py; EXO_QWEN4_HC_KERNELS=0 turns them off): its stream norm, with the
-  previous block's residual write folded in, projections, activations and stream mix in two
-  or three launches. A one-row HC they don't take runs its plain ops compiled. Prefill
-  keeps the plain ops.
 - The Gated DeltaNet, MoE experts and shared expert are upstream mlx-lm's qwen3_5 / qwen3_next
   modules. The router takes its softmax and top-k in float32, as the reference. At decode
   the top-k and its renormalisation run in one launch per row (moe_router.py, the same
@@ -74,7 +69,6 @@ import functools
 import hashlib
 import json
 import math
-import operator
 import os
 import re
 import struct
@@ -103,7 +97,6 @@ from mlx_lm.models.qwen3_5 import TextModelArgs as Qwen3_5TextModelArgs
 from mlx_lm.models.qwen3_next import Qwen3NextMLP, Qwen3NextRMSNormGated
 from mlx_lm.models.switch_layers import SwitchGLU
 
-from exo.worker.engines.mlx.models.qwen4 import hc_kernels
 from exo.worker.engines.mlx.models.qwen4.trellis import (
     has_trellis_tensors,
     swap_trellis_modules,
@@ -342,13 +335,10 @@ class GatedResidual(nn.Module):
     """Mixes the ``hc_count`` residual streams into one block input and, with
     ``use_combine``, gives the weights that add the block's output back to each stream."""
 
-    _kernel_state: "_HCKernelState | None"
-
     def __init__(self, args: TextArgs, use_combine: bool = True):
         super().__init__()
         self.hc_count = args.hc_count
         self.hidden_size = args.hidden_size
-        self.hc_lowrank = args.hc_lowrank
         hc_dims = self.hc_count * self.hidden_size
         self.hc_norm = ZeroCenteredRMSNorm(
             hc_dims, args.rms_norm_eps, group_size=self.hidden_size
@@ -358,150 +348,20 @@ class GatedResidual(nn.Module):
         self.block_inject_weight: nn.Linear | None = (
             nn.Linear(hc_dims, self.hc_count, bias=False) if use_combine else None
         )
-        # The kernels' view of this module's tensors (hc_kernels); a plain attribute
-        object.__setattr__(self, "_kernel_state", None)
 
     def mix(self, hyper: mx.array) -> tuple[mx.array, mx.array | None]:
         """(block input, injection weights or None) for the streams ``hyper``."""
-        if hc_kernels.ENABLED:
-            state = self._kernels()
-            if state.layout is not None:
-                fused = hc_kernels.fused_mix(state.layout, hyper)
-                if fused is not None:
-                    return fused[0], fused[2]
-            if (
-                state.compiled is not None
-                and _one_row(hyper, state.dtype)
-                and hc_kernels.on_metal()
-            ):
-                mixed, inject = state.compiled(hyper)
-                return mixed, inject if self.block_inject_weight is not None else None
-        return self.plain_mix(hyper)
-
-    def mix_written(
-        self, hyper: mx.array, block_out: mx.array, inject: mx.array
-    ) -> tuple[mx.array, mx.array, mx.array | None]:
-        """(streams, block input, injection weights or None): the streams are
-        ``add_to_streams(hyper, block_out, inject)`` and the rest is ``mix`` of them. The
-        kernels apply the write inside their stream norm (the same bits)."""
-        if hc_kernels.ENABLED:
-            state = self._kernels()
-            if state.layout is not None:
-                fused = hc_kernels.fused_mix(state.layout, hyper, (block_out, inject))
-                if fused is not None:
-                    return fused[1], fused[0], fused[2]
-        streams = add_to_streams(hyper, block_out, inject)
-        return streams, *self.mix(streams)
-
-    def plain_mix(
-        self, hyper: mx.array, layout: hc_kernels.HCLayout | None = None
-    ) -> tuple[mx.array, mx.array | None]:
-        """``mix`` in plain MLX ops; with ``layout`` (one row, inside the compiled path)
-        the down and inject projections run in one launch (the same bits)."""
         normed = self.hc_norm(hyper)
-        if layout is not None:
-            down, injected = hc_kernels.hybrid_projection(layout, normed)
-        else:
-            down = self.input_mix_weight_down(normed)
-            injected = (
-                None
-                if self.block_inject_weight is None
-                else self.block_inject_weight(normed)
-            )
-        weights = nn.silu(down / self.hc_count)
+        weights = nn.silu(self.input_mix_weight_down(normed) / self.hc_count)
         weights = mx.sigmoid(self.input_mix_weight_up(weights))
         streams_shape = (*hyper.shape[:-1], self.hc_count, self.hidden_size)
         mixed = (weights.reshape(*streams_shape) * normed.reshape(*streams_shape)).mean(
             axis=-2
         )
-        if injected is None:
+        if self.block_inject_weight is None:
             return mixed, None
-        inject = 2 * mx.sigmoid(injected / self.hc_count)
+        inject = 2 * mx.sigmoid(self.block_inject_weight(normed) / self.hc_count)
         return mixed, inject
-
-    def _kernels(self) -> "_HCKernelState":
-        """This module's kernel state, rebuilt when any of its tensors or projections is
-        replaced (loading, quantization)."""
-        state = self._kernel_state
-        refs = _hc_refs(self)
-        if state is not None and state.matches(refs):
-            return state
-        state = _HCKernelState.build(self, refs)
-        object.__setattr__(self, "_kernel_state", state)
-        return state
-
-
-def _one_row(hyper: mx.array, dtype: mx.Dtype | None) -> bool:
-    return hyper.ndim == 3 and hyper.shape[:2] == (1, 1) and hyper.dtype == dtype
-
-
-def _hc_refs(module: GatedResidual) -> tuple[object, ...]:
-    """Every value of the module and of its child modules (projections, norm), in order."""
-    values = list(cast(dict[str, object], module).values())
-    refs = list(values)
-    for value in values:
-        if isinstance(value, nn.Module):
-            refs.extend(cast(dict[str, object], value).values())
-    return tuple(refs)
-
-
-@dataclass(frozen=True)
-class _HCKernelState:
-    """What a GatedResidual runs with the kernels on (hc_kernels.ENABLED):
-    - ``layout``: its tensors for ``hc_kernels.fused_mix`` (rows up to MAX_ROWS), None
-      when the kernels don't take them;
-    - ``compiled``: ``plain_mix`` compiled for one row of ``dtype`` (the hc_norm gain's),
-      with the one-launch down/inject projection when that applies; for a one-row input
-      the fused kernels don't take.
-    ``refs`` holds the module's values it was built from (kept alive, compared by
-    identity)."""
-
-    refs: tuple[object, ...]
-    layout: "hc_kernels.HCLayout | None"
-    dtype: mx.Dtype | None
-    compiled: Callable[[mx.array], tuple[mx.array, mx.array]] | None
-
-    def matches(self, refs: tuple[object, ...]) -> bool:
-        return len(refs) == len(self.refs) and all(map(operator.is_, refs, self.refs))
-
-    @classmethod
-    def build(cls, module: GatedResidual, refs: tuple[object, ...]) -> Self:
-        norm = module.hc_norm
-        found = hc_kernels.hc_layout(
-            norm.weight,
-            norm.eps,
-            module.hc_count,
-            module.hidden_size,
-            module.hc_lowrank,
-            module.input_mix_weight_down,
-            module.input_mix_weight_up,
-            module.block_inject_weight,
-        )
-        if isinstance(found, str):
-            hc_kernels.log_once(
-                f"qwen4_exp: hyper-connection kernels not used ({found}); "
-                "the plain ops run"
-            )
-            layout = None
-        else:
-            layout = found
-            hc_kernels.log_once("qwen4_exp: hyper-connection kernels on")
-        dtype = norm.weight.dtype
-        # The one-dispatch projection is the deliberate fallback for a one-row HC whose
-        # fused kernel failed its check on this device: the compiled path then uses it.
-        projection = (
-            layout
-            if layout is not None and hc_kernels.projection_usable(layout)
-            else None
-        )
-
-        def one_row(hyper: mx.array) -> tuple[mx.array, mx.array]:
-            mixed, inject = module.plain_mix(hyper, projection)
-            # mx.compile returns arrays only: the mixer's missing weights become a dummy
-            return mixed, mixed if inject is None else inject
-
-        compiled = mx.compile(one_row) if dtype in (mx.bfloat16, mx.float16) else None
-        return cls(refs, layout, dtype if compiled is not None else None, compiled)
 
 
 def add_to_streams(hyper: mx.array, block_out: mx.array, inject: mx.array) -> mx.array:
@@ -2110,8 +1970,9 @@ class DecoderLayer(nn.Module):
         else:
             assert cache is None or isinstance(cache, QSAKVCache)
             x = self.self_attn(x, mask, cache)
-        # h = add_to_streams(h, x, inject), then its mix
-        h, x, inject = self.mlp_hyper_connection.mix_written(h, x, inject)
+        h = add_to_streams(h, x, inject)
+
+        x, inject = self.mlp_hyper_connection.mix(h)
         assert inject is not None
         return add_to_streams(h, self.mlp(x), inject)
 
