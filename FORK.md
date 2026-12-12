@@ -195,7 +195,11 @@ in parentheses where it differs.
   entry keeps 3x the turn boundaries and chunk ends (24 and 12). Off by default until a cluster A/B; it decides which
   snapshots exist, so set it identically on every node of an instance. In both modes, with turn checkpoints on, prefill
   now drops as it goes the chunk-end snapshots the entry would not keep: before, a 128k pipeline prefill held one exact
-  snapshot per 2,048-token chunk (~64) until the prompt was read; the entry keeps the same ones as before. The reply probe logs, for each prompt that
+  snapshot per 2,048-token chunk (~64) until the prompt was read; the entry keeps the same ones as before. Measured on
+  Qwen4 oQ4e at 127k (2026-12-12): min free per node 10 % / 7 % (production) → 18 % / 17 %, peak wired −1.6 GiB per
+  node, output bit-identical to production, speeds and follow-up TTFT unchanged. int8 added only ~0.15 GiB per node
+  more (an entry keeps ~8–15 snapshots), and greedy text after an int8 hit parted from the cold read after 8–16 tokens
+  instead of 20–38 for an exact hit, so it stays off. The reply probe logs, for each prompt that
   continues an entry, how many tokens of that entry's decoded reply it repeats (`Reply probe:`), the hit a snapshot at
   the end of the reply would get; it stores only the token ids.
 - **Forward submitted in parts** (`sharding/submit.py`, `Architecture.submit_forward_in_parts`; 2026-12-06; from
