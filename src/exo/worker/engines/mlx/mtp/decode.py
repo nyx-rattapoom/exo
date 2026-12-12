@@ -52,6 +52,7 @@ from mlx_lm.models.qwen3_5 import Qwen3_5TextModel
 from mlx_lm.tokenizer_utils import StreamingDetokenizer, TokenizerWrapper
 
 from exo.worker.engines.mlx.generator.mtp_speculative import context_band
+from exo.worker.engines.mlx.memory_peak import get_peak_memory
 from exo.worker.engines.mlx.mtp.config import MTP_LOG_EVERY
 from exo.worker.engines.mlx.mtp.draft_policy import (
     GateMode,
@@ -353,7 +354,7 @@ def mtp_stream_generate(
             prompt_tps=0.0,
             generation_tokens=n,
             generation_tps=n / max(time.perf_counter() - tic, 1e-9),
-            peak_memory=mx.get_peak_memory() / 1e9,
+            peak_memory=get_peak_memory() / 1e9,
             finish_reason=finish,
         )
 

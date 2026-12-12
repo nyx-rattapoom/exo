@@ -28,6 +28,7 @@ from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.shared.models.model_cards import ModelCard, ModelId
 from exo.worker.engines.mlx.constants import TRUST_REMOTE_CODE
+from exo.worker.engines.mlx.memory_peak import reset_segment_peak_memory
 from exo.worker.engines.mlx.models.registry import (
     architecture_for_model,
     get_model_classes,
@@ -1077,7 +1078,7 @@ def propose_prefill_chunk(
         mlx_cache=Memory.from_bytes(mx.get_cache_memory()),
     )
     proposal = largest_safe_chunk(
-        fixed=fixed, cap=sizing.cap, prompt_tokens=prompt_tokens, room=room, cost=cost
+        fixed=fixed, prompt_tokens=prompt_tokens, room=room, cost=cost
     )
     if cost is None:
         logger.info(
@@ -1115,13 +1116,10 @@ def agree_prefill_chunk(
 class PrefillChunkMeter:
     """Measures each chunk of a prefill for ChunkCostTracker: after each chunk, MLX's peak
     memory since the previous chunk above the active memory it had then, and the change in
-    active memory.
-
-    It resets MLX's peak memory counter at the start and after each chunk, so a request's
-    reported peak memory then only covers what came after its prefill's last chunk."""
+    active memory."""
 
     def __init__(self) -> None:
-        mx.reset_peak_memory()
+        reset_segment_peak_memory()
         self._active = mx.get_active_memory()
         self._processed = 0
         self.samples: list[ChunkSample] = []
@@ -1139,7 +1137,7 @@ class PrefillChunkMeter:
                 retained_bytes=active - self._active,
             )
         )
-        mx.reset_peak_memory()
+        reset_segment_peak_memory()
         self._active = active
         self._processed = processed
 

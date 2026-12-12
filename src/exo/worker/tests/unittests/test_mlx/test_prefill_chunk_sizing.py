@@ -2,6 +2,8 @@
 measures a prefill's chunks, a rank's proposal, and prefill() reading a prompt in the
 agreed chunks once it has measured one (prefill_chunks has the planning tests)."""
 
+from collections.abc import Iterator
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import cast
 
@@ -18,8 +20,11 @@ from transformers import PreTrainedTokenizerFast
 import exo.worker.engines.mlx.generator.generate as generate_module
 import exo.worker.engines.mlx.prefill_chunks as prefill_chunks_module
 import exo.worker.engines.mlx.utils_mlx as utils_mlx_module
+from exo.shared.types.common import ModelId
 from exo.shared.types.memory import Memory
+from exo.shared.types.text_generation import TextGenerationTaskParams
 from exo.worker.engines.mlx.generator.generate import prefill
+from exo.worker.engines.mlx.memory_peak import get_peak_memory, reset_peak_memory
 from exo.worker.engines.mlx.prefill_chunks import (
     NO_PROPOSAL,
     ChunkCost,
@@ -37,6 +42,61 @@ needs_metal = pytest.mark.skipif(not mx.metal.is_available(), reason="needs Meta
 
 MIB = 1024**2
 VOCAB = ["<unk>"] + [f"w{i}" for i in range(31)]
+
+
+@dataclass
+class _MemoryCounters:
+    active: int = 10_000_000_000
+    peak: int = 10_000_000_000
+
+    def reset(self) -> None:
+        self.peak = self.active
+
+
+@pytest.fixture
+def memory_counters(monkeypatch: pytest.MonkeyPatch) -> Iterator[_MemoryCounters]:
+    counters = _MemoryCounters()
+    monkeypatch.setattr(mx, "get_active_memory", lambda: counters.active)
+    monkeypatch.setattr(mx, "get_peak_memory", lambda: counters.peak)
+    monkeypatch.setattr(mx, "reset_peak_memory", counters.reset)
+    reset_peak_memory()
+    try:
+        yield counters
+    finally:
+        reset_peak_memory()
+
+
+@pytest.mark.parametrize(
+    ("before_prefill", "decode_peak", "expected_peak"),
+    [
+        (10_000_000_000, 17_000_000_000, 20_000_000_000),
+        (22_000_000_000, 17_000_000_000, 22_000_000_000),
+        (10_000_000_000, 23_000_000_000, 23_000_000_000),
+    ],
+)
+def test_chunk_resets_preserve_the_reporting_intervals_peak(
+    memory_counters: _MemoryCounters,
+    before_prefill: int,
+    decode_peak: int,
+    expected_peak: int,
+) -> None:
+    memory_counters.peak = before_prefill
+    meter = PrefillChunkMeter()
+    memory_counters.peak = 20_000_000_000
+    meter.chunk_read(2048)
+    memory_counters.peak = 18_000_000_000
+    meter.chunk_read(4096)
+    memory_counters.peak = decode_peak
+    assert get_peak_memory() == expected_peak
+    assert [sample.transient_bytes for sample in meter.samples] == [
+        10_000_000_000,
+        8_000_000_000,
+    ]
+    PrefillChunkMeter()
+    assert get_peak_memory() == expected_peak
+    reset_peak_memory()
+    memory_counters.peak = 12_000_000_000
+    assert get_peak_memory() == 12_000_000_000
 
 
 @needs_metal
@@ -69,16 +129,19 @@ TINY_COST = ChunkCost(transient_bytes_per_token=1, retained_bytes_per_token=0)
 
 
 @needs_metal
+@pytest.mark.parametrize("override", ["1024", "16384"])
 def test_a_rank_proposes_only_with_sizing_on_and_a_cost(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, override: str
 ) -> None:
     monkeypatch.setattr(
         utils_mlx_module.psutil,
         "virtual_memory",
         lambda: SimpleNamespace(available=Memory.from_gb(64).in_bytes),
     )
-    on = ChunkSizing(enabled=True, cap=8192)
-    off = ChunkSizing(enabled=False, cap=8192)
+    monkeypatch.setenv("EXO_PREFILL_ADAPTIVE_CHUNKS", "1")
+    monkeypatch.setenv("EXO_PREFILL_MAX_CHUNK_TOKENS", override)
+    on = ChunkSizing.from_environment()
+    off = ChunkSizing(enabled=False)
     assert propose_prefill_chunk(off, TINY_COST, 2048, 64 * 1024) == NO_PROPOSAL
     assert propose_prefill_chunk(on, None, 2048, 64 * 1024) == NO_PROPOSAL
     assert propose_prefill_chunk(on, TINY_COST, 2048, 64 * 1024) == 8192
@@ -170,7 +233,6 @@ def test_prefill_reads_in_the_agreed_chunks_once_it_has_measured_one(
         "virtual_memory",
         lambda: SimpleNamespace(available=Memory.from_gb(64).in_bytes),
     )
-    monkeypatch.setenv("EXO_PREFILL_MAX_CHUNK_TOKENS", "256")
     model = _Toy()
     mx.eval(model.parameters())
     tokens = mx.array([(i * 7) % (len(VOCAB) - 1) + 1 for i in range(2048)])
@@ -186,10 +248,60 @@ def test_prefill_reads_in_the_agreed_chunks_once_it_has_measured_one(
     first_calls, first_keys = _prefill(model, tokenizer, tokens)
     assert first_calls == fixed_calls
     assert generate_module._chunk_costs.cost is not None  # pyright: ignore[reportPrivateUsage]
-    # Then the biggest chunk the cap and the prompt allow (2,048 / 8 = 256)
+    # Then the biggest chunk the prompt allows (2,048 / 8 = 256)
     sized_calls, sized_keys = _prefill(model, tokenizer, tokens)
     assert max(sized_calls) == 256
     assert sum(sized_calls) == sum(fixed_calls)
 
     assert mx.array_equal(first_keys, fixed_keys).item()
     assert mx.array_equal(sized_keys, fixed_keys).item()
+
+
+class _MemoryToy(_Toy):
+    def __init__(self, counters: _MemoryCounters, decode_peak: int) -> None:
+        super().__init__()
+        self.counters = counters
+        self.decode_peak = decode_peak
+
+    def __call__(
+        self,
+        inputs: mx.array,
+        cache: KVCacheType | None = None,
+        input_embeddings: mx.array | None = None,
+    ) -> mx.array:
+        peak = 20_000_000_000 if inputs.shape[1] > 2 else self.decode_peak
+        self.counters.peak = max(self.counters.peak, peak)
+        return super().__call__(inputs, cache, input_embeddings)
+
+
+@needs_metal
+@pytest.mark.parametrize("adaptive", ["0", "1"])
+@pytest.mark.parametrize("decode_peak", [17_000_000_000, 23_000_000_000])
+def test_generation_reports_the_larger_of_prefill_and_decode_peaks(
+    tokenizer: TokenizerWrapper,
+    monkeypatch: pytest.MonkeyPatch,
+    memory_counters: _MemoryCounters,
+    adaptive: str,
+    decode_peak: int,
+) -> None:
+    monkeypatch.setenv("EXO_PREFILL_ADAPTIVE_CHUNKS", adaptive)
+    monkeypatch.setattr(generate_module, "PREFILL_STEP_SIZE", 64)
+    monkeypatch.setattr(generate_module, "_chunk_costs", ChunkCostTracker())
+    model = _MemoryToy(memory_counters, decode_peak)
+    task = TextGenerationTaskParams(
+        model=ModelId("test/toy"), input=[], max_output_tokens=1, temperature=0.0
+    )
+    responses = list(
+        generate_module.mlx_generate(
+            cast(Model, cast(object, model)),
+            tokenizer,
+            task,
+            " ".join(["w1"] * 256),
+            None,
+            None,
+        )
+    )
+    stats = responses[-1].stats
+    assert stats is not None
+    expected_gb = 20.0 if decode_peak == 17_000_000_000 else 23.0
+    assert stats.peak_memory_usage == Memory.from_gb(expected_gb)

@@ -68,6 +68,7 @@ from exo.worker.engines.mlx.generator.mtp_speculative import (
     mtp_stream_generate as qwen4_exp_mtp_stream_generate,
 )
 from exo.worker.engines.mlx.generator.remote_prefill import remote_prefill
+from exo.worker.engines.mlx.memory_peak import get_peak_memory, reset_peak_memory
 from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
 from exo.worker.engines.mlx.mtp.decode import (
     HeadPrimer,
@@ -822,7 +823,7 @@ def mlx_generate(
     context_length: int = 0,
 ) -> Generator[GenerationResponse]:
     # Ensure that generation stats only contains peak memory for this generation
-    mx.reset_peak_memory()
+    reset_peak_memory()
     # TODO: Randomise task seed and set in taskparams, instead of hard coding as 42.
     seed = task.seed or 42
     mx.random.seed(seed)
@@ -1114,7 +1115,9 @@ def mlx_generate(
                 generation_tps=float(out.generation_tps),
                 prompt_tokens=int(prefill_tokens + out.prompt_tokens),
                 generation_tokens=int(out.generation_tokens),
-                peak_memory_usage=Memory.from_gb(out.peak_memory),
+                peak_memory_usage=Memory.from_gb(
+                    max(out.peak_memory, get_peak_memory() / 1e9)
+                ),
             )
             if not stop_matched and out.finish_reason not in get_args(FinishReason):
                 logger.warning(

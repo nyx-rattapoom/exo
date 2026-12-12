@@ -6,7 +6,6 @@ import pytest
 from exo.shared.types.memory import Memory
 from exo.worker.engines.mlx.prefill_chunks import (
     CHUNK_GRANULARITY,
-    DEFAULT_MAX_CHUNK_TOKENS,
     MIN_CHUNKS_PER_PROMPT,
     NO_PROPOSAL,
     SYSTEM_MEMORY_RESERVE,
@@ -19,7 +18,6 @@ from exo.worker.engines.mlx.prefill_chunks import (
     agreed_chunk,
     chunk_cost,
     largest_safe_chunk,
-    max_chunk_tokens,
     memory_room,
 )
 
@@ -34,10 +32,9 @@ def _propose(
     room: Memory,
     prompt_tokens: int = 128 * 1024,
     cost: ChunkCost | None = COST,
-    cap: int = CAP,
 ) -> int:
     return largest_safe_chunk(
-        fixed=FIXED, cap=cap, prompt_tokens=prompt_tokens, room=room, cost=cost
+        fixed=FIXED, prompt_tokens=prompt_tokens, room=room, cost=cost
     )
 
 
@@ -49,30 +46,11 @@ def test_sizing_is_opt_in(value: str | None, enabled: bool) -> None:
     assert adaptive_chunks_enabled(value) is enabled
 
 
-@pytest.mark.parametrize(
-    ("value", "cap"),
-    [
-        (None, DEFAULT_MAX_CHUNK_TOKENS),
-        ("", DEFAULT_MAX_CHUNK_TOKENS),
-        ("x", DEFAULT_MAX_CHUNK_TOKENS),
-        ("0", DEFAULT_MAX_CHUNK_TOKENS),
-        ("-4096", DEFAULT_MAX_CHUNK_TOKENS),
-        ("16384", 16384),
-    ],
-)
-def test_max_chunk_tokens(value: str | None, cap: int) -> None:
-    assert max_chunk_tokens(value) == cap
-
-
 def test_sizing_reads_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("EXO_PREFILL_ADAPTIVE_CHUNKS", raising=False)
-    monkeypatch.delenv("EXO_PREFILL_MAX_CHUNK_TOKENS", raising=False)
-    assert ChunkSizing.from_environment() == ChunkSizing(
-        enabled=False, cap=DEFAULT_MAX_CHUNK_TOKENS
-    )
+    assert ChunkSizing.from_environment() == ChunkSizing(enabled=False)
     monkeypatch.setenv("EXO_PREFILL_ADAPTIVE_CHUNKS", "1")
-    monkeypatch.setenv("EXO_PREFILL_MAX_CHUNK_TOKENS", "6144")
-    assert ChunkSizing.from_environment() == ChunkSizing(enabled=True, cap=6144)
+    assert ChunkSizing.from_environment() == ChunkSizing(enabled=True)
 
 
 def test_nothing_measured_proposes_nothing() -> None:
@@ -104,11 +82,12 @@ def test_the_chunk_never_goes_below_the_fixed_size() -> None:
     assert _propose(Memory.from_gb(-3)) == FIXED
 
 
-def test_the_chunk_stops_at_the_cap() -> None:
+@pytest.mark.parametrize("override", ["1024", "16384"])
+def test_the_chunk_stops_at_the_fixed_ceiling(
+    monkeypatch: pytest.MonkeyPatch, override: str
+) -> None:
+    monkeypatch.setenv("EXO_PREFILL_MAX_CHUNK_TOKENS", override)
     assert _propose(Memory.from_gb(100)) == CAP
-    assert _propose(Memory.from_gb(100), cap=6144) == 6144
-    # A cap under the fixed size keeps the fixed size
-    assert _propose(Memory.from_gb(100), cap=1024) == FIXED
 
 
 def test_a_short_prompt_keeps_the_fixed_size() -> None:

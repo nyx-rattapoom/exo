@@ -12,10 +12,10 @@ transient fits the memory it has left after that prompt's cache. The ranks take 
 smallest proposal, so all of them read the prompt in the same chunks. A rank with nothing
 measured yet, or sizing off, proposes nothing, and then every rank keeps the fixed size.
 
-A chunk never goes below the fixed size, above EXO_PREFILL_MAX_CHUNK_TOKENS (8,192 by
-default), or above 1/MIN_CHUNKS_PER_PROMPT of the prompt: on a pipeline, the first rank
-idles for one chunk before the prompt starts and the last rank idles for one after, so
-fewer, bigger chunks lengthen that wait (a 4K prompt stays at the fixed size).
+A chunk never goes below the fixed size, above 8,192 tokens, or above
+1/MIN_CHUNKS_PER_PROMPT of the prompt: on a pipeline, the first rank idles for one chunk
+before the prompt starts and the last rank idles for one after, so fewer, bigger chunks
+lengthen that wait (a 4K prompt stays at the fixed size).
 
 After oMLX's prefill_transient_tracker.py (jundot/omlx, Apache-2.0), which sizes chunks
 from a per-token transient it measures the same way. This module only plans; the
@@ -30,8 +30,7 @@ from typing import Final, final
 from exo.shared.types.memory import Memory
 
 ADAPTIVE_CHUNKS_ENV: Final = "EXO_PREFILL_ADAPTIVE_CHUNKS"
-MAX_CHUNK_ENV: Final = "EXO_PREFILL_MAX_CHUNK_TOKENS"
-DEFAULT_MAX_CHUNK_TOKENS: Final = 8192
+MAX_CHUNK_TOKENS: Final = 8192
 # Chunk sizes are multiples of this many tokens
 CHUNK_GRANULARITY: Final = 512
 # A chunk is at most this fraction of the prompt it reads (see the module docstring)
@@ -47,18 +46,6 @@ NO_PROPOSAL: Final = 0
 
 def adaptive_chunks_enabled(value: str | None) -> bool:
     return value is not None and value.strip() == "1"
-
-
-def max_chunk_tokens(value: str | None) -> int:
-    """The largest chunk: EXO_PREFILL_MAX_CHUNK_TOKENS, or DEFAULT_MAX_CHUNK_TOKENS when it
-    is unset or not a positive integer."""
-    if value is None or value.strip() == "":
-        return DEFAULT_MAX_CHUNK_TOKENS
-    try:
-        tokens = int(value)
-    except ValueError:
-        return DEFAULT_MAX_CHUNK_TOKENS
-    return tokens if tokens > 0 else DEFAULT_MAX_CHUNK_TOKENS
 
 
 @final
@@ -119,22 +106,21 @@ def memory_room(
 def largest_safe_chunk(
     *,
     fixed: int,
-    cap: int,
     prompt_tokens: int,
     room: Memory,
     cost: ChunkCost | None,
 ) -> int:
     """This rank's proposal for a prefill of ``prompt_tokens``: the largest chunk (a
-    multiple of CHUNK_GRANULARITY, at most ``cap`` and 1/MIN_CHUNKS_PER_PROMPT of the
-    prompt) whose transient, with TRANSIENT_SAFETY_FACTOR, fits ``room`` less the cache the
-    prompt adds. ``fixed`` when no bigger chunk fits, NO_PROPOSAL without a measured
-    cost."""
+    multiple of CHUNK_GRANULARITY, at most MAX_CHUNK_TOKENS and
+    1/MIN_CHUNKS_PER_PROMPT of the prompt) whose transient, with TRANSIENT_SAFETY_FACTOR,
+    fits ``room`` less the cache the prompt adds. ``fixed`` when no bigger chunk fits,
+    NO_PROPOSAL without a measured cost."""
     if cost is None or cost.transient_bytes_per_token <= 0:
         return NO_PROPOSAL
     room_bytes = room.in_bytes - cost.retained_bytes_per_token * prompt_tokens
     by_memory = room_bytes / (cost.transient_bytes_per_token * TRANSIENT_SAFETY_FACTOR)
     by_prompt = prompt_tokens // MIN_CHUNKS_PER_PROMPT
-    chunk = min(cap, by_prompt, int(max(0.0, by_memory)))
+    chunk = min(MAX_CHUNK_TOKENS, by_prompt, int(max(0.0, by_memory)))
     chunk -= chunk % CHUNK_GRANULARITY
     return max(fixed, chunk)
 
@@ -171,11 +157,9 @@ class ChunkSizing:
     """The environment's settings for chunk sizing."""
 
     enabled: bool
-    cap: int
 
     @classmethod
     def from_environment(cls) -> "ChunkSizing":
         return cls(
             enabled=adaptive_chunks_enabled(os.environ.get(ADAPTIVE_CHUNKS_ENV)),
-            cap=max_chunk_tokens(os.environ.get(MAX_CHUNK_ENV)),
         )
