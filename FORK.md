@@ -202,6 +202,19 @@ in parentheses where it differs.
   instead of 20–38 for an exact hit, so it stays off. The reply probe logs, for each prompt that
   continues an entry, how many tokens of that entry's decoded reply it repeats (`Reply probe:`), the hit a snapshot at
   the end of the reply would get; it stores only the token ids, and `EXO_REPLY_PROBE=0` turns it off (on by default).
+- **Prefill memory limit** (`utils_mlx.py` `PrefillMemoryLimit`, `generator/generate.py` `prefill`,
+  `test_memory_limit.py`; 2026-12-12; after oMLX `utils/metal_sync.py` `set_chunk_memory_limit` and its
+  `_chunk_backpressure`; not upstream) — exo#2523 (below) sets MLX's memory limit to the working set − 2 GiB, but
+  production overrides it with `EXO_MLX_MEMORY_LIMIT_GB=20` (the whole 20 GiB working set) because 18 GiB slowed decode.
+  That left prefill, where a lazy chunk queues the most intermediates, no margin. While `prefill()` reads a prompt the
+  limit is now the working set − 2 GiB (`EXO_MLX_PREFILL_MEMORY_LIMIT_GB` overrides it, `0` turns it off), raised after
+  each chunk to keep 512 MiB above the memory MLX holds, never above the runner's limit, which comes back when prefill
+  ends or is cancelled. With the runner's default limit the two are equal and nothing changes. MLX only waits on the
+  limit, so results are the same. Measured on Qwen4 oQ4e (2026-12-12, two-node cluster, 33k-127k prompts) against
+  production: logprob probes identical, prefill/TTFT/decode and min free / peak wired / peak GPU in-use (17.58 GiB on the
+  busier node) unchanged. At these sizes it does not change the peaks; it keeps a margin for heavier states (more
+  prefix-cache residency, longer prompts). Memory-aware chunk sizing (oMLX `prefill_transient_tracker.py`)
+  is not ported.
 - **Forward submitted in parts** (`sharding/submit.py`, `Architecture.submit_forward_in_parts`; 2026-12-06; from
   strata-mlx `engine.py` `SUBMIT_EVERY`, its experiment e57; not upstream) — for Qwen3.6 MoE (`qwen3_5_moe`) and
   Qwen4 MoE (`qwen4_moe`), a `SubmitPartLayer` after every 6th layer of each pipeline stage (never its first
