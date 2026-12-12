@@ -185,6 +185,23 @@ in parentheses where it differs.
   re-forms it (`spec_restore_head`). `EXO_TURN_CHECKPOINTS=0` restores the old behaviour; it decides where every
   pipeline rank cuts its prefill chunks, so set it identically on every node of an instance. Pure-KV models are
   unchanged.
+- **Int8 recurrent-state snapshots** (`engines/mlx/state_codec.py`, `engines/mlx/cache.py`, `generator/generate.py`,
+  `test_int8_snapshots.py`; 2026-12-12; not upstream; splash's state codec) — `EXO_SNAPSHOT_INT8=1` stores the GDN
+  recurrent state (the 4-d float `ArraysCache` entry) of every prefix-cache snapshot as int8 codes with one bf16 scale,
+  max|x|/127, per 32 values of a row: about 1.06 bytes per value instead of 4, within 0.504 of a step of the original.
+  Conv states, Qwen4's PLE context and the MTP head's input stay exact. Restores decode it (`copy_snapshot_entry`), so
+  a hit is not bit-exact; the cache prefill leaves for decoding never is encoded. With it on, prefill keeps a chunk-end
+  snapshot only 4,096 tokens or more after the one before (turn boundaries, the root and the tail as before), and an
+  entry keeps 3x the turn boundaries and chunk ends (24 and 12). Off by default until a cluster A/B; it decides which
+  snapshots exist, so set it identically on every node of an instance. In both modes, with turn checkpoints on, prefill
+  now drops as it goes the chunk-end snapshots the entry would not keep: before, a 128k pipeline prefill held one exact
+  snapshot per 2,048-token chunk (~64) until the prompt was read; the entry keeps the same ones as before. Measured on
+  Qwen4 oQ4e at 127k (2026-12-12): min free per node 10 % / 7 % (production) → 18 % / 17 %, peak wired −1.6 GiB per
+  node, output bit-identical to production, speeds and follow-up TTFT unchanged. int8 added only ~0.15 GiB per node
+  more (an entry keeps ~8–15 snapshots), and greedy text after an int8 hit parted from the cold read after 8–16 tokens
+  instead of 20–38 for an exact hit, so it stays off. The reply probe logs, for each prompt that
+  continues an entry, how many tokens of that entry's decoded reply it repeats (`Reply probe:`), the hit a snapshot at
+  the end of the reply would get; it stores only the token ids, and `EXO_REPLY_PROBE=0` turns it off (on by default).
 - **Forward submitted in parts** (`sharding/submit.py`, `Architecture.submit_forward_in_parts`; 2026-12-06; from
   strata-mlx `engine.py` `SUBMIT_EVERY`, its experiment e57; not upstream) — for Qwen3.6 MoE (`qwen3_5_moe`) and
   Qwen4 MoE (`qwen4_moe`), a `SubmitPartLayer` after every 6th layer of each pipeline stage (never its first

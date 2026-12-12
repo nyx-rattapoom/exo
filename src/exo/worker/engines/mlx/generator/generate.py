@@ -36,6 +36,7 @@ from exo.shared.types.worker.runner_response import (
     GenerationResponse,
 )
 from exo.worker.engines.mlx.cache import (
+    REPLY_PROBE,
     TURN_CHECKPOINT_ROOT_MIN,
     TURN_CHECKPOINTS,
     CacheSnapshot,
@@ -49,6 +50,7 @@ from exo.worker.engines.mlx.cache import (
     has_non_kv_caches,
     is_non_trimmable_cache_entry,
     make_kv_cache,
+    settle_prefill_snapshots,
     snapshot_ssm_states,
     turn_boundary_checkpoints,
 )
@@ -433,6 +435,7 @@ def prefill(
         )
         if has_ssm and checkpoints is None:
             snapshots.append(snapshot_ssm_states(cache))
+            settle_prefill_snapshots(snapshots, tagged=False)
         elif has_ssm:
             position = cache_length(cache)
             # The stops' read hands over to stream_generate at the last stop, which
@@ -446,6 +449,7 @@ def prefill(
                         # A copy, not a view that would keep the chunk's array
                         snapshot.mtp_hidden = detached_copy(hidden)
                 snapshots.append(snapshot)
+                settle_prefill_snapshots(snapshots, tagged=True)
 
         if on_prefill_progress is not None:
             on_prefill_progress(processed, total)
@@ -979,6 +983,7 @@ def mlx_generate(
     max_tokens = task.max_output_tokens or MAX_TOKENS
     accumulated_text = ""
     generated_text_parts: list[str] = []
+    reply_tokens: list[int] = []
     generation_start_time = time.perf_counter()
     usage: Usage | None = None
     logger.info("Starting decode")
@@ -1025,6 +1030,8 @@ def mlx_generate(
 
     for completion_tokens, out in enumerate(token_stream, start=1):
         generated_text_parts.append(out.text)
+        if REPLY_PROBE:
+            reply_tokens.append(int(out.token))
         accumulated_text += out.text
 
         # Check for stop sequences
@@ -1111,6 +1118,8 @@ def mlx_generate(
         )
 
         if is_done:
+            if REPLY_PROBE and kv_prefix_cache is not None:
+                kv_prefix_cache.note_reply(all_prompt_tokens, reply_tokens)
             mx_barrier(group)
             break
 
