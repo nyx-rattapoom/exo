@@ -174,7 +174,7 @@ def _sample(tokens: int, transient_kib: int, retained_kib: int = 0) -> ChunkSamp
     )
 
 
-def test_the_cost_comes_from_full_size_chunks() -> None:
+def test_the_transient_comes_from_full_size_chunks() -> None:
     samples = [
         _sample(FIXED, 2048 * 900, 2048 * 8),
         _sample(FIXED, 2048 * 1100, 2048 * 4),
@@ -183,9 +183,26 @@ def test_the_cost_comes_from_full_size_chunks() -> None:
         # The prompt's last token
         _sample(1, 50_000),
     ]
-    assert chunk_cost(samples, FIXED) == ChunkCost(
-        transient_bytes_per_token=1100 * KIB, retained_bytes_per_token=8 * KIB
+    cost = chunk_cost(samples, FIXED)
+    assert cost is not None
+    assert cost.transient_bytes_per_token == 1100 * KIB
+    # What the prefill kept, over all its tokens
+    assert cost.retained_bytes_per_token == (2048 * 12 + 100 * 50) * KIB / (
+        2 * 2048 + 100 + 1
     )
+
+
+def test_what_one_chunk_holds_and_the_next_releases_is_not_kept() -> None:
+    # On a pipeline a chunk's work can still hold memory when the next chunk starts
+    samples = [
+        _sample(FIXED, 2048 * 1000, 2048 * 100),
+        _sample(FIXED, 2048 * 1000, -2048 * 96),
+        _sample(FIXED, 2048 * 1000, 2048 * 100),
+        _sample(FIXED, 2048 * 1000, -2048 * 96),
+    ]
+    cost = chunk_cost(samples, FIXED)
+    assert cost is not None
+    assert cost.retained_bytes_per_token == 2 * KIB
 
 
 def test_no_full_size_chunk_no_cost() -> None:
@@ -193,7 +210,7 @@ def test_no_full_size_chunk_no_cost() -> None:
     assert chunk_cost([], FIXED) is None
 
 
-def test_memory_released_during_a_chunk_costs_nothing() -> None:
+def test_memory_released_during_a_prefill_costs_nothing() -> None:
     assert chunk_cost([_sample(FIXED, -5, -2048)], FIXED) == ChunkCost(
         transient_bytes_per_token=0, retained_bytes_per_token=0
     )

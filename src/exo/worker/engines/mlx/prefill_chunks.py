@@ -5,9 +5,9 @@ pipeline (2,048 on two nodes). Each chunk is one round of work per rank, so a bi
 means fewer rounds (fewer per-chunk syncs, sends and graph builds) at the cost of a bigger
 transient: the activations a chunk allocates and frees, which grow with its width.
 
-With sizing on, each rank measures what its full-size chunks cost while it prefills (the
-peak memory above what MLX held when the chunk started, per token, and what the chunk
-left behind, per token) and, before the next prefill, proposes the largest chunk whose
+With sizing on, each rank measures what its prefills cost: the peak memory of a full-size
+chunk above what MLX held when the chunk started, per token, and the memory the whole
+prefill kept, per token and, before the next prefill, proposes the largest chunk whose
 transient fits the memory it has left after that prompt's cache. The ranks take the
 smallest proposal, so all of them read the prompt in the same chunks. A rank with nothing
 measured yet, or sizing off, proposes nothing, and then every rank keeps the fixed size.
@@ -65,7 +65,8 @@ def max_chunk_tokens(value: str | None) -> int:
 @dataclass(frozen=True)
 class ChunkCost:
     """What a prefill chunk costs a rank, per token it reads: the transient (peak memory
-    above what MLX held when the chunk started) and what it left behind (its cache)."""
+    above what MLX held when the chunk started) and what the prefill left behind (its
+    cache)."""
 
     transient_bytes_per_token: float
     retained_bytes_per_token: float
@@ -83,9 +84,12 @@ class ChunkSample:
 
 
 def chunk_cost(samples: Sequence[ChunkSample], chunk: int) -> ChunkCost | None:
-    """A prefill's cost per token, from its full-size chunks (a chunk cut short by a stop
-    or the prompt's end has the same fixed costs over fewer tokens): the largest of each
-    rate. None when no chunk was full-size."""
+    """A prefill's cost per token. The transient is the largest rate of its full-size
+    chunks (a chunk cut short by a stop or the prompt's end has the same fixed costs over
+    fewer tokens). What it kept is the whole prefill's growth over all its tokens: what one
+    chunk holds when the next starts (its work still in flight on a pipeline) the next
+    one releases, so a single chunk's change overstates it many times over. None when no
+    chunk was full-size."""
     full = [sample for sample in samples if sample.tokens == chunk > 0]
     if not full:
         return None
@@ -94,8 +98,9 @@ def chunk_cost(samples: Sequence[ChunkSample], chunk: int) -> ChunkCost | None:
             max(0, sample.transient_bytes) / sample.tokens for sample in full
         ),
         retained_bytes_per_token=max(
-            max(0, sample.retained_bytes) / sample.tokens for sample in full
-        ),
+            0, sum(sample.retained_bytes for sample in samples)
+        )
+        / sum(sample.tokens for sample in samples),
     )
 
 
