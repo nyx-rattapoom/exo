@@ -47,6 +47,8 @@ def test_the_meter_measures_each_chunk() -> None:
     scratch = mx.ones((64 * MIB // 4,), dtype=mx.float32)
     mx.eval(scratch)
     del scratch
+    # Metal releases a buffer once the command buffer that used it has completed
+    mx.synchronize()
     meter.chunk_read(256)
     # The same position again (a hand-over between readers) is not a chunk
     meter.chunk_read(256)
