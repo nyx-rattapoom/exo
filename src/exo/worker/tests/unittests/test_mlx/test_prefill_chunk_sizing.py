@@ -153,9 +153,7 @@ def test_a_rank_proposes_only_with_sizing_on_and_a_cost(
 
 
 @pytest.mark.parametrize("prefill_target", [None, "0", "60", "18"])
-@pytest.mark.parametrize(
-    ("runner_gb", "expected_chunk"), [(20, 2048), (40, 8192)]
-)
+@pytest.mark.parametrize(("runner_gb", "expected_chunk"), [(20, 2048), (40, 8192)])
 def test_proposals_respect_the_current_runner_limit(
     monkeypatch: pytest.MonkeyPatch,
     prefill_target: str | None,
@@ -194,7 +192,9 @@ def test_proposals_respect_the_current_runner_limit(
         retained_bytes_per_token=0,
     )
     expected = 2048 if prefill_target == "18" else expected_chunk
-    assert propose_prefill_chunk(ChunkSizing(enabled=True), cost, 2048, 65536) == expected
+    assert (
+        propose_prefill_chunk(ChunkSizing(enabled=True), cost, 2048, 65536) == expected
+    )
     assert current_limit == runner_limit
 
 
