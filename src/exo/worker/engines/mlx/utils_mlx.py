@@ -50,6 +50,7 @@ import contextlib
 
 import mlx.core as mx
 import mlx.nn as nn
+import psutil
 from mlx.utils import tree_flatten
 from mlx_lm.generate import generation_stream
 from mlx_lm.utils import load_model
@@ -77,6 +78,15 @@ from exo.worker.engines.mlx.auto_parallel import (
     tensor_auto_parallel,
 )
 from exo.worker.engines.mlx.mtp.attach import maybe_attach_mtp
+from exo.worker.engines.mlx.prefill_chunks import (
+    NO_PROPOSAL,
+    ChunkCost,
+    ChunkSample,
+    ChunkSizing,
+    agreed_chunk,
+    largest_safe_chunk,
+    memory_room,
+)
 from exo.worker.engines.mlx.sharding.pipeline import get_inner_model, get_layers
 from exo.worker.engines.mlx.sharding.submit import (
     submit_every,
@@ -1040,6 +1050,98 @@ class PrefillMemoryLimit:
         if self._runner_limit is not None:
             mx.set_memory_limit(self._runner_limit.in_bytes)
             self._runner_limit = None
+
+
+def propose_prefill_chunk(
+    sizing: ChunkSizing,
+    cost: ChunkCost | None,
+    fixed: int,
+    prompt_tokens: int,
+) -> int:
+    """This rank's chunk proposal for a prefill of ``prompt_tokens`` (see prefill_chunks):
+    NO_PROPOSAL when sizing is off or nothing is measured yet. The budget is the prefill
+    memory target (EXO_MLX_PREFILL_MEMORY_LIMIT_GB; the working set minus
+    MEMORY_LIMIT_MARGIN when that is unset or 0)."""
+    if not sizing.enabled or not mx.metal.is_available():
+        return NO_PROPOSAL
+    working_set = Memory.from_bytes(
+        int(mx.device_info()["max_recommended_working_set_size"])
+    )
+    budget = prefill_memory_target(
+        working_set, os.environ.get(PREFILL_MEMORY_LIMIT_ENV)
+    ) or (working_set - MEMORY_LIMIT_MARGIN)
+    room = memory_room(
+        budget,
+        active=Memory.from_bytes(mx.get_active_memory()),
+        system_available=Memory.from_bytes(psutil.virtual_memory().available),
+        mlx_cache=Memory.from_bytes(mx.get_cache_memory()),
+    )
+    proposal = largest_safe_chunk(
+        fixed=fixed, cap=sizing.cap, prompt_tokens=prompt_tokens, room=room, cost=cost
+    )
+    if cost is None:
+        logger.info(
+            f"Prefill chunk proposal: none yet (nothing measured; room {room.in_gb:.2f} GiB)"
+        )
+    else:
+        logger.info(
+            f"Prefill chunk proposal: {proposal} tokens for {prompt_tokens} "
+            f"(room {room.in_gb:.2f} GiB, transient "
+            f"{cost.transient_bytes_per_token / 1024:.0f} KiB/token, retained "
+            f"{cost.retained_bytes_per_token / 1024:.0f} KiB/token)"
+        )
+    return proposal
+
+
+def agree_prefill_chunk(
+    proposal: int, fixed: int, group: mx.distributed.Group | None
+) -> int:
+    """The chunk every rank reads the prompt with (prefill_chunks.agreed_chunk of every
+    rank's proposal). Every rank calls it before each prefill, sizing on or off, so it is
+    also the barrier that starts the prefill, and a rank with sizing off (proposing
+    nothing) keeps every rank at the fixed size."""
+    if group is None:
+        return agreed_chunk([proposal], fixed)
+    gathered = mx.distributed.all_gather(
+        mx.array([proposal], dtype=mx.int32),
+        group=group,
+        stream=mx.default_stream(mx.Device(mx.cpu)),
+    )
+    mx.eval(gathered)
+    return agreed_chunk(cast(list[int], gathered.tolist()), fixed)
+
+
+@final
+class PrefillChunkMeter:
+    """Measures each chunk of a prefill for ChunkCostTracker: after each chunk, MLX's peak
+    memory since the previous chunk above the active memory it had then, and the change in
+    active memory.
+
+    It resets MLX's peak memory counter at the start and after each chunk, so a request's
+    reported peak memory then only covers what came after its prefill's last chunk."""
+
+    def __init__(self) -> None:
+        mx.reset_peak_memory()
+        self._active = mx.get_active_memory()
+        self._processed = 0
+        self.samples: list[ChunkSample] = []
+
+    def chunk_read(self, processed: int) -> None:
+        """After the prompt's first ``processed`` tokens are read."""
+        tokens = processed - self._processed
+        if tokens <= 0:
+            return
+        active = mx.get_active_memory()
+        self.samples.append(
+            ChunkSample(
+                tokens=tokens,
+                transient_bytes=mx.get_peak_memory() - self._active,
+                retained_bytes=active - self._active,
+            )
+        )
+        mx.reset_peak_memory()
+        self._active = active
+        self._processed = processed
 
 
 def mlx_cleanup(
