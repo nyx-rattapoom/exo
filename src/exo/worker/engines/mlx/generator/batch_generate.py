@@ -41,6 +41,7 @@ from exo.worker.engines.mlx.generator.generate import (
     prefill,
 )
 from exo.worker.engines.mlx.generator.remote_prefill import remote_prefill
+from exo.worker.engines.mlx.memory_peak import get_peak_memory
 from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
 from exo.worker.engines.mlx.patches.opt_batch_gen import (
     set_needs_topk,
@@ -445,7 +446,7 @@ class ExoBatchGenerator:
                     generation_tps=generation_tps,
                     prompt_tokens=len(state.all_prompt_tokens),
                     generation_tokens=state.completion_tokens,
-                    peak_memory_usage=Memory.from_gb(mx.get_peak_memory() / 1e9),
+                    peak_memory_usage=Memory.from_gb(get_peak_memory() / 1e9),
                     prefix_cache_hit=state.prefix_cache_hit,
                 )
                 total_prompt_tokens = len(state.all_prompt_tokens)

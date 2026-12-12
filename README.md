@@ -369,6 +369,7 @@ exo supports several environment variables for configuration:
 | `EXO_ENABLE_IMAGE_MODELS` | Enable image model support | `false` |
 | `EXO_ZENOH_NAMESPACE` | Custom namespace for cluster isolation (same as `--namespace`) | exo version |
 | `EXO_FAST_SYNCH` | Control MLX_METAL_FAST_SYNCH behavior (for JACCL backend) | Auto |
+| `EXO_PREFILL_ADAPTIVE_CHUNKS` | Set to `1` to enable [memory-aware prefill chunks](src/exo/worker/engines/mlx/prefill_chunks.py). Enable on every rank; requires Metal. | Disabled |
 | `EXO_TRACING_ENABLED` | Enable distributed tracing for performance analysis | `false` |
 
 **Example usage:**

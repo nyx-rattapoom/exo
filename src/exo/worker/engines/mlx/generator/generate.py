@@ -68,6 +68,7 @@ from exo.worker.engines.mlx.generator.mtp_speculative import (
     mtp_stream_generate as qwen4_exp_mtp_stream_generate,
 )
 from exo.worker.engines.mlx.generator.remote_prefill import remote_prefill
+from exo.worker.engines.mlx.memory_peak import get_peak_memory, reset_peak_memory
 from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
 from exo.worker.engines.mlx.mtp.decode import (
     HeadPrimer,
@@ -75,6 +76,7 @@ from exo.worker.engines.mlx.mtp.decode import (
     mtp_stream_generate,
     prime_during_prefill,
 )
+from exo.worker.engines.mlx.prefill_chunks import ChunkCostTracker, ChunkSizing
 from exo.worker.engines.mlx.sharding.pipeline import (
     PipelineFirstLayer,
     PipelineLastLayer,
@@ -85,10 +87,13 @@ from exo.worker.engines.mlx.sharding.pipeline import (
 )
 from exo.worker.engines.mlx.types import KVCacheType, Model, SnapshotCache
 from exo.worker.engines.mlx.utils_mlx import (
+    PrefillChunkMeter,
     PrefillMemoryLimit,
+    agree_prefill_chunk,
     apply_chat_template,
     fix_unmatched_think_end_tokens,
     mx_barrier,
+    propose_prefill_chunk,
     system_prompt_token_count,
 )
 from exo.worker.engines.mlx.vision import (
@@ -102,6 +107,12 @@ from exo.worker.runner.bootstrap import logger
 from exo.worker.runner.context_length import check_context_length
 
 REMOTE_PREFILL_MIN_TOKENS = 1000
+# Tokens prefill reads at once (pipeline prefill: per pipeline_chunk_size); a prompt this
+# long or longer prefills through the pipeline
+PREFILL_STEP_SIZE = 4096
+# What this runner's prefill chunks cost, measured while it prefills with chunk sizing on
+# (prefill_chunks, EXO_PREFILL_ADAPTIVE_CHUNKS)
+_chunk_costs = ChunkCostTracker()
 
 _MIN_PREFIX_HIT_RATIO_TO_UPDATE = 0.5
 
@@ -244,6 +255,12 @@ def _has_pipeline_communication_layer(model: Model):
     return False
 
 
+def pipeline_chunk_size(prefill_step_size: int, group: mx.distributed.Group) -> int:
+    """The chunk pipeline prefill reads a prompt in by default: the step over the ranks
+    (up to 4), so each rank's share of a chunk is about what one device reads at once."""
+    return prefill_step_size // min(4, group.size())
+
+
 def pipeline_parallel_prefill(
     model: Model,
     prompt: mx.array,
@@ -255,6 +272,7 @@ def pipeline_parallel_prefill(
     distributed_prompt_progress_callback: Callable[[], None] | None,
     group: mx.distributed.Group,
     stops: Sequence[int] = (),
+    chunk_size: int | None = None,
 ) -> None:
     """Prefill the KV cache for pipeline parallel with overlapping stages.
 
@@ -277,8 +295,14 @@ def pipeline_parallel_prefill(
     side effects (given the same prefill step size)
 
     A chunk also ends at every position in ``stops`` (turn-boundary checkpoints).
+    ``chunk_size`` (every rank's agreed chunk) replaces
+    ``pipeline_chunk_size(prefill_step_size, group)``.
     """
-    prefill_step_size = prefill_step_size // min(4, group.size())
+    prefill_step_size = (
+        chunk_size
+        if chunk_size is not None
+        else pipeline_chunk_size(prefill_step_size, group)
+    )
 
     quantize_cache_fn: Callable[..., None] = functools.partial(
         maybe_quantize_kv_cache,
@@ -428,6 +452,8 @@ def prefill(
     stops = [position for position in sorted(kind_at) if position > 0]
 
     memory_limit = PrefillMemoryLimit.from_environment()
+    sizing = ChunkSizing.from_environment()
+    meter: PrefillChunkMeter | None = None
 
     # TODO(evan): kill the callbacks/runner refactor
     def progress_callback(processed: int, total: int) -> None:
@@ -455,6 +481,9 @@ def prefill(
                 snapshots.append(snapshot)
                 settle_prefill_snapshots(snapshots, tagged=True)
 
+        if meter is not None:
+            meter.chunk_read(processed)
+
         if on_prefill_progress is not None:
             on_prefill_progress(processed, total)
 
@@ -465,23 +494,36 @@ def prefill(
 
     set_pipeline_prefill(model, is_prefill=True)
 
+    is_pipeline = _has_pipeline_communication_layer(model)
+
+    prefill_step_size = PREFILL_STEP_SIZE
+    use_pipeline = is_pipeline and num_tokens >= prefill_step_size
+    if use_pipeline:
+        assert group is not None, "Pipeline prefill requires a distributed group"
+        fixed_chunk = pipeline_chunk_size(prefill_step_size, group)
+    else:
+        fixed_chunk = prefill_step_size
+
     # The batch's next decode step may still be running: let it finish before this prefill's
     # collectives, as for the batch's own prompts (see opt_batch_gen._prompt_after_decode_step)
     mx.synchronize(generation_stream)
-    mx_barrier(group)
-    logger.info("Starting prefill")
-
-    is_pipeline = _has_pipeline_communication_layer(model)
-
-    prefill_step_size = 4096
+    # Every rank's chunk proposal, gathered: also the barrier that starts the prefill
+    chunk = agree_prefill_chunk(
+        propose_prefill_chunk(sizing, _chunk_costs.cost, fixed_chunk, num_tokens),
+        fixed_chunk,
+        group,
+    )
+    if sizing.enabled:
+        logger.info(f"Starting prefill in chunks of {chunk} tokens")
+        meter = PrefillChunkMeter()
+    else:
+        logger.info("Starting prefill")
 
     try:
         with memory_limit:
-            if is_pipeline and num_tokens >= prefill_step_size:
+            if use_pipeline:
                 set_pipeline_queue_sends(model, queue_sends=True)
-                assert group is not None, (
-                    "Pipeline prefill requires a distributed group"
-                )
+                assert group is not None
                 pipeline_parallel_prefill(
                     model=model,
                     prompt=prompt_tokens,
@@ -493,6 +535,7 @@ def prefill(
                     distributed_prompt_progress_callback=distributed_prompt_progress_callback,
                     group=group,
                     stops=stops,
+                    chunk_size=chunk,
                 )
             else:
                 read_to = 0
@@ -508,7 +551,7 @@ def prefill(
                         model,
                         prompt_tokens[:read_to],
                         cache,
-                        chunk_sizes(read_to, prefill_step_size, stops),
+                        chunk_sizes(read_to, chunk, stops),
                         lambda processed: combined_progress_callback(
                             processed, num_tokens
                         ),
@@ -522,7 +565,7 @@ def prefill(
                     max_tokens=1,
                     sampler=sampler,
                     prompt_cache=cache,
-                    prefill_step_size=prefill_step_size,
+                    prefill_step_size=chunk,
                     kv_group_size=KV_GROUP_SIZE,
                     kv_bits=KV_BITS,
                     prompt_progress_callback=resumed_progress_callback,
@@ -535,6 +578,8 @@ def prefill(
 
     set_pipeline_queue_sends(model, queue_sends=False)
     set_pipeline_prefill(model, is_prefill=False)
+    if meter is not None:
+        _chunk_costs.record(meter.samples, chunk)
 
     # stream_generate added 1 extra generated token to the cache, so we should trim it.
     # Because of needing to roll back arrays cache, we will generate on 2 tokens so trim 1 more.
@@ -779,7 +824,7 @@ def mlx_generate(
     context_length: int = 0,
 ) -> Generator[GenerationResponse]:
     # Ensure that generation stats only contains peak memory for this generation
-    mx.reset_peak_memory()
+    reset_peak_memory()
     # TODO: Randomise task seed and set in taskparams, instead of hard coding as 42.
     seed = task.seed or 42
     mx.random.seed(seed)
@@ -1071,7 +1116,9 @@ def mlx_generate(
                 generation_tps=float(out.generation_tps),
                 prompt_tokens=int(prefill_tokens + out.prompt_tokens),
                 generation_tokens=int(out.generation_tokens),
-                peak_memory_usage=Memory.from_gb(out.peak_memory),
+                peak_memory_usage=Memory.from_gb(
+                    max(out.peak_memory, get_peak_memory() / 1e9)
+                ),
             )
             if not stop_matched and out.finish_reason not in get_args(FinishReason):
                 logger.warning(

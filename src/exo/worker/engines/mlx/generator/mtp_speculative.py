@@ -33,6 +33,7 @@ from mlx_lm.generate import GenerationResponse, generation_stream, wired_limit
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.shared.types.text_generation import TextGenerationTaskParams
+from exo.worker.engines.mlx.memory_peak import get_peak_memory
 from exo.worker.engines.mlx.types import KVCacheType, Model
 from exo.worker.runner.bootstrap import logger
 
@@ -332,7 +333,7 @@ def mtp_stream_generate(
                         generation_tokens=index + 1,
                         generation_tps=(index + 1)
                         / max(time.perf_counter() - tic, 1e-9),
-                        peak_memory=mx.get_peak_memory() / 1e9,
+                        peak_memory=get_peak_memory() / 1e9,
                         finish_reason=None,
                     )
                     index += 1
@@ -430,6 +431,6 @@ def mtp_stream_generate(
         prompt_tps=prompt_tps,
         generation_tokens=index + 1,
         generation_tps=(index + 1) / max(time.perf_counter() - tic, 1e-9),
-        peak_memory=mx.get_peak_memory() / 1e9,
+        peak_memory=get_peak_memory() / 1e9,
         finish_reason="stop" if token in eos else "length",
     )
