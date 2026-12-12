@@ -85,6 +85,7 @@ from exo.worker.engines.mlx.sharding.pipeline import (
 )
 from exo.worker.engines.mlx.types import KVCacheType, Model, SnapshotCache
 from exo.worker.engines.mlx.utils_mlx import (
+    PrefillMemoryLimit,
     apply_chat_template,
     fix_unmatched_think_end_tokens,
     mx_barrier,
@@ -426,8 +427,11 @@ def prefill(
     }
     stops = [position for position in sorted(kind_at) if position > 0]
 
+    memory_limit = PrefillMemoryLimit.from_environment()
+
     # TODO(evan): kill the callbacks/runner refactor
     def progress_callback(processed: int, total: int) -> None:
+        memory_limit.refresh()
         elapsed = time.perf_counter() - start_time
         tok_per_sec = processed / elapsed if elapsed > 0 else 0
         logger.debug(
@@ -472,53 +476,58 @@ def prefill(
     prefill_step_size = 4096
 
     try:
-        if is_pipeline and num_tokens >= prefill_step_size:
-            set_pipeline_queue_sends(model, queue_sends=True)
-            assert group is not None, "Pipeline prefill requires a distributed group"
-            pipeline_parallel_prefill(
-                model=model,
-                prompt=prompt_tokens,
-                prompt_cache=cache,
-                prefill_step_size=prefill_step_size,
-                kv_group_size=KV_GROUP_SIZE,
-                kv_bits=KV_BITS,
-                prompt_progress_callback=progress_callback,
-                distributed_prompt_progress_callback=distributed_prompt_progress_callback,
-                group=group,
-                stops=stops,
-            )
-        else:
-            read_to = 0
-
-            def resumed_progress_callback(processed: int, total: int) -> None:
-                combined_progress_callback(processed + read_to, total + read_to)
-
-            if stops:
-                # Up to the last stop here, in chunks that end at the stops (as
-                # stream_generate reads its chunks), then the rest in stream_generate
-                read_to = stops[-1]
-                _read_in_chunks(
-                    model,
-                    prompt_tokens[:read_to],
-                    cache,
-                    chunk_sizes(read_to, prefill_step_size, stops),
-                    lambda processed: combined_progress_callback(processed, num_tokens),
+        with memory_limit:
+            if is_pipeline and num_tokens >= prefill_step_size:
+                set_pipeline_queue_sends(model, queue_sends=True)
+                assert group is not None, (
+                    "Pipeline prefill requires a distributed group"
                 )
-            # Use max_tokens=1 because max_tokens=0 does not work.
-            # We just throw away the generated token - we only care about filling the cache
-            for _ in stream_generate(
-                model=model,
-                tokenizer=tokenizer,
-                prompt=prompt_tokens[read_to:],
-                max_tokens=1,
-                sampler=sampler,
-                prompt_cache=cache,
-                prefill_step_size=prefill_step_size,
-                kv_group_size=KV_GROUP_SIZE,
-                kv_bits=KV_BITS,
-                prompt_progress_callback=resumed_progress_callback,
-            ):
-                break  # Stop after first iteration - cache is now filled
+                pipeline_parallel_prefill(
+                    model=model,
+                    prompt=prompt_tokens,
+                    prompt_cache=cache,
+                    prefill_step_size=prefill_step_size,
+                    kv_group_size=KV_GROUP_SIZE,
+                    kv_bits=KV_BITS,
+                    prompt_progress_callback=progress_callback,
+                    distributed_prompt_progress_callback=distributed_prompt_progress_callback,
+                    group=group,
+                    stops=stops,
+                )
+            else:
+                read_to = 0
+
+                def resumed_progress_callback(processed: int, total: int) -> None:
+                    combined_progress_callback(processed + read_to, total + read_to)
+
+                if stops:
+                    # Up to the last stop here, in chunks that end at the stops (as
+                    # stream_generate reads its chunks), then the rest in stream_generate
+                    read_to = stops[-1]
+                    _read_in_chunks(
+                        model,
+                        prompt_tokens[:read_to],
+                        cache,
+                        chunk_sizes(read_to, prefill_step_size, stops),
+                        lambda processed: combined_progress_callback(
+                            processed, num_tokens
+                        ),
+                    )
+                # Use max_tokens=1 because max_tokens=0 does not work.
+                # We just throw away the generated token - we only care about filling the cache
+                for _ in stream_generate(
+                    model=model,
+                    tokenizer=tokenizer,
+                    prompt=prompt_tokens[read_to:],
+                    max_tokens=1,
+                    sampler=sampler,
+                    prompt_cache=cache,
+                    prefill_step_size=prefill_step_size,
+                    kv_group_size=KV_GROUP_SIZE,
+                    kv_bits=KV_BITS,
+                    prompt_progress_callback=resumed_progress_callback,
+                ):
+                    break  # Stop after first iteration - cache is now filled
     except PrefillCancelled:
         set_pipeline_queue_sends(model, queue_sends=False)
         set_pipeline_prefill(model, is_prefill=False)
