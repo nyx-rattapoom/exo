@@ -213,8 +213,8 @@ in parentheses where it differs.
   limit, so results are the same. Measured on Qwen4 oQ4e (2026-12-12, two-node cluster, 33k-127k prompts) against
   production: logprob probes identical, prefill/TTFT/decode and min free / peak wired / peak GPU in-use (17.58 GiB on the
   busier node) unchanged. At these sizes it does not change the peaks; it keeps a margin for heavier states (more
-  prefix-cache residency, longer prompts). Memory-aware chunk sizing (oMLX `prefill_transient_tracker.py`)
-  is not ported.
+  prefix-cache residency, longer prompts). Memory-aware chunk sizing is now an opt-in companion; see
+  [configuration](README.md#environment-variables) and the [planner's sizing contract](src/exo/worker/engines/mlx/prefill_chunks.py).
 - **Forward submitted in parts** (`sharding/submit.py`, `Architecture.submit_forward_in_parts`; 2026-12-06; from
   strata-mlx `engine.py` `SUBMIT_EVERY`, its experiment e57; not upstream) — for Qwen3.6 MoE (`qwen3_5_moe`) and
   Qwen4 MoE (`qwen4_moe`), a `SubmitPartLayer` after every 6th layer of each pipeline stage (never its first

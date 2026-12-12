@@ -295,7 +295,8 @@ def pipeline_parallel_prefill(
     side effects (given the same prefill step size)
 
     A chunk also ends at every position in ``stops`` (turn-boundary checkpoints).
-    ``chunk_size`` (every rank's agreed chunk) replaces pipeline_chunk_size(prefill_step_size).
+    ``chunk_size`` (every rank's agreed chunk) replaces
+    ``pipeline_chunk_size(prefill_step_size, group)``.
     """
     prefill_step_size = (
         chunk_size

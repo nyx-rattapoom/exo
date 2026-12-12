@@ -1,9 +1,9 @@
-"""Memory-aware prefill chunk sizing (EXO_PREFILL_ADAPTIVE_CHUNKS, off unless "1").
+"""Memory-aware prefill chunk planning (configuration: README.md#environment-variables).
 
-prefill() reads a prompt in chunks of a fixed size: 4,096 tokens, or 4,096 / ranks on a
-pipeline (2,048 on two nodes). Each chunk is one round of work per rank, so a bigger chunk
-means fewer rounds (fewer per-chunk syncs, sends and graph builds) at the cost of a bigger
-transient: the activations a chunk allocates and frees, which grow with its width.
+By default, prefill() reads a prompt in chunks of 4,096 tokens, or 4,096 / min(4, ranks)
+on a pipeline (2,048 on two nodes). Each chunk is one round of work per rank, so a bigger
+chunk means fewer rounds (fewer per-chunk syncs, sends and graph builds) at the cost of a
+bigger transient: the activations a chunk allocates and frees, which grow with its width.
 
 With sizing on, each rank measures what its prefills cost: the peak memory of a full-size
 chunk above what MLX held when the chunk started, per token, and the memory the whole
@@ -12,7 +12,7 @@ transient fits the memory it has left after that prompt's cache. The ranks take 
 smallest proposal, so all of them read the prompt in the same chunks. A rank with nothing
 measured yet, or sizing off, proposes nothing, and then every rank keeps the fixed size.
 
-A chunk never goes below the fixed size, above 8,192 tokens, or above
+A chunk never goes below the fixed size. Growth is capped at MAX_CHUNK_TOKENS and
 1/MIN_CHUNKS_PER_PROMPT of the prompt: on a pipeline, the first rank idles for one chunk
 before the prompt starts and the last rank idles for one after, so fewer, bigger chunks
 lengthen that wait (a 4K prompt stays at the fixed size).
@@ -33,7 +33,7 @@ ADAPTIVE_CHUNKS_ENV: Final = "EXO_PREFILL_ADAPTIVE_CHUNKS"
 MAX_CHUNK_TOKENS: Final = 8192
 # Chunk sizes are multiples of this many tokens
 CHUNK_GRANULARITY: Final = 512
-# A chunk is at most this fraction of the prompt it reads (see the module docstring)
+# Limit pipeline fill and drain waits when growing chunks (see the module docstring)
 MIN_CHUNKS_PER_PROMPT: Final = 8
 # A chunk's predicted transient is its measured transient per token times this (oMLX: 1.2)
 TRANSIENT_SAFETY_FACTOR: Final = 1.25
@@ -110,11 +110,12 @@ def largest_safe_chunk(
     room: Memory,
     cost: ChunkCost | None,
 ) -> int:
-    """This rank's proposal for a prefill of ``prompt_tokens``: the largest chunk (a
-    multiple of CHUNK_GRANULARITY, at most MAX_CHUNK_TOKENS and
-    1/MIN_CHUNKS_PER_PROMPT of the prompt) whose transient, with TRANSIENT_SAFETY_FACTOR,
-    fits ``room`` less the cache the prompt adds. ``fixed`` when no bigger chunk fits,
-    NO_PROPOSAL without a measured cost."""
+    """This rank's proposal under the sizing bounds in the module docstring.
+
+    The transient, with TRANSIENT_SAFETY_FACTOR, must fit ``room`` less the cache
+    ``prompt_tokens`` adds. ``fixed`` when no bigger chunk fits, NO_PROPOSAL without
+    a measured cost.
+    """
     if cost is None or cost.transient_bytes_per_token <= 0:
         return NO_PROPOSAL
     room_bytes = room.in_bytes - cost.retained_bytes_per_token * prompt_tokens
