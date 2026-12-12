@@ -152,6 +152,52 @@ def test_a_rank_proposes_only_with_sizing_on_and_a_cost(
     assert propose_prefill_chunk(on, huge, 2048, 64 * 1024) == 2048
 
 
+@pytest.mark.parametrize("prefill_target", [None, "0", "60", "18"])
+@pytest.mark.parametrize(
+    ("runner_gb", "expected_chunk"), [(20, 2048), (40, 8192)]
+)
+def test_proposals_respect_the_current_runner_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    prefill_target: str | None,
+    runner_gb: int,
+    expected_chunk: int,
+) -> None:
+    runner_limit = Memory.from_gb(runner_gb).in_bytes
+    current_limit = runner_limit
+
+    def set_memory_limit(limit: int) -> int:
+        nonlocal current_limit
+        previous = current_limit
+        current_limit = limit
+        return previous
+
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(
+        mx,
+        "device_info",
+        lambda: {"max_recommended_working_set_size": Memory.from_gb(83).in_bytes},
+    )
+    monkeypatch.setattr(mx, "set_memory_limit", set_memory_limit)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: Memory.from_gb(16).in_bytes)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
+    monkeypatch.setattr(
+        utils_mlx_module.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(available=Memory.from_gb(100).in_bytes),
+    )
+    if prefill_target is None:
+        monkeypatch.delenv("EXO_MLX_PREFILL_MEMORY_LIMIT_GB", raising=False)
+    else:
+        monkeypatch.setenv("EXO_MLX_PREFILL_MEMORY_LIMIT_GB", prefill_target)
+    cost = ChunkCost(
+        transient_bytes_per_token=Memory.from_gb(3).in_bytes / 2048,
+        retained_bytes_per_token=0,
+    )
+    expected = 2048 if prefill_target == "18" else expected_chunk
+    assert propose_prefill_chunk(ChunkSizing(enabled=True), cost, 2048, 65536) == expected
+    assert current_limit == runner_limit
+
+
 def test_a_single_rank_agrees_with_itself() -> None:
     assert agree_prefill_chunk(6144, 2048, None) == 6144
     assert agree_prefill_chunk(NO_PROPOSAL, 2048, None) == 2048

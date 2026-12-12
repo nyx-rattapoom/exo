@@ -1062,7 +1062,7 @@ def propose_prefill_chunk(
     """This rank's chunk proposal for a prefill of ``prompt_tokens`` (see prefill_chunks):
     NO_PROPOSAL when sizing is off or nothing is measured yet. The budget is the prefill
     memory target (EXO_MLX_PREFILL_MEMORY_LIMIT_GB; the working set minus
-    MEMORY_LIMIT_MARGIN when that is unset or 0)."""
+    MEMORY_LIMIT_MARGIN when that is unset or 0), capped by the current runner limit."""
     if not sizing.enabled or not mx.metal.is_available():
         return NO_PROPOSAL
     working_set = Memory.from_bytes(
@@ -1071,6 +1071,9 @@ def propose_prefill_chunk(
     budget = prefill_memory_target(
         working_set, os.environ.get(PREFILL_MEMORY_LIMIT_ENV)
     ) or (working_set - MEMORY_LIMIT_MARGIN)
+    runner_limit = mx.set_memory_limit(budget.in_bytes)
+    mx.set_memory_limit(runner_limit)
+    budget = min(budget, Memory.from_bytes(runner_limit))
     room = memory_room(
         budget,
         active=Memory.from_bytes(mx.get_active_memory()),
