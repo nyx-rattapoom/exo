@@ -25,6 +25,10 @@ from exo.worker.engines.mlx.models.deepseek_v4.cache import copy_deepseek_v4_cac
 from exo.worker.engines.mlx.models.deepseek_v4.model import (
     DeepseekV4Cache,
 )
+from exo.worker.engines.mlx.state_codec import (
+    EncodedArraysCache,
+    encode_arrays_cache,
+)
 from exo.worker.engines.mlx.types import KVCacheType, Model, SnapshotCache
 from exo.worker.runner.bootstrap import logger
 
@@ -86,20 +90,45 @@ TURN_CHECKPOINT_ROOT_MIN = 512
 SnapshotKind = Literal["chunk", "turn", "tail", "root"]
 _KIND_PRIORITY: dict[SnapshotKind, int] = {"chunk": 0, "tail": 1, "turn": 2, "root": 3}
 
+# Int8 recurrent-state snapshots (state_codec.py): EXO_SNAPSHOT_INT8=1 stores the GDN
+# recurrent state of the prefix cache's snapshots as int8 codes with a bfloat16 scale per 32
+# values of a row (about a quarter of the bytes; the conv state and the MTP head's input
+# stay exact) and decodes it on restore, which is then not bit-exact. Chunk-end snapshots
+# are also kept only every SNAPSHOT_SPACING tokens (turn boundaries, the root and the prompt
+# tail as before), and an entry keeps INT8_RETENTION_SCALE times as many turn boundaries and
+# chunk ends. Off (exact, as before) by default. It decides which snapshots exist, so where a
+# rank restores a prompt: set it identically on every node of an instance.
+SNAPSHOT_INT8 = os.environ.get("EXO_SNAPSHOT_INT8", "0").strip().lower() in (
+    "1",
+    "true",
+    "on",
+)
+SNAPSHOT_SPACING = 4096
+INT8_RETENTION_SCALE = 3
+
+
+def snapshot_limits() -> tuple[int, int]:
+    """(turn boundaries, chunk ends) an entry keeps besides its root and tail."""
+    scale = INT8_RETENTION_SCALE if SNAPSHOT_INT8 else 1
+    return TURN_CHECKPOINT_KEEP * scale, TURN_CHECKPOINT_CHUNKS * scale
+
+
+SnapshotState = (
+    RotatingKVCache
+    | ArraysCache
+    | EncodedArraysCache
+    | CacheList
+    | DeepseekV4Cache
+    | SnapshotCache
+)
+
 
 class CacheSnapshot:
     """Snapshot of states at a known token position."""
 
     def __init__(
         self,
-        states: list[
-            RotatingKVCache
-            | ArraysCache
-            | CacheList
-            | DeepseekV4Cache
-            | SnapshotCache
-            | None
-        ],
+        states: list[SnapshotState | None],
         token_count: int,
         kind: SnapshotKind = "chunk",
         mtp_hidden: mx.array | None = None,
@@ -178,16 +207,19 @@ def chunk_sizes(total: int, step: int, stops: Sequence[int] = ()) -> list[int]:
 
 def retain_snapshots(
     snapshots: list[CacheSnapshot],
-    keep_turns: int = TURN_CHECKPOINT_KEEP,
-    keep_chunks: int = TURN_CHECKPOINT_CHUNKS,
+    keep_turns: int | None = None,
+    keep_chunks: int | None = None,
 ) -> list[CacheSnapshot]:
     """The snapshots an entry keeps. Untagged lists (every snapshot a chunk end: turn
     checkpoints off, or a model they don't apply to) are kept whole, as before. Otherwise:
     one snapshot per position (the higher kind), none at position 0 (an empty state), the
     newest root (pinned), the newest tail, and the newest keep_turns turn boundaries and
-    keep_chunks chunk ends."""
+    keep_chunks chunk ends (snapshot_limits() by default)."""
     if all(s.kind == "chunk" for s in snapshots):
         return snapshots
+    default_turns, default_chunks = snapshot_limits()
+    keep_turns = default_turns if keep_turns is None else keep_turns
+    keep_chunks = default_chunks if keep_chunks is None else keep_chunks
     by_position: dict[int, CacheSnapshot] = {}
     for snapshot in snapshots:
         if snapshot.token_count <= 0:
@@ -209,6 +241,58 @@ def retain_snapshots(
             counts[snapshot.kind] += 1
             retained.append(snapshot)
     return sorted(retained, key=lambda s: s.token_count)
+
+
+def encode_snapshot(snapshot: CacheSnapshot) -> None:
+    """Store the recurrent state of ``snapshot``'s ArraysCache states as int8
+    (state_codec); the other states as they are. Repeating it changes nothing."""
+    snapshot.states = [
+        encode_arrays_cache(state) if isinstance(state, ArraysCache) else state
+        for state in snapshot.states
+    ]
+
+
+def settle_prefill_snapshots(snapshots: list[CacheSnapshot], tagged: bool) -> None:
+    """Called by prefill each time it appends a snapshot, so that the snapshots it holds
+    until the prompt is read stay few and small. The newest two stay as they are (the
+    second newest may become the prompt tail that prefill restores the cache from, the
+    newest is dropped). The one before them is settled: with EXO_SNAPSHOT_INT8, a chunk
+    end less than SNAPSHOT_SPACING tokens after the snapshot before it is dropped and any
+    other is encoded. Of tagged lists (turn-boundary checkpoints), only the newest chunk
+    ends the entry will keep are held (never the first snapshot, at the prompt's start):
+    retain_snapshots would drop the others anyway."""
+    settled = len(snapshots) - 3
+    if settled < 0:
+        return
+    snapshot = snapshots[settled]
+    if SNAPSHOT_INT8:
+        if (
+            snapshot.kind == "chunk"
+            and settled > 0
+            and snapshot.token_count - snapshots[settled - 1].token_count
+            < SNAPSHOT_SPACING
+        ):
+            del snapshots[settled]
+        else:
+            encode_snapshot(snapshot)
+    if not tagged:
+        return
+    _, keep_chunks = snapshot_limits()
+    chunk_ends = [
+        i
+        for i, s in enumerate(snapshots[: len(snapshots) - 2])
+        if i > 0 and s.kind == "chunk"
+    ]
+    for i in reversed(chunk_ends[: max(0, len(chunk_ends) - keep_chunks)]):
+        del snapshots[i]
+
+
+def _stored(snapshots: list[CacheSnapshot]) -> list[CacheSnapshot]:
+    """``snapshots`` as an entry stores them: encoded with EXO_SNAPSHOT_INT8."""
+    if SNAPSHOT_INT8:
+        for snapshot in snapshots:
+            encode_snapshot(snapshot)
+    return snapshots
 
 
 def _copy_arrays_cache(ac: ArraysCache) -> ArraysCache:
@@ -239,13 +323,9 @@ def _copy_cache_list(cl: CacheList) -> CacheList:
 
 
 def copy_snapshot_entry(
-    entry: ArraysCache
-    | RotatingKVCache
-    | CacheList
-    | DeepseekV4Cache
-    | SnapshotCache
-    | None,
+    entry: SnapshotState | None,
 ) -> ArraysCache | RotatingKVCache | CacheList | DeepseekV4Cache | SnapshotCache | None:
+    """A live cache entry restored from a snapshot state (int8 states decoded)."""
     match entry:
         case None:
             return None
@@ -254,6 +334,8 @@ def copy_snapshot_entry(
             return snap if snap is not None else deepcopy(entry)
         case ArraysCache():
             return _copy_arrays_cache(entry)
+        case EncodedArraysCache():
+            return entry.decode()
         case CacheList():
             return _copy_cache_list(entry)
         case DeepseekV4Cache():
@@ -263,14 +345,7 @@ def copy_snapshot_entry(
 
 
 def snapshot_ssm_states(cache: KVCacheType) -> CacheSnapshot:
-    states: list[
-        RotatingKVCache
-        | ArraysCache
-        | CacheList
-        | DeepseekV4Cache
-        | SnapshotCache
-        | None
-    ] = []
+    states: list[SnapshotState | None] = []
     for c in cache:
         if isinstance(c, ArraysCache):
             states.append(_copy_arrays_cache(c))
@@ -326,6 +401,8 @@ class KVPrefixCache:
         self._last_used: list[int] = []  # monotonic counter of last access per entry
         self._entry_bytes: list[int] = []
         self.prefill_tps: list[float] = []
+        # The tokens decoded after each entry's prompt, for the reply probe (note_reply)
+        self._replies: list[list[int] | None] = []
         self._access_counter: int = 0
         self._group = group
 
@@ -338,6 +415,7 @@ class KVPrefixCache:
         self._last_used.clear()
         self._entry_bytes.clear()
         self.prefill_tps.clear()
+        self._replies.clear()
 
     def add_kv_cache(
         self,
@@ -349,7 +427,7 @@ class KVPrefixCache:
     ):
         """Add a new cache entry. Evicts LRU entries if memory is high or the cache is full."""
         if ssm_snapshots:
-            ssm_snapshots = retain_snapshots(ssm_snapshots) or None
+            ssm_snapshots = _stored(retain_snapshots(ssm_snapshots)) or None
         entry_bytes = _entry_nbytes(cache, ssm_snapshots)
         self._evict_if_needed(entry_bytes)
         self.prompts.append(prompt_tokens)
@@ -357,6 +435,7 @@ class KVPrefixCache:
         self._snapshots.append(ssm_snapshots)
         self._media_regions.append(media_regions or [])
         self.prefill_tps.append(prefill_tps)
+        self._replies.append(None)
         self._access_counter += 1
         self._last_used.append(self._access_counter)
         self._entry_bytes.append(entry_bytes)
@@ -392,13 +471,14 @@ class KVPrefixCache:
             merged = [s for s in old_snapshots if s.token_count <= restore_pos]
         if snapshots:
             merged.extend(snapshots)
-        merged = retain_snapshots(merged)
+        merged = _stored(retain_snapshots(merged))
 
         self.prompts[index] = prompt_tokens
         self.caches[index] = deepcopy(cache)
         self._snapshots[index] = merged or None
         self._media_regions[index] = media_regions or []
         self.prefill_tps[index] = prefill_tps
+        self._replies[index] = None
         self._access_counter += 1
         self._last_used[index] = self._access_counter
         self._entry_bytes[index] = _entry_nbytes(cache, self._snapshots[index])
@@ -427,6 +507,32 @@ class KVPrefixCache:
             ),
             None,
         )
+
+    def note_reply(self, prompt_tokens: mx.array, reply_tokens: Sequence[int]) -> None:
+        """Keep the tokens decoded after ``prompt_tokens`` (the very array an entry was
+        stored with; nothing if it has gone) for the reply probe: a next prompt that
+        continues the entry logs how many of them it repeats, which is what a snapshot at
+        the end of the reply would have saved re-reading. Measurement only."""
+        index = next(
+            (i for i, prompt in enumerate(self.prompts) if prompt is prompt_tokens),
+            None,
+        )
+        if index is not None:
+            self._replies[index] = list(reply_tokens)
+
+    def reply_probe(
+        self, entry_index: int, prompt_tokens: mx.array, match_length: int
+    ) -> int | None:
+        """How many tokens of entry ``entry_index``'s reply ``prompt_tokens``, which
+        matched ``match_length`` tokens of its prompt, repeats after that prompt: none when
+        it diverged inside the prompt (e.g. at a stripped <think>). None without a reply."""
+        reply = self._replies[entry_index]
+        cached_length = len(self.prompts[entry_index])
+        if not reply:
+            return None
+        if match_length < cached_length or len(prompt_tokens) <= cached_length:
+            return 0
+        return get_prefix_length(prompt_tokens[cached_length:], mx.array(reply))
 
     def _get_snapshot(
         self, entry_index: int, target_token_count: int
@@ -531,6 +637,14 @@ class KVPrefixCache:
         if best_length >= len(self.prompts[best_index]) - 2:
             self._access_counter += 1
             self._last_used[best_index] = self._access_counter
+            repeated = self.reply_probe(best_index, prompt_tokens, best_length)
+            if repeated is not None:
+                logger.info(
+                    f"Reply probe: the prompt repeats {repeated}/"
+                    f"{len(self._replies[best_index] or [])} tokens of the cached reply "
+                    f"(matched {best_length}/{len(self.prompts[best_index])} cached "
+                    "prompt tokens)"
+                )
         remaining = prompt_tokens[restore_pos:]
 
         return prompt_cache, remaining, best_index, is_exact
@@ -589,6 +703,7 @@ class KVPrefixCache:
             self._last_used.pop(lru_index)
             self._entry_bytes.pop(lru_index)
             self.prefill_tps.pop(lru_index)
+            self._replies.pop(lru_index)
 
             evicted_any = True
             logger.info(f"KV cache evicted LRU entry ({evicted_tokens} tokens)")
