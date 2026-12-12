@@ -201,7 +201,7 @@ in parentheses where it differs.
   more (an entry keeps ~8–15 snapshots), and greedy text after an int8 hit parted from the cold read after 8–16 tokens
   instead of 20–38 for an exact hit, so it stays off. The reply probe logs, for each prompt that
   continues an entry, how many tokens of that entry's decoded reply it repeats (`Reply probe:`), the hit a snapshot at
-  the end of the reply would get; it stores only the token ids.
+  the end of the reply would get; it stores only the token ids, and `EXO_REPLY_PROBE=0` turns it off (on by default).
 - **Forward submitted in parts** (`sharding/submit.py`, `Architecture.submit_forward_in_parts`; 2026-12-06; from
   strata-mlx `engine.py` `SUBMIT_EVERY`, its experiment e57; not upstream) — for Qwen3.6 MoE (`qwen3_5_moe`) and
   Qwen4 MoE (`qwen4_moe`), a `SubmitPartLayer` after every 6th layer of each pipeline stage (never its first

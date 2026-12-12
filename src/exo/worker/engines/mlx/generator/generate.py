@@ -36,6 +36,7 @@ from exo.shared.types.worker.runner_response import (
     GenerationResponse,
 )
 from exo.worker.engines.mlx.cache import (
+    REPLY_PROBE,
     TURN_CHECKPOINT_ROOT_MIN,
     TURN_CHECKPOINTS,
     CacheSnapshot,
@@ -1029,7 +1030,8 @@ def mlx_generate(
 
     for completion_tokens, out in enumerate(token_stream, start=1):
         generated_text_parts.append(out.text)
-        reply_tokens.append(int(out.token))
+        if REPLY_PROBE:
+            reply_tokens.append(int(out.token))
         accumulated_text += out.text
 
         # Check for stop sequences
@@ -1116,7 +1118,7 @@ def mlx_generate(
         )
 
         if is_done:
-            if kv_prefix_cache is not None:
+            if REPLY_PROBE and kv_prefix_cache is not None:
                 kv_prefix_cache.note_reply(all_prompt_tokens, reply_tokens)
             mx_barrier(group)
             break

@@ -490,3 +490,19 @@ def test_the_reply_probe_counts_the_reply_tokens_a_next_prompt_repeats() -> None
         0, next_turn, [_kv_cache(3141)], None, restore_pos=2998
     )
     assert prefix_cache.reply_probe(0, next_turn, 3143) is None
+
+
+@pytest.mark.usefixtures("no_memory_pressure")
+def test_the_reply_probe_switched_off_records_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cache_module, "REPLY_PROBE", False)
+    prefix_cache = KVPrefixCache(None)
+    prompt = mx.arange(3000)
+    prefix_cache.add_kv_cache(prompt, [_kv_cache(2998)])
+
+    reply = [7000 + i for i in range(50)]
+    prefix_cache.note_reply(prompt, reply)
+
+    next_turn = mx.concatenate([prompt, mx.array(reply)])
+    assert prefix_cache.reply_probe(0, next_turn, 3000) is None

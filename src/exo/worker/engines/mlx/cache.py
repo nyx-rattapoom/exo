@@ -106,6 +106,16 @@ SNAPSHOT_INT8 = os.environ.get("EXO_SNAPSHOT_INT8", "0").strip().lower() in (
 SNAPSHOT_SPACING = 4096
 INT8_RETENTION_SCALE = 3
 
+# The reply probe (KVPrefixCache.note_reply): keeps each entry's decoded reply tokens and
+# logs, for a prompt that continues the entry, how many of them it repeats. Measurement
+# only; EXO_REPLY_PROBE=0 turns it off (nothing collected, stored or logged).
+REPLY_PROBE = os.environ.get("EXO_REPLY_PROBE", "1").strip().lower() not in (
+    "0",
+    "false",
+    "off",
+    "",
+)
+
 
 def snapshot_limits() -> tuple[int, int]:
     """(turn boundaries, chunk ends) an entry keeps besides its root and tail."""
@@ -512,7 +522,10 @@ class KVPrefixCache:
         """Keep the tokens decoded after ``prompt_tokens`` (the very array an entry was
         stored with; nothing if it has gone) for the reply probe: a next prompt that
         continues the entry logs how many of them it repeats, which is what a snapshot at
-        the end of the reply would have saved re-reading. Measurement only."""
+        the end of the reply would have saved re-reading. Measurement only; nothing with
+        EXO_REPLY_PROBE=0."""
+        if not REPLY_PROBE:
+            return
         index = next(
             (i for i, prompt in enumerate(self.prompts) if prompt is prompt_tokens),
             None,
