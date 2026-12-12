@@ -5,7 +5,7 @@ import tempfile
 import time
 from collections.abc import Generator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, final
 
 if TYPE_CHECKING:
     from exo.worker.engines.mlx.vision import VisionProcessor
@@ -949,6 +949,97 @@ def memory_limit_for_working_set(
         gigabytes = float(override)
         return None if gigabytes <= 0 else Memory.from_gb(gigabytes)
     return working_set - MEMORY_LIMIT_MARGIN
+
+
+PREFILL_MEMORY_LIMIT_ENV = "EXO_MLX_PREFILL_MEMORY_LIMIT_GB"
+# A prefill chunk always gets this much room above the memory MLX already holds, so a
+# prefill that starts above its target runs with less encoding ahead of the GPU instead of
+# waiting after every op. oMLX's value (its _CHUNK_BACKPRESSURE_FLOOR_BYTES).
+PREFILL_HEADROOM_FLOOR = Memory.from_mb(512)
+
+
+def prefill_memory_target(working_set: Memory, override: str | None) -> Memory | None:
+    """The memory a prefill should stay under: by default the working set minus
+    MEMORY_LIMIT_MARGIN, the same as the runner's default MLX memory limit.
+
+    EXO_MLX_PREFILL_MEMORY_LIMIT_GB overrides it: a size in GB, or 0 for no prefill
+    limit (prefill then runs under the runner's limit, as decode does).
+    """
+    if override is not None and override.strip() != "":
+        gigabytes = float(override)
+        return None if gigabytes <= 0 else Memory.from_gb(gigabytes)
+    return working_set - MEMORY_LIMIT_MARGIN
+
+
+def prefill_memory_limit(
+    active: Memory, target: Memory, runner_limit: Memory
+) -> Memory:
+    """MLX's memory limit for the next prefill chunk: the target, raised to leave the chunk
+    PREFILL_HEADROOM_FLOOR above the ``active`` memory MLX holds, and never above the
+    runner's own limit."""
+    return min(runner_limit, max(target, active + PREFILL_HEADROOM_FLOOR))
+
+
+@final
+class PrefillMemoryLimit:
+    """Lower MLX's memory limit while a prompt is read, and restore the runner's limit
+    after.
+
+    The runner's limit can sit at the GPU working set (EXO_MLX_MEMORY_LIMIT_GB) so decode
+    never waits on it. Prefill is where a lazy graph queues the most intermediates, so it
+    gets the margin under the working set back: above the limit, MLX waits for in-flight
+    command buffers to retire before it encodes more. It never refuses an allocation and
+    changes no result, so a prefill near the limit can run slower but not differently.
+
+    ``refresh()`` after each chunk raises the limit with the memory the prompt's cache
+    has taken, so a long prompt keeps PREFILL_HEADROOM_FLOOR of room per chunk.
+    """
+
+    def __init__(self, target: Memory | None) -> None:
+        self._target = target
+        self._runner_limit: Memory | None = None
+
+    @classmethod
+    def from_environment(cls) -> "PrefillMemoryLimit":
+        if not mx.metal.is_available():
+            return cls(None)
+        working_set = Memory.from_bytes(
+            int(mx.device_info()["max_recommended_working_set_size"])
+        )
+        return cls(
+            prefill_memory_target(working_set, os.environ.get(PREFILL_MEMORY_LIMIT_ENV))
+        )
+
+    def __enter__(self) -> "PrefillMemoryLimit":
+        if self._target is None:
+            return self
+        runner_limit = Memory.from_bytes(mx.set_memory_limit(self._target.in_bytes))
+        if runner_limit <= self._target:
+            # Already at or under the target (the runner's default limit is the target)
+            mx.set_memory_limit(runner_limit.in_bytes)
+            return self
+        self._runner_limit = runner_limit
+        self.refresh()
+        logger.info(
+            f"Prefill memory limit {self._target.in_gb:.2f} GiB "
+            f"(runner limit {runner_limit.in_gb:.2f} GiB)."
+        )
+        return self
+
+    def refresh(self) -> None:
+        if self._target is None or self._runner_limit is None:
+            return
+        limit = prefill_memory_limit(
+            Memory.from_bytes(mx.get_active_memory()),
+            self._target,
+            self._runner_limit,
+        )
+        mx.set_memory_limit(limit.in_bytes)
+
+    def __exit__(self, *_: object) -> None:
+        if self._runner_limit is not None:
+            mx.set_memory_limit(self._runner_limit.in_bytes)
+            self._runner_limit = None
 
 
 def mlx_cleanup(
