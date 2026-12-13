@@ -532,9 +532,6 @@ def prefill(
         logger.info(f"Starting prefill in chunks of {chunk} tokens")
     else:
         logger.info("Starting prefill")
-    if sizing.enabled or preallocation.enabled:
-        meter = PrefillChunkMeter()
-
     preallocated: list[tuple[object, int]] = []
     # What this prefill adds: the uncached prompt and the requested output. The target
     # includes the tokens a prefix cache already holds.
@@ -545,13 +542,16 @@ def prefill(
         preallocation.enabled
         and room is not None
         and cost is not None
-        and preallocation_fits(room, cost, added_tokens, chunk)
+        and preallocation_fits(room, cost, target_tokens, chunk)
     ):
         preallocated = preallocate_kv_cache(cache, target_tokens)
         logger.info(
             f"KV cache preallocated for {target_tokens} tokens "
             f"({len(preallocated)} entries, room {room.in_gb:.2f} GiB)"
         )
+
+    if (sizing.enabled or preallocation.enabled) and not preallocated:
+        meter = PrefillChunkMeter()
 
     try:
         with memory_limit:

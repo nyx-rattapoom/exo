@@ -20,6 +20,7 @@ import exo.worker.engines.mlx.generator.generate as generate_module
 import exo.worker.engines.mlx.utils_mlx as utils_mlx_module
 from exo.shared.types.memory import Memory
 from exo.worker.engines.mlx.cache import (
+    KVPrefixCache,
     preallocate_kv_cache,
     restore_kv_cache_steps,
 )
@@ -28,7 +29,9 @@ from exo.worker.engines.mlx.kv_preallocation import (
     preallocation_target,
     rounded_up_to_granularity,
 )
+from exo.worker.engines.mlx.models.qwen4.qwen4_exp import QSAKVCache
 from exo.worker.engines.mlx.prefill_chunks import (
+    ChunkCost,
     ChunkCostTracker,
     ChunkSample,
 )
@@ -90,6 +93,113 @@ def test_preallocation_reaches_through_a_cache_list() -> None:
     assert [entry for entry, _ in saved] == [inner]
     restore_kv_cache_steps(saved)
     assert inner.step == 256
+
+
+@needs_metal
+@pytest.mark.parametrize("qwen", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(("offset", "capacity"), [(4096, 12288), (8000, 12352)])
+def test_restored_prefix_grows_to_the_target_on_the_first_chunk(
+    qwen: bool, nested: bool, offset: int, capacity: int
+) -> None:
+    entry = QSAKVCache() if qwen else KVCache()
+    keys = mx.ones((1, 1, 8192, 8))
+    if isinstance(entry, QSAKVCache):
+        mx.eval(entry.update_index(keys[:, 0]))
+    entry.update_and_fetch(keys, keys)
+    _evaluate([entry])
+    entry.trim(8192 - offset)
+    cache = cast(KVCacheType, [CacheList(entry) if nested else entry])
+    saved = preallocate_kv_cache(cache, 12288)
+    chunk = mx.ones((1, 1, 2048, 8))
+    if isinstance(entry, QSAKVCache):
+        mx.eval(entry.update_index(chunk[:, 0]))
+    entry.update_and_fetch(chunk, chunk)
+    _evaluate([entry])
+    allocated = entry.keys
+    assert allocated is not None and allocated.shape[2] == capacity
+    while entry.offset + 2048 <= 12288:
+        if isinstance(entry, QSAKVCache):
+            mx.eval(entry.update_index(chunk[:, 0]))
+        entry.update_and_fetch(chunk, chunk)
+        _evaluate([entry])
+        assert entry.keys is allocated
+    if isinstance(entry, QSAKVCache):
+        assert entry.index_keys is not None
+        assert entry.index_keys.shape[1] == capacity
+    restore_kv_cache_steps(saved)
+    assert entry.step == 256
+
+
+@needs_metal
+@pytest.mark.parametrize("heads", [1, 2])
+@pytest.mark.parametrize("qwen", [False, True])
+@pytest.mark.parametrize("update", [False, True])
+def test_stored_prefix_releases_the_reservation(
+    heads: int, qwen: bool, update: bool
+) -> None:
+    prefix_cache = KVPrefixCache(None)
+
+    def store() -> None:
+        entry = QSAKVCache() if qwen else KVCache()
+        cache = cast(KVCacheType, [CacheList(entry)])
+        saved = preallocate_kv_cache(cache, 65536)
+        keys = mx.ones((1, heads, 1024, 8))
+        if isinstance(entry, QSAKVCache):
+            mx.eval(entry.update_index(keys[:, 0]))
+            entry.pooled_from = entry.index_keys
+        entry.update_and_fetch(keys, keys)
+        _evaluate([entry])
+        restore_kv_cache_steps(saved)
+        tokens = mx.zeros((1024,), dtype=mx.int32)
+        if update:
+            prefix_cache.add_kv_cache(mx.array([0]), cast(KVCacheType, [KVCache()]))
+            prefix_cache.update_kv_cache(0, tokens, cache, None, restore_pos=0)
+        else:
+            prefix_cache.add_kv_cache(tokens, cache)
+
+    mx.synchronize()
+    before = mx.get_active_memory()
+    store()
+    mx.synchronize()
+    assert mx.get_active_memory() - before < 1024**2
+    container = prefix_cache.caches[0][0]
+    assert isinstance(container, CacheList)
+    inners = cast(list[object], getattr(container, "caches"))
+    stored = cast(KVCache, inners[0])
+    assert stored.keys is not None and stored.keys.shape[2] == 1024
+    assert mx.all(stored.keys == 1).item()
+    if isinstance(stored, QSAKVCache):
+        assert stored.index_keys is not None and stored.index_keys.shape[1] == 1024
+        assert stored.pooled_from is stored.index_keys
+        assert mx.all(stored.index_keys == 1).item()
+
+
+@needs_metal
+@pytest.mark.parametrize("as_list", [False, True])
+def test_compaction_detaches_every_quantized_component(as_list: bool) -> None:
+    def compact() -> tuple[mx.array, ...]:
+        arrays = tuple(
+            mx.ones((1, 1, 65536, 8), dtype=dtype)
+            for dtype in (mx.uint32, mx.float16, mx.float16)
+        )
+        mx.eval(arrays)
+        return cast(
+            tuple[mx.array, ...],
+            cache_module._cut(  # pyright: ignore[reportPrivateUsage]
+                list(arrays) if as_list else arrays, 1024, detach=True
+            ),
+        )
+
+    mx.synchronize()
+    before = mx.get_active_memory()
+    stored = compact()
+    mx.synchronize()
+    assert mx.get_active_memory() - before < 1024**2
+    assert len(stored) == 3
+    for array in stored:
+        assert array.shape == (1, 1, 1024, 8)
+        assert mx.all(array == 1).item()
 
 
 @needs_metal
@@ -215,6 +325,9 @@ def test_prefill_preallocates_the_prompt_and_output_once_it_has_a_cost(
     monkeypatch.setenv("EXO_PREFILL_KV_PREALLOC", "1")
     _seed_a_cost()
     preallocated_keys, offset = _prefill(model, tokenizer, tokens, output_tokens)
+    assert generate_module._chunk_costs.cost == ChunkCost(  # pyright: ignore[reportPrivateUsage]
+        transient_bytes_per_token=32, retained_bytes_per_token=64
+    )
     assert preallocated_keys.shape[2] == rounded_up_to_granularity(target)
     assert offset == fixed_offset
     assert mx.array_equal(
@@ -240,3 +353,47 @@ def test_prefill_falls_back_when_the_preallocation_would_not_fit(
 
     keys, _ = _prefill(model, tokenizer, tokens, 128)
     assert keys.shape[2] < preallocation_target(len(tokens), 128)
+
+
+@needs_metal
+def test_prefill_budgets_the_entire_buffer_on_a_prefix_hit(
+    tokenizer: TokenizerWrapper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(generate_module, "PREFILL_STEP_SIZE", 64)
+    monkeypatch.setenv("EXO_PREFILL_KV_PREALLOC", "1")
+    monkeypatch.setattr(generate_module, "prefill_room", lambda: Memory.from_gb(4))
+    tracker = ChunkCostTracker()
+    tracker.record(
+        [
+            ChunkSample(
+                tokens=64,
+                transient_bytes=Memory.from_gb(0.8).in_bytes,
+                retained_bytes=Memory.from_gb(0.125).in_bytes,
+            )
+        ],
+        64,
+    )
+    monkeypatch.setattr(generate_module, "_chunk_costs", tracker)
+    model = _Toy()
+    cache = model.make_cache()
+    mx.eval(model(mx.ones((1, 1024), dtype=mx.int32), cast(KVCacheType, cache)))
+    prefix_cache = KVPrefixCache(None)
+    prefix_cache.add_kv_cache(mx.ones((1024,), dtype=mx.int32), cast(KVCacheType, cache))
+    restored, remaining, index, _ = prefix_cache.get_kv_cache(
+        cast(Model, cast(object, model)), mx.array([1] * 1024 + [2] * 257)
+    )
+    assert index == 0 and len(remaining) == 257
+    prefill(
+        cast(Model, cast(object, model)),
+        tokenizer,
+        lambda logits: mx.argmax(logits, axis=-1),
+        remaining[:-1],
+        restored,
+        None,
+        None,
+        None,
+        output_tokens=512,
+    )
+    entry = cast(KVCache, restored[0])
+    assert entry.keys is not None
+    assert entry.keys.shape[2] < 2048

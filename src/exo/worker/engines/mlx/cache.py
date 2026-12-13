@@ -443,6 +443,7 @@ def preallocate_kv_cache(
                 continue
             new_step = preallocation_step(target_tokens, offset, step)
             if new_step != step:
+                _cut_entry_to_offset(entry, detach=False)
                 setattr(entry, "step", new_step)  # noqa: B010
                 saved.append((entry, step))
     return saved
@@ -466,32 +467,37 @@ def _capacity(keys: object) -> int:
     return int(keys.shape[-2])
 
 
-def _cut(arrays: object, tokens: int) -> object:
+def _cut(arrays: object, tokens: int, *, detach: bool) -> object:
     if isinstance(arrays, (tuple, list)):
         elements = cast("Sequence[object]", arrays)
-        return tuple(_cut(array, tokens) for array in elements)
+        return tuple(_cut(array, tokens, detach=detach) for array in elements)
     assert isinstance(arrays, mx.array)
-    return mx.contiguous(arrays[..., :tokens, :])
+    cut = arrays[..., :tokens, :]
+    if detach:
+        cut = detached_copy(cut)
+        mx.eval(cut)
+    return cut
 
 
-def _cut_entry_to_offset(entry: object) -> None:
+def _cut_entry_to_offset(entry: object, *, detach: bool) -> None:
     """Cut a KV entry's arrays down to the tokens it holds, in place. An entry kept for
     reuse should hold only its prompt: preallocation leaves room for the output too."""
     offset = getattr(entry, "offset", None)
-    if not isinstance(offset, int) or offset <= 0:
+    if not isinstance(offset, int) or offset < 0:
         return
+    minimum_spare = PREALLOCATION_GRANULARITY if detach else 1
     keys: object = getattr(entry, "keys", None)
-    if keys is not None and _capacity(keys) - offset >= PREALLOCATION_GRANULARITY:
-        setattr(entry, "keys", _cut(keys, offset))  # noqa: B010
+    if keys is not None and _capacity(keys) - offset >= minimum_spare:
+        setattr(entry, "keys", _cut(keys, offset, detach=detach))  # noqa: B010
         values: object = getattr(entry, "values", None)
         if values is not None:
-            setattr(entry, "values", _cut(values, offset))  # noqa: B010
+            setattr(entry, "values", _cut(values, offset, detach=detach))  # noqa: B010
     index_keys: object = getattr(entry, "index_keys", None)
     if (
         isinstance(index_keys, mx.array)
-        and int(index_keys.shape[1]) - offset >= PREALLOCATION_GRANULARITY
+        and int(index_keys.shape[1]) - offset >= minimum_spare
     ):
-        cut = mx.contiguous(index_keys[:, :offset])
+        cut = _cut(index_keys, offset, detach=detach)
         setattr(entry, "index_keys", cut)  # noqa: B010
         if getattr(entry, "pooled_from", None) is index_keys:
             # The pooled blocks are of the same tokens: they still hold for the cut keys
@@ -504,7 +510,7 @@ def _stored_cache(cache: KVCacheType) -> KVCacheType:
     stored = deepcopy(cache)
     for cache_entry in stored:
         for entry in _kv_cache_entries(cache_entry):
-            _cut_entry_to_offset(entry)
+            _cut_entry_to_offset(entry, detach=True)
     return stored
 
 
