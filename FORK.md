@@ -215,6 +215,20 @@ in parentheses where it differs.
   busier node) unchanged. At these sizes it does not change the peaks; it keeps a margin for heavier states (more
   prefix-cache residency, longer prompts). Memory-aware chunk sizing is now an opt-in companion; see
   [configuration](README.md#environment-variables) and the [planner's sizing contract](src/exo/worker/engines/mlx/prefill_chunks.py).
+- **Whole-prompt KV preallocation** (`cache.py` `preallocate_kv_cache`, `kv_preallocation.py`, `generator/generate.py`
+  `prefill`, `test_kv_prealloc.py`; 2026-12-13; after oMLX `scheduler.py:1637-1700, 6020-6120`; not upstream) —
+  mlx-lm's KV caches grow in 256-token steps and copy everything they held on every growth, so a long prefill
+  copies the whole cache once per chunk. With `EXO_PREFILL_KV_PREALLOC=1`, every KV entry's growth step is set
+  before a prefill reads the prompt so the next growth allocates the rest of the prompt, the requested output and
+  256 tokens of slack at once; later chunks write into it with no copy. The step is restored when the prefill ends
+  so decode past the reserved output grows as before. It sizes from the measured chunk cost of memory-aware chunk
+  sizing (the same room: `EXO_MLX_PREFILL_MEMORY_LIMIT_GB`, the working set margin) and keeps today's growth when
+  the cache plus a chunk's transient would not fit. The prefix cache stores only the tokens an entry has, not the
+  output reservation (`_stored_cache`). Off by default. Measured on Qwen4 oQ4e (2026-12-13, two-node cluster, 4K to 128K prompts) against production: logprob probes bit-identical (48/48, KL 0), no OOM, the same evictions;
+  prefill tok/s +0.4 to +1.6 % on the prefills that preallocated (4K, 32K, 5K and cached follow-ups), -0.1 % on
+  one, +2.2 % on the 128K prefill that did not preallocate (noise), decode and the memory phases unchanged within
+  sampler noise. The 128K prefill, where the copies are largest, cannot fit the whole-prompt cache plus a
+  2,048-token transient under the 18 GiB prefill limit and falls back. No real gain, so it stays opt-in.
 - **Forward submitted in parts** (`sharding/submit.py`, `Architecture.submit_forward_in_parts`; 2026-12-06; from
   strata-mlx `engine.py` `SUBMIT_EVERY`, its experiment e57; not upstream) — for Qwen3.6 MoE (`qwen3_5_moe`) and
   Qwen4 MoE (`qwen4_moe`), a `SubmitPartLayer` after every 6th layer of each pipeline stage (never its first
