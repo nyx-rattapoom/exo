@@ -50,6 +50,8 @@ from exo.worker.engines.mlx.cache import (
     has_non_kv_caches,
     is_non_trimmable_cache_entry,
     make_kv_cache,
+    preallocate_kv_cache,
+    restore_kv_cache_steps,
     settle_prefill_snapshots,
     snapshot_ssm_states,
     turn_boundary_checkpoints,
@@ -68,6 +70,11 @@ from exo.worker.engines.mlx.generator.mtp_speculative import (
     mtp_stream_generate as qwen4_exp_mtp_stream_generate,
 )
 from exo.worker.engines.mlx.generator.remote_prefill import remote_prefill
+from exo.worker.engines.mlx.kv_preallocation import (
+    KVPreallocation,
+    preallocation_fits,
+    preallocation_target,
+)
 from exo.worker.engines.mlx.memory_peak import get_peak_memory, reset_peak_memory
 from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
 from exo.worker.engines.mlx.mtp.decode import (
@@ -93,6 +100,7 @@ from exo.worker.engines.mlx.utils_mlx import (
     apply_chat_template,
     fix_unmatched_think_end_tokens,
     mx_barrier,
+    prefill_room,
     propose_prefill_chunk,
     system_prompt_token_count,
 )
@@ -421,6 +429,7 @@ def prefill(
     distributed_prompt_progress_callback: Callable[[], None] | None,
     checkpoints: Sequence[TurnCheckpoint] | None = None,
     mtp_hidden_at: Callable[[int], mx.array | None] | None = None,
+    output_tokens: int = 0,
 ) -> tuple[float, int, list[CacheSnapshot]]:
     """Prefill the KV cache with prompt tokens.
 
@@ -431,6 +440,9 @@ def prefill(
     a chunk ends at each, and its snapshot (and the prompt tail's) is tagged with its
     kind. None leaves the chunks and snapshots as they were. ``mtp_hidden_at(n)`` gives
     the MTP head's input at cache position n - 1 to keep with the snapshot at n.
+    ``output_tokens`` is how many the request asked to generate after the prompt: with
+    EXO_PREFILL_KV_PREALLOC, the cache is sized for the prompt and them before it reads
+    (kv_preallocation), when the memory a prefill has leaves room.
 
     Returns:
         (tokens_per_sec, num_tokens, snapshots)
@@ -507,17 +519,36 @@ def prefill(
     # The batch's next decode step may still be running: let it finish before this prefill's
     # collectives, as for the batch's own prompts (see opt_batch_gen._prompt_after_decode_step)
     mx.synchronize(generation_stream)
+    preallocation = KVPreallocation.from_environment()
+    # Read once: whole-prompt KV preallocation sizes from the same room as the chunk sizer
+    room = prefill_room() if (sizing.enabled or preallocation.enabled) else None
     # Every rank's chunk proposal, gathered: also the barrier that starts the prefill
     chunk = agree_prefill_chunk(
-        propose_prefill_chunk(sizing, _chunk_costs.cost, fixed_chunk, num_tokens),
+        propose_prefill_chunk(sizing, _chunk_costs.cost, fixed_chunk, num_tokens, room),
         fixed_chunk,
         group,
     )
     if sizing.enabled:
         logger.info(f"Starting prefill in chunks of {chunk} tokens")
-        meter = PrefillChunkMeter()
     else:
         logger.info("Starting prefill")
+    if sizing.enabled or preallocation.enabled:
+        meter = PrefillChunkMeter()
+
+    preallocated: list[tuple[object, int]] = []
+    target_tokens = preallocation_target(num_tokens, output_tokens)
+    cost = _chunk_costs.cost
+    if (
+        preallocation.enabled
+        and room is not None
+        and cost is not None
+        and preallocation_fits(room, cost, target_tokens, chunk)
+    ):
+        preallocated = preallocate_kv_cache(cache, target_tokens)
+        logger.info(
+            f"KV cache preallocated for {target_tokens} tokens "
+            f"({len(preallocated)} entries, room {room.in_gb:.2f} GiB)"
+        )
 
     try:
         with memory_limit:
@@ -575,6 +606,8 @@ def prefill(
         set_pipeline_queue_sends(model, queue_sends=False)
         set_pipeline_prefill(model, is_prefill=False)
         raise
+    finally:
+        restore_kv_cache_steps(preallocated)
 
     set_pipeline_queue_sends(model, queue_sends=False)
     set_pipeline_prefill(model, is_prefill=False)
@@ -1012,6 +1045,7 @@ def mlx_generate(
                 )
                 if turn_checkpoints is not None
                 else None,
+                output_tokens=task.max_output_tokens or MAX_TOKENS,
             )
     cache_snapshots: list[CacheSnapshot] | None = ssm_snapshots_list or None
 

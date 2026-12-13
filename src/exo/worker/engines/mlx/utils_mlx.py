@@ -1053,18 +1053,13 @@ class PrefillMemoryLimit:
             self._runner_limit = None
 
 
-def propose_prefill_chunk(
-    sizing: ChunkSizing,
-    cost: ChunkCost | None,
-    fixed: int,
-    prompt_tokens: int,
-) -> int:
-    """This rank's chunk proposal for a prefill of ``prompt_tokens`` (see prefill_chunks):
-    NO_PROPOSAL when sizing is off or nothing is measured yet. The budget is the prefill
+def prefill_room() -> Memory | None:
+    """The memory a prefill chunk can take on this rank (memory_room), from the prefill
     memory target (EXO_MLX_PREFILL_MEMORY_LIMIT_GB; the working set minus
-    MEMORY_LIMIT_MARGIN when that is unset or 0), capped by the current runner limit."""
-    if not sizing.enabled or not mx.metal.is_available():
-        return NO_PROPOSAL
+    MEMORY_LIMIT_MARGIN when that is unset or 0), capped by the current runner limit.
+    None without Metal."""
+    if not mx.metal.is_available():
+        return None
     working_set = Memory.from_bytes(
         int(mx.device_info()["max_recommended_working_set_size"])
     )
@@ -1074,12 +1069,31 @@ def propose_prefill_chunk(
     runner_limit = mx.set_memory_limit(budget.in_bytes)
     mx.set_memory_limit(runner_limit)
     budget = min(budget, Memory.from_bytes(runner_limit))
-    room = memory_room(
+    return memory_room(
         budget,
         active=Memory.from_bytes(mx.get_active_memory()),
         system_available=Memory.from_bytes(psutil.virtual_memory().available),
         mlx_cache=Memory.from_bytes(mx.get_cache_memory()),
     )
+
+
+def propose_prefill_chunk(
+    sizing: ChunkSizing,
+    cost: ChunkCost | None,
+    fixed: int,
+    prompt_tokens: int,
+    room: Memory | None = None,
+) -> int:
+    """This rank's chunk proposal for a prefill of ``prompt_tokens`` (see prefill_chunks):
+    NO_PROPOSAL when sizing is off or nothing is measured yet. ``room`` is prefill_room()
+    when the caller already read it (whole-prompt KV preallocation sizes from the same
+    number); it is read here otherwise."""
+    if not sizing.enabled:
+        return NO_PROPOSAL
+    if room is None:
+        room = prefill_room()
+        if room is None:
+            return NO_PROPOSAL
     proposal = largest_safe_chunk(
         fixed=fixed, prompt_tokens=prompt_tokens, room=room, cost=cost
     )

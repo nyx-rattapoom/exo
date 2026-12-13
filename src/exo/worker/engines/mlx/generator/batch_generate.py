@@ -252,6 +252,7 @@ class ExoBatchGenerator:
                     self.group,
                     on_prefill_progress,
                     distributed_prompt_progress_callback,
+                    output_tokens=task_params.max_output_tokens or MAX_TOKENS,
                 )
 
         prefix_cache_hit: Literal["none", "partial", "exact"] = "none"

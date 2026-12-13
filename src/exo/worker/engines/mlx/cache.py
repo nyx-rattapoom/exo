@@ -1,6 +1,6 @@
 import gc
 import os
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast
@@ -21,6 +21,10 @@ from mlx_lm.tokenizer_utils import TokenizerWrapper
 from exo.shared.types.memory import Memory
 from exo.worker.engines.mlx.cache_copy import copy_rotating_kv_cache, detached_copy
 from exo.worker.engines.mlx.constants import CACHE_GROUP_SIZE, KV_CACHE_BITS
+from exo.worker.engines.mlx.kv_preallocation import (
+    PREALLOCATION_GRANULARITY,
+    preallocation_step,
+)
 from exo.worker.engines.mlx.models.deepseek_v4.cache import copy_deepseek_v4_cache
 from exo.worker.engines.mlx.models.deepseek_v4.model import (
     DeepseekV4Cache,
@@ -402,6 +406,103 @@ def has_non_kv_caches(cache: KVCacheType) -> bool:
     return any(is_non_trimmable_cache_entry(c) for c in cache)
 
 
+def _kv_cache_entries(entry: object) -> Iterator[object]:
+    """Every KV cache entry in ``entry``: a CacheList's inner caches, or itself."""
+    if isinstance(entry, CacheList):
+        inners = cast("Sequence[object]", getattr(entry, "caches", ()))
+        for inner in inners:
+            yield from _kv_cache_entries(inner)
+        return
+    yield entry
+
+
+def preallocate_kv_cache(
+    cache: KVCacheType, target_tokens: int
+) -> list[tuple[object, int]]:
+    """Size every KV cache entry of ``cache`` for ``target_tokens`` before a prefill
+    reads it (kv_preallocation): its next growth then allocates the whole remaining
+    prompt (and requested output) at once instead of 256 tokens and a copy per step.
+
+    Returns the entries changed and their original steps, for
+    restore_kv_cache_steps.
+    """
+    saved: list[tuple[object, int]] = []
+    for cache_entry in cache:
+        for entry in _kv_cache_entries(cache_entry):
+            step = getattr(entry, "step", None)
+            # A rotating cache is bounded by max_size: growing it further is pointless
+            if not isinstance(step, int) or hasattr(entry, "max_size"):
+                continue
+            offset = getattr(entry, "offset", 0)
+            if not isinstance(offset, int):
+                continue
+            new_step = preallocation_step(target_tokens, offset, step)
+            if new_step != step:
+                setattr(entry, "step", new_step)  # noqa: B010
+                saved.append((entry, step))
+    return saved
+
+
+def restore_kv_cache_steps(saved: Sequence[tuple[object, int]]) -> None:
+    """Undo preallocate_kv_cache: back to growing in mlx-lm's steps, so a decode past
+    the preallocated output grows by a step, not by the whole prompt again."""
+    for entry, step in saved:
+        setattr(entry, "step", step)  # noqa: B010
+
+
+def _capacity(keys: object) -> int:
+    """A KV entry's token capacity: the length of its keys' second-to-last axis (a
+    quantized cache's keys are a tuple of arrays, all with that axis)."""
+    if isinstance(keys, (tuple, list)):
+        first = cast("Sequence[object]", keys)[0]
+        assert isinstance(first, mx.array)
+        return int(first.shape[-2])
+    assert isinstance(keys, mx.array)
+    return int(keys.shape[-2])
+
+
+def _cut(arrays: object, tokens: int) -> object:
+    if isinstance(arrays, (tuple, list)):
+        elements = cast("Sequence[object]", arrays)
+        return tuple(_cut(array, tokens) for array in elements)
+    assert isinstance(arrays, mx.array)
+    return mx.contiguous(arrays[..., :tokens, :])
+
+
+def _cut_entry_to_offset(entry: object) -> None:
+    """Cut a KV entry's arrays down to the tokens it holds, in place. An entry kept for
+    reuse should hold only its prompt: preallocation leaves room for the output too."""
+    offset = getattr(entry, "offset", None)
+    if not isinstance(offset, int) or offset <= 0:
+        return
+    keys: object = getattr(entry, "keys", None)
+    if keys is not None and _capacity(keys) - offset >= PREALLOCATION_GRANULARITY:
+        setattr(entry, "keys", _cut(keys, offset))  # noqa: B010
+        values: object = getattr(entry, "values", None)
+        if values is not None:
+            setattr(entry, "values", _cut(values, offset))  # noqa: B010
+    index_keys: object = getattr(entry, "index_keys", None)
+    if (
+        isinstance(index_keys, mx.array)
+        and int(index_keys.shape[1]) - offset >= PREALLOCATION_GRANULARITY
+    ):
+        cut = mx.contiguous(index_keys[:, :offset])
+        setattr(entry, "index_keys", cut)  # noqa: B010
+        if getattr(entry, "pooled_from", None) is index_keys:
+            # The pooled blocks are of the same tokens: they still hold for the cut keys
+            setattr(entry, "pooled_from", cut)  # noqa: B010
+
+
+def _stored_cache(cache: KVCacheType) -> KVCacheType:
+    """A copy of ``cache`` for the prefix cache to keep: deep-copied (mlx arrays share
+    their buffer until written) and cut to the tokens each KV entry holds."""
+    stored = deepcopy(cache)
+    for cache_entry in stored:
+        for entry in _kv_cache_entries(cache_entry):
+            _cut_entry_to_offset(entry)
+    return stored
+
+
 class KVPrefixCache:
     def __init__(self, group: mx.distributed.Group | None):
         self.prompts: list[mx.array] = []  # mx array of tokens (ints)
@@ -438,10 +539,11 @@ class KVPrefixCache:
         """Add a new cache entry. Evicts LRU entries if memory is high or the cache is full."""
         if ssm_snapshots:
             ssm_snapshots = _stored(retain_snapshots(ssm_snapshots)) or None
-        entry_bytes = _entry_nbytes(cache, ssm_snapshots)
+        stored = _stored_cache(cache)
+        entry_bytes = _entry_nbytes(stored, ssm_snapshots)
         self._evict_if_needed(entry_bytes)
         self.prompts.append(prompt_tokens)
-        self.caches.append(deepcopy(cache))
+        self.caches.append(stored)
         self._snapshots.append(ssm_snapshots)
         self._media_regions.append(media_regions or [])
         self.prefill_tps.append(prefill_tps)
@@ -484,14 +586,16 @@ class KVPrefixCache:
         merged = _stored(retain_snapshots(merged))
 
         self.prompts[index] = prompt_tokens
-        self.caches[index] = deepcopy(cache)
+        self.caches[index] = _stored_cache(cache)
         self._snapshots[index] = merged or None
         self._media_regions[index] = media_regions or []
         self.prefill_tps[index] = prefill_tps
         self._replies[index] = None
         self._access_counter += 1
         self._last_used[index] = self._access_counter
-        self._entry_bytes[index] = _entry_nbytes(cache, self._snapshots[index])
+        self._entry_bytes[index] = _entry_nbytes(
+            self.caches[index], self._snapshots[index]
+        )
         logger.info(f"KV cache updated (index {index}): {len(prompt_tokens)} tokens")
         # An update can grow an entry past the limits too.
         self._evict_if_needed(incoming_entries=0)
