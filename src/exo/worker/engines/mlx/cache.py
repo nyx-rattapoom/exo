@@ -430,8 +430,13 @@ def preallocate_kv_cache(
     for cache_entry in cache:
         for entry in _kv_cache_entries(cache_entry):
             step = getattr(entry, "step", None)
-            # A rotating cache is bounded by max_size: growing it further is pointless
-            if not isinstance(step, int) or hasattr(entry, "max_size"):
+            # A rotating or chunked cache is bounded by max_size / chunk_size: growing it
+            # further is pointless
+            if (
+                not isinstance(step, int)
+                or hasattr(entry, "max_size")
+                or hasattr(entry, "chunk_size")
+            ):
                 continue
             offset = getattr(entry, "offset", 0)
             if not isinstance(offset, int):

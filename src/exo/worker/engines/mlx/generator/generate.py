@@ -536,13 +536,16 @@ def prefill(
         meter = PrefillChunkMeter()
 
     preallocated: list[tuple[object, int]] = []
-    target_tokens = preallocation_target(num_tokens, output_tokens)
+    # What this prefill adds: the uncached prompt and the requested output. The target
+    # includes the tokens a prefix cache already holds.
+    added_tokens = preallocation_target(num_tokens, output_tokens)
+    target_tokens = cache_length(cache) + added_tokens
     cost = _chunk_costs.cost
     if (
         preallocation.enabled
         and room is not None
         and cost is not None
-        and preallocation_fits(room, cost, target_tokens, chunk)
+        and preallocation_fits(room, cost, added_tokens, chunk)
     ):
         preallocated = preallocate_kv_cache(cache, target_tokens)
         logger.info(
