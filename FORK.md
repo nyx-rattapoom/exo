@@ -130,7 +130,8 @@ in parentheses where it differs.
   tokens and entries, so every rank evicts the same entry. A no-op under our default memory threshold.
 - **exo#2434 cherry-picked: prefix-cache memory bounds** (`engines/mlx/cache.py`, `utils_mlx.py`, `dce08202`,
   2026-10-24; not in upstream as of `a60b9569`) — `mx.set_cache_limit(1GB)` at model load, eviction threshold
-  `min(0.94, 1 - 4GB/total)` (0.70 → 0.833 on 24 GB), evict after updates too. Measured: +2.5 GiB free per node at the
+  `min(0.94, 1 - 4GB/total)` (0.70 → 0.833 on 24 GB), enforce limits on updates too (see
+  `KVPrefixCache.update_kv_cache` in `engines/mlx/cache.py`). Measured: +2.5 GiB free per node at the
   128k peak and during agent work; cache reuse and 128k speed identical; 32k decode −1.5 % mean over 4 pairs (noise ±2.5 %).
   🔴 **Depends on the recency fix above.** Without it, #2434 removes the memory-pressure evictions that hid the LRU bug,
   and interleaved sessions re-prefill 2.4× the tokens. Never keep one without the other.
@@ -217,14 +218,10 @@ in parentheses where it differs.
   [configuration](README.md#environment-variables) and the [planner's sizing contract](src/exo/worker/engines/mlx/prefill_chunks.py).
 - **Whole-prompt KV preallocation** (`cache.py` `preallocate_kv_cache`, `kv_preallocation.py`, `generator/generate.py`
   `prefill`, `test_kv_prealloc.py`; 2026-12-13; after oMLX `scheduler.py:1637-1700, 6020-6120`; not upstream) —
-  mlx-lm's KV caches grow in 256-token steps and copy everything they held on every growth, so a long prefill
-  copies the whole cache once per chunk. With `EXO_PREFILL_KV_PREALLOC=1`, every KV entry's growth step is set
-  before a prefill reads the prompt so the next growth allocates the rest of the prompt and
-  256 tokens of slack at once; later chunks write into it with no copy. The step is restored when the prefill ends
-  so decode beyond the reservation grows as before. It sizes from the measured chunk cost of memory-aware chunk
-  sizing (the same room: `EXO_MLX_PREFILL_MEMORY_LIMIT_GB`, the working set margin) and keeps today's growth when
-  the cache plus a chunk's transient or a detached prefix copy would not fit. The prefix cache evicts before
-  copying and stores only the tokens an entry has, without reservation slack (`_stored_cache`). Off by default.
+  avoids repeated KV growth copies during prefill. See [configuration](README.md#environment-variables),
+  the [planner's sizing contract](src/exo/worker/engines/mlx/kv_preallocation.py), and
+  [`preallocate_kv_cache` / `_stored_cache`](src/exo/worker/engines/mlx/cache.py) for cache eligibility,
+  growth-step restoration, and prefix storage.
   The initial prompt-and-output reservation was measured on Qwen4 oQ4e (2026-12-13, two-node cluster, 4K to 128K prompts) against production: logprob probes bit-identical (48/48, KL 0), no OOM, the same evictions;
   prefill tok/s +0.4 to +1.6 % on the prefills that preallocated (4K, 32K, 5K and cached follow-ups), -0.1 % on
   one, +2.2 % on the 128K prefill that did not preallocate (noise), decode and the memory phases unchanged within

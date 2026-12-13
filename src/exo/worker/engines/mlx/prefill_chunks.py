@@ -5,12 +5,13 @@ on a pipeline (2,048 on two nodes). Each chunk is one round of work per rank, so
 chunk means fewer rounds (fewer per-chunk syncs, sends and graph builds) at the cost of a
 bigger transient: the activations a chunk allocates and frees, which grow with its width.
 
-With sizing on, each rank measures what its prefills cost: the peak memory of a full-size
-chunk above what MLX held when the chunk started, per token, and the memory the whole
-prefill kept, per token and, before the next prefill, proposes the largest chunk whose
-transient fits the memory it has left after that prompt's cache. The ranks take the
-smallest proposal, so all of them read the prompt in the same chunks. A rank with nothing
-measured yet, or sizing off, proposes nothing, and then every rank keeps the fixed size.
+With sizing or KV preallocation on, each rank measures non-preallocated prefills: the
+peak memory of a full-size chunk above what MLX held when the chunk started, per token,
+and the memory the whole prefill kept, per token. With sizing on, before the next prefill
+it proposes the largest chunk whose transient fits the memory it has left after that
+prompt's cache. The ranks take the smallest proposal, so all of them read the prompt in
+the same chunks. A rank with nothing measured yet, or sizing off, proposes nothing, and
+then every rank keeps the fixed size.
 
 A chunk never goes below the fixed size. Growth is capped at MAX_CHUNK_TOKENS and
 1/MIN_CHUNKS_PER_PROMPT of the prompt: on a pipeline, the first rank idles for one chunk
@@ -136,8 +137,7 @@ def agreed_chunk(proposals: Sequence[int], fixed: int) -> int:
 
 @final
 class ChunkCostTracker:
-    """The chunk cost a rank measured in its latest prefill with a full-size chunk. Each
-    such prefill replaces it, so one noisy prefill only shapes the next one."""
+    """The chunk cost from the latest recorded prefill with a full-size chunk."""
 
     def __init__(self) -> None:
         self._cost: ChunkCost | None = None

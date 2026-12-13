@@ -1,14 +1,15 @@
 """Whole-prompt KV preallocation (configuration: README.md#environment-variables).
 
-mlx-lm's KV caches grow in steps of 256 tokens (their ``step``): when a chunk does not
-fit, the cache allocates another step and copies everything it already held into the new
-arrays. Over a long prefill that copies the whole cache once per chunk, so a 128K prompt
-copies millions of token rows, and the copies cost both time and transient memory.
+mlx-lm's unbounded KV caches grow in multiples of 256 tokens (their ``step``): when a
+chunk does not fit, the cache allocates enough steps and copies everything it already
+held into the new arrays. Over a long prefill that copies the whole cache once per chunk,
+so a 128K prompt copies millions of token rows, costing time and transient memory.
 
-Sizing the cache for the whole prompt once, before prefill
-starts, makes the first chunk allocate every token's cache and every later chunk write
-into it: no growth, no copy. A cache that would not fit the room a prefill has falls back
-to today's growth.
+Sizing eligible caches for the whole prompt once, before prefill starts, makes the first
+chunk allocate the remaining prompt and PREALLOCATION_SLACK_TOKENS, rounded up to the
+growth granularity. Later chunks write into it without growth copies. The original
+growth steps are restored after prefill. A cache that would not fit the room a prefill
+has falls back to today's growth.
 
 The safety estimate reuses what memory-aware chunk sizing measured (prefill_chunks): the
 cache a token retains and the transient a prefill chunk allocates, both in bytes per

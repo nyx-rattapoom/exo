@@ -543,6 +543,8 @@ def prefill(
             f"({len(preallocated)} entries, room {room.in_gb:.2f} GiB)"
         )
 
+    # Whole-prompt reservation distorts per-chunk growth and peak measurements;
+    # retain the cost learned from ordinary growth when preallocation succeeds.
     if (sizing.enabled or preallocation.enabled) and not preallocated:
         meter = PrefillChunkMeter()
 

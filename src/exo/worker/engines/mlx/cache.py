@@ -419,9 +419,10 @@ def _kv_cache_entries(entry: object) -> Iterator[object]:
 def preallocate_kv_cache(
     cache: KVCacheType, target_tokens: int
 ) -> list[tuple[object, int]]:
-    """Size every KV cache entry of ``cache`` for ``target_tokens`` before a prefill
-    reads it (kv_preallocation): its next growth then allocates the whole remaining
-    prompt at once instead of 256 tokens and a copy per step.
+    """Plan growth for unbounded KV entries with an integer step (kv_preallocation).
+
+    Cut existing spare capacity to the offset first so growth happens on the next
+    chunk, rather than appending the planned step at a later, larger offset.
 
     Returns the entries changed and their original steps, for
     restore_kv_cache_steps.
@@ -480,8 +481,12 @@ def _cut(arrays: object, tokens: int, *, detach: bool) -> object:
 
 
 def _cut_entry_to_offset(entry: object, *, detach: bool) -> None:
-    """Cut a KV entry's arrays down to the tokens it holds, in place. An entry kept for
-    reuse should hold only its prompt, without preallocation slack."""
+    """Cut spare capacity to the offset, detaching buffers for prefix storage.
+
+    Storage compaction leaves less than PREALLOCATION_GRANULARITY spare tokens alone
+    to avoid copying ordinary growth slack; preallocation planning cuts any spare
+    capacity so the next chunk grows immediately.
+    """
     offset = getattr(entry, "offset", None)
     if not isinstance(offset, int) or offset < 0:
         return
@@ -505,8 +510,11 @@ def _cut_entry_to_offset(entry: object, *, detach: bool) -> None:
 
 
 def _stored_cache(cache: KVCacheType) -> KVCacheType:
-    """A copy of ``cache`` for the prefix cache to keep: deep-copied (mlx arrays share
-    their buffer until written) and cut to the tokens each KV entry holds."""
+    """Deep-copy metadata, then compact reservation slack via _cut_entry_to_offset.
+
+    MLX deepcopy shares array buffers; compaction must detach retained slices so
+    storing a prefix actually releases its reservation once the active cache is gone.
+    """
     stored = deepcopy(cache)
     for cache_entry in stored:
         for entry in _kv_cache_entries(cache_entry):
