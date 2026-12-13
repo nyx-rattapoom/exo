@@ -41,9 +41,9 @@ def test_preallocation_reads_the_environment(monkeypatch: pytest.MonkeyPatch) ->
     assert KVPreallocation.from_environment() == KVPreallocation(enabled=True)
 
 
-def test_the_target_is_the_prompt_the_output_and_the_slack() -> None:
-    assert preallocation_target(4096, 1024) == 4096 + 1024 + PREALLOCATION_SLACK_TOKENS
-    assert preallocation_target(4096, 0) > 4096
+def test_the_target_is_the_prompt_and_the_slack() -> None:
+    assert preallocation_target(4096) == 4352
+    assert PREALLOCATION_SLACK_TOKENS == 256
 
 
 @pytest.mark.parametrize(
@@ -78,10 +78,20 @@ def test_preallocation_fits_the_room_with_the_transient() -> None:
     )
 
 
-def test_a_long_output_that_does_not_fit_is_refused() -> None:
+def test_a_long_prompt_that_does_not_fit_is_refused() -> None:
     # 4 GiB of room, 16 KiB/token of cache and a 2,048-token transient (2.5 GiB): 96K
     # tokens of cache just fit, 128K does not
     room = Memory.from_gb(4)
     assert preallocation_fits(room, COST, 4096, 2048)
     assert preallocation_fits(room, COST, 96 * 1024, 2048)
     assert not preallocation_fits(room, COST, 128 * 1024, 2048)
+
+
+def test_admission_reserves_room_for_the_detached_prefix_copy() -> None:
+    cost = ChunkCost(
+        retained_bytes_per_token=3 * 1024**3 / 4096,
+        transient_bytes_per_token=1024**3 / (1024 * 1.25),
+    )
+    assert not preallocation_fits(Memory.from_gb(4), cost, 4096, 1024)
+    assert not preallocation_fits(Memory.from_bytes(6 * 1024**3 - 1), cost, 4096, 1024)
+    assert preallocation_fits(Memory.from_gb(6), cost, 4096, 1024)

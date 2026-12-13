@@ -237,6 +237,7 @@ class _Toy(nn.Module):
         self.embed = nn.Embedding(len(VOCAB), 8)
         self.out = nn.Linear(8, len(VOCAB))
         self.layers = [nn.Identity()]
+        self.capacities: list[int] = []
 
     def make_cache(self) -> list[KVCache]:
         return [KVCache()]
@@ -252,6 +253,8 @@ class _Toy(nn.Module):
         assert isinstance(attention, KVCache)
         hidden = self.embed(inputs)
         attention.update_and_fetch(hidden[:, None], hidden[:, None])
+        assert attention.keys is not None
+        self.capacities.append(attention.keys.shape[2])
         return self.out(hidden)
 
 
@@ -270,7 +273,6 @@ def _prefill(
     model: _Toy,
     tokenizer: TokenizerWrapper,
     tokens: mx.array,
-    output_tokens: int,
 ) -> tuple[mx.array, int]:
     cache = model.make_cache()
     prefill(
@@ -282,7 +284,6 @@ def _prefill(
         None,
         None,
         None,
-        output_tokens=output_tokens,
     )
     keys = cache[0].keys
     assert keys is not None
@@ -301,7 +302,7 @@ def _seed_a_cost() -> None:
 
 
 @needs_metal
-def test_prefill_preallocates_the_prompt_and_output_once_it_has_a_cost(
+def test_prefill_preallocates_the_prompt_once_it_has_a_cost(
     tokenizer: TokenizerWrapper, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(generate_module, "PREFILL_STEP_SIZE", 64)
@@ -313,18 +314,19 @@ def test_prefill_preallocates_the_prompt_and_output_once_it_has_a_cost(
     model = _Toy()
     mx.eval(model.parameters())
     tokens = mx.array([(i * 7) % (len(VOCAB) - 1) + 1 for i in range(512)])
-    output_tokens = 128
-    target = preallocation_target(len(tokens), output_tokens)
+    target = preallocation_target(len(tokens))
 
     # Off by default
     monkeypatch.delenv("EXO_PREFILL_KV_PREALLOC", raising=False)
     _seed_a_cost()
-    fixed_keys, fixed_offset = _prefill(model, tokenizer, tokens, output_tokens)
-    assert fixed_keys.shape[2] < target
+    fixed_keys, fixed_offset = _prefill(model, tokenizer, tokens)
+    assert model.capacities[0] == 256
 
     monkeypatch.setenv("EXO_PREFILL_KV_PREALLOC", "1")
     _seed_a_cost()
-    preallocated_keys, offset = _prefill(model, tokenizer, tokens, output_tokens)
+    model.capacities.clear()
+    preallocated_keys, offset = _prefill(model, tokenizer, tokens)
+    assert model.capacities[0] == 768
     assert generate_module._chunk_costs.cost == ChunkCost(  # pyright: ignore[reportPrivateUsage]
         transient_bytes_per_token=32, retained_bytes_per_token=64
     )
@@ -351,8 +353,8 @@ def test_prefill_falls_back_when_the_preallocation_would_not_fit(
     mx.eval(model.parameters())
     tokens = mx.array([(i * 7) % (len(VOCAB) - 1) + 1 for i in range(512)])
 
-    keys, _ = _prefill(model, tokenizer, tokens, 128)
-    assert keys.shape[2] < preallocation_target(len(tokens), 128)
+    _prefill(model, tokenizer, tokens)
+    assert model.capacities[0] == 256
 
 
 @needs_metal
@@ -383,6 +385,7 @@ def test_prefill_budgets_the_entire_buffer_on_a_prefix_hit(
         cast(Model, cast(object, model)), mx.array([1] * 1024 + [2] * 257)
     )
     assert index == 0 and len(remaining) == 257
+    model.capacities.clear()
     prefill(
         cast(Model, cast(object, model)),
         tokenizer,
@@ -392,8 +395,7 @@ def test_prefill_budgets_the_entire_buffer_on_a_prefix_hit(
         None,
         None,
         None,
-        output_tokens=512,
     )
     entry = cast(KVCache, restored[0])
     assert entry.keys is not None
-    assert entry.keys.shape[2] < 2048
+    assert model.capacities[0] == 1280

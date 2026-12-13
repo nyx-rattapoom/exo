@@ -429,7 +429,6 @@ def prefill(
     distributed_prompt_progress_callback: Callable[[], None] | None,
     checkpoints: Sequence[TurnCheckpoint] | None = None,
     mtp_hidden_at: Callable[[int], mx.array | None] | None = None,
-    output_tokens: int = 0,
 ) -> tuple[float, int, list[CacheSnapshot]]:
     """Prefill the KV cache with prompt tokens.
 
@@ -440,9 +439,6 @@ def prefill(
     a chunk ends at each, and its snapshot (and the prompt tail's) is tagged with its
     kind. None leaves the chunks and snapshots as they were. ``mtp_hidden_at(n)`` gives
     the MTP head's input at cache position n - 1 to keep with the snapshot at n.
-    ``output_tokens`` is how many the request asked to generate after the prompt: with
-    EXO_PREFILL_KV_PREALLOC, the cache is sized for the prompt and them before it reads
-    (kv_preallocation), when the memory a prefill has leaves room.
 
     Returns:
         (tokens_per_sec, num_tokens, snapshots)
@@ -533,10 +529,7 @@ def prefill(
     else:
         logger.info("Starting prefill")
     preallocated: list[tuple[object, int]] = []
-    # What this prefill adds: the uncached prompt and the requested output. The target
-    # includes the tokens a prefix cache already holds.
-    added_tokens = preallocation_target(num_tokens, output_tokens)
-    target_tokens = cache_length(cache) + added_tokens
+    target_tokens = cache_length(cache) + preallocation_target(num_tokens)
     cost = _chunk_costs.cost
     if (
         preallocation.enabled
@@ -1048,7 +1041,6 @@ def mlx_generate(
                 )
                 if turn_checkpoints is not None
                 else None,
-                output_tokens=task.max_output_tokens or MAX_TOKENS,
             )
     cache_snapshots: list[CacheSnapshot] | None = ssm_snapshots_list or None
 

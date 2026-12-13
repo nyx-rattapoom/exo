@@ -421,7 +421,7 @@ def preallocate_kv_cache(
 ) -> list[tuple[object, int]]:
     """Size every KV cache entry of ``cache`` for ``target_tokens`` before a prefill
     reads it (kv_preallocation): its next growth then allocates the whole remaining
-    prompt (and requested output) at once instead of 256 tokens and a copy per step.
+    prompt at once instead of 256 tokens and a copy per step.
 
     Returns the entries changed and their original steps, for
     restore_kv_cache_steps.
@@ -451,7 +451,7 @@ def preallocate_kv_cache(
 
 def restore_kv_cache_steps(saved: Sequence[tuple[object, int]]) -> None:
     """Undo preallocate_kv_cache: back to growing in mlx-lm's steps, so a decode past
-    the preallocated output grows by a step, not by the whole prompt again."""
+    the preallocated prompt grows by a step, not by the whole prompt again."""
     for entry, step in saved:
         setattr(entry, "step", step)  # noqa: B010
 
@@ -481,7 +481,7 @@ def _cut(arrays: object, tokens: int, *, detach: bool) -> object:
 
 def _cut_entry_to_offset(entry: object, *, detach: bool) -> None:
     """Cut a KV entry's arrays down to the tokens it holds, in place. An entry kept for
-    reuse should hold only its prompt: preallocation leaves room for the output too."""
+    reuse should hold only its prompt, without preallocation slack."""
     offset = getattr(entry, "offset", None)
     if not isinstance(offset, int) or offset < 0:
         return
@@ -550,9 +550,9 @@ class KVPrefixCache:
         """Add a new cache entry. Evicts LRU entries if memory is high or the cache is full."""
         if ssm_snapshots:
             ssm_snapshots = _stored(retain_snapshots(ssm_snapshots)) or None
+        self._evict_if_needed(_entry_nbytes(cache, ssm_snapshots))
         stored = _stored_cache(cache)
         entry_bytes = _entry_nbytes(stored, ssm_snapshots)
-        self._evict_if_needed(entry_bytes)
         self.prompts.append(prompt_tokens)
         self.caches.append(stored)
         self._snapshots.append(ssm_snapshots)
@@ -596,20 +596,23 @@ class KVPrefixCache:
             merged.extend(snapshots)
         merged = _stored(retain_snapshots(merged))
 
+        self._access_counter += 1
+        self._last_used[index] = self._access_counter
+        self._evict_if_needed(
+            _entry_nbytes(cache, merged) - self._entry_bytes[index],
+            incoming_entries=0,
+        )
+        index = self._last_used.index(self._access_counter)
         self.prompts[index] = prompt_tokens
         self.caches[index] = _stored_cache(cache)
         self._snapshots[index] = merged or None
         self._media_regions[index] = media_regions or []
         self.prefill_tps[index] = prefill_tps
         self._replies[index] = None
-        self._access_counter += 1
-        self._last_used[index] = self._access_counter
         self._entry_bytes[index] = _entry_nbytes(
             self.caches[index], self._snapshots[index]
         )
         logger.info(f"KV cache updated (index {index}): {len(prompt_tokens)} tokens")
-        # An update can grow an entry past the limits too.
-        self._evict_if_needed(incoming_entries=0)
 
     def is_root_restore(self, entry_index: int | None, restore_pos: int) -> bool:
         """Whether a restore of entry ``entry_index`` to ``restore_pos`` came from its

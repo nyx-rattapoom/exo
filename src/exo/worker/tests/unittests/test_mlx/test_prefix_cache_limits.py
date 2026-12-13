@@ -115,6 +115,38 @@ def test_an_update_of_a_full_cache_evicts_nothing(
     assert first_tokens(prefix_cache) == [0, 10]
 
 
+@pytest.mark.parametrize("updated_index", [None, 0, 1])
+def test_eviction_precedes_copying_the_incoming_cache(
+    monkeypatch: pytest.MonkeyPatch, updated_index: int | None
+) -> None:
+    monkeypatch.setattr(cache_module, "_MAX_BYTES", 250)
+    prefix_cache = KVPrefixCache(None)
+    add(prefix_cache, 0, nbytes=100)
+    add(prefix_cache, 10, nbytes=100)
+    expected_before = [] if updated_index is None else [updated_index * 10]
+    observed: list[list[int]] = []
+
+    class IncomingCache(FakeCache):
+        def __deepcopy__(self, memo: dict[int, object]) -> FakeCache:
+            observed.append(first_tokens(prefix_cache))
+            return FakeCache(self.nbytes)
+
+    incoming = cast(KVCacheType, [IncomingCache(200)])
+    if updated_index is None:
+        prefix_cache.add_kv_cache(mx.array([20, 21, 22]), incoming)
+        assert first_tokens(prefix_cache) == [20]
+    else:
+        prefix_cache.update_kv_cache(
+            updated_index,
+            prefix_cache.prompts[updated_index],
+            incoming,
+            None,
+            restore_pos=3,
+        )
+        assert first_tokens(prefix_cache) == [updated_index * 10]
+    assert observed == [expected_before]
+
+
 @pytest.mark.parametrize(
     ("total_gb", "threshold"), [(16, 0.75), (64, 0.9375), (512, 0.94)]
 )

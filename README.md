@@ -370,7 +370,7 @@ exo supports several environment variables for configuration:
 | `EXO_ZENOH_NAMESPACE` | Custom namespace for cluster isolation (same as `--namespace`) | exo version |
 | `EXO_FAST_SYNCH` | Control MLX_METAL_FAST_SYNCH behavior (for JACCL backend) | Auto |
 | `EXO_PREFILL_ADAPTIVE_CHUNKS` | Set to `1` to enable [memory-aware prefill chunks](src/exo/worker/engines/mlx/prefill_chunks.py). Enable on every rank; requires Metal. | Disabled |
-| `EXO_PREFILL_KV_PREALLOC` | Set to `1` to enable [whole-prompt KV preallocation](src/exo/worker/engines/mlx/kv_preallocation.py): sizes the KV cache for the prompt and requested output before prefill instead of growing it by 256 and copying. Needs a measured chunk cost (run once with `EXO_PREFILL_ADAPTIVE_CHUNKS=1` or after a first request); falls back to the normal growth when it would not fit. Enable on every rank; requires Metal. | Disabled |
+| `EXO_PREFILL_KV_PREALLOC` | Set to `1` to enable [whole-prompt KV preallocation](src/exo/worker/engines/mlx/kv_preallocation.py): sizes the KV cache for the prompt plus prefill slack instead of growing it by 256 and copying. Needs a measured chunk cost (run once with `EXO_PREFILL_ADAPTIVE_CHUNKS=1` or after a first request); falls back to normal growth when prefill or storing a detached prefix copy would not fit. Enable on every rank; requires Metal. | Disabled |
 | `EXO_TRACING_ENABLED` | Enable distributed tracing for performance analysis | `false` |
 
 **Example usage:**

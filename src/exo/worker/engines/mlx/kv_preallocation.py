@@ -5,7 +5,7 @@ fit, the cache allocates another step and copies everything it already held into
 arrays. Over a long prefill that copies the whole cache once per chunk, so a 128K prompt
 copies millions of token rows, and the copies cost both time and transient memory.
 
-Sizing the cache for the whole prompt (plus the requested output) once, before prefill
+Sizing the cache for the whole prompt once, before prefill
 starts, makes the first chunk allocate every token's cache and every later chunk write
 into it: no growth, no copy. A cache that would not fit the room a prefill has falls back
 to today's growth.
@@ -26,7 +26,7 @@ from exo.worker.engines.mlx.prefill_chunks import TRANSIENT_SAFETY_FACTOR, Chunk
 PREALLOCATE_KV_ENV: Final = "EXO_PREFILL_KV_PREALLOC"
 # mlx-lm grows a KV cache in multiples of this many tokens (KVCache.step and friends)
 PREALLOCATION_GRANULARITY: Final = 256
-# Tokens reserved beyond the prompt and the requested output: the extra token prefill
+# Tokens reserved beyond the prompt: the extra token prefill
 # leaves for stream_generate to read and the two it then trims.
 PREALLOCATION_SLACK_TOKENS: Final = 256
 
@@ -49,9 +49,9 @@ class KVPreallocation:
         )
 
 
-def preallocation_target(prompt_tokens: int, output_tokens: int) -> int:
-    """The cache length to size for: the prompt, the requested output, and the slack."""
-    return prompt_tokens + output_tokens + PREALLOCATION_SLACK_TOKENS
+def preallocation_target(prompt_tokens: int) -> int:
+    """The cache length to size for: the prompt and the slack."""
+    return prompt_tokens + PREALLOCATION_SLACK_TOKENS
 
 
 def rounded_up_to_granularity(tokens: int) -> int:
@@ -73,8 +73,8 @@ def preallocation_fits(
     target_tokens: int,
     chunk: int,
 ) -> bool:
-    """Whether a cache of ``target_tokens`` plus a ``chunk``-token transient fits
-    ``room``, with the same safety factor the chunk sizer applies to the transient."""
+    """Whether ``room`` covers prefill and prefix storage: the cache plus either a
+    chunk's transient or a detached prefix copy, whichever is larger."""
     cache_bytes = cost.retained_bytes_per_token * target_tokens
     transient_bytes = cost.transient_bytes_per_token * chunk * TRANSIENT_SAFETY_FACTOR
-    return room.in_bytes >= cache_bytes + transient_bytes
+    return room.in_bytes >= cache_bytes + max(cache_bytes, transient_bytes)
