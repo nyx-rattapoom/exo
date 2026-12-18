@@ -79,9 +79,10 @@ xfail never expects. Only signal processes the harness started: `kill`, `pause` 
 node's own process group, recorded when it was spawned. Never `pkill` by pattern; other
 clusters on the machine run the same command line. And never `killpg` an exo node with
 SIGKILL yourself: its group includes multiprocessing's resource tracker, which unlinks the
-node's named POSIX semaphores (about 40 per node with a runner) once the node is gone.
-Killed along with it, they leak until the machine restarts, and macOS allows 10,000 in all.
-`Cluster.kill` spares it (`test_killing_a_node_leaves_its_semaphores_to_the_resource_tracker`).
+named POSIX semaphores the node's processes made once they are gone. exo makes none
+(`test_a_killed_node_leaves_no_named_semaphores`), but a library it loads could: killed along
+with the tracker, they leak until the machine restarts, and macOS allows 10,000 in all.
+`Cluster.kill` spares it.
 
 ## The `Cluster` API (exo/testkit/cluster.py)
 

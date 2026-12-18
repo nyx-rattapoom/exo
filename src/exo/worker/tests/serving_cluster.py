@@ -495,8 +495,7 @@ async def serving_cluster(
             yield cluster
         finally:
             tg.cancel_scope.cancel()
-    # Each runner channel holds POSIX semaphores until it is collected; the system allows only so
-    # many (10,000 on macOS, shared by every process), so free them now rather than at some later
-    # collection
+    # Each runner channel holds pipes (eight file descriptors) until it is collected, and a
+    # process may open only so many, so free them now rather than at some later collection
     del cluster
     gc.collect()

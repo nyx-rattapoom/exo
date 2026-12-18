@@ -10,6 +10,8 @@ from hypercorn import Config
 from hypercorn.logging import Logger as HypercornLogger
 from loguru import logger
 
+from exo.utils.pipe_synchronize import pipe_context
+
 if TYPE_CHECKING:
     from loguru import Message
 
@@ -89,6 +91,8 @@ def logger_setup(log_file: Path | None, verbosity: int = 0):
     # replace all stdlib loggers with _InterceptHandlers that log to loguru
     logging.basicConfig(handlers=[_InterceptHandler()], level=0)
 
+    # Each queued sink shares a queue, a lock and an event with the runners, which log through
+    # it: built on pipes, not on named semaphores, which a killed node can leak
     if verbosity <= 0:
         logger.add(
             sys.__stderr__,  # type: ignore
@@ -96,6 +100,7 @@ def logger_setup(log_file: Path | None, verbosity: int = 0):
             level=console_log_level(verbosity),
             colorize=True,
             enqueue=True,
+            context=pipe_context,
         )
     else:
         logger.add(
@@ -104,6 +109,7 @@ def logger_setup(log_file: Path | None, verbosity: int = 0):
             level=console_log_level(verbosity),
             colorize=True,
             enqueue=True,
+            context=pipe_context,
         )
     if log_file:
         # A Rust panic goes straight into the file too: it can end the process before a queued
@@ -115,6 +121,7 @@ def logger_setup(log_file: Path | None, verbosity: int = 0):
             level="DEBUG" if verbosity > 0 else "INFO",
             colorize=False,
             enqueue=True,
+            context=pipe_context,
             rotation=_rotate_at_start_and_by_size(_MAX_LOG_BYTES),
             retention=_MAX_LOG_ARCHIVES,
             compression=_zstd_compress,

@@ -699,10 +699,10 @@ class Cluster:
 
     def _kill_group(self, node: Node) -> None:
         """SIGKILL every process of the node's group (the node and its runners), except
-        multiprocessing's resource tracker: it unlinks the node's named semaphores once its
-        clients are gone. Killed with them, it leaks them for good (until the machine
-        restarts), and macOS allows 10,000 in all: a day of kill -9 scenarios on a shared
-        machine used them up."""
+        multiprocessing's resource tracker: it unlinks the named semaphores the node's processes
+        made once its clients are gone. Killed with them, it leaks them for good (until the
+        machine restarts), and macOS allows 10,000 in all: a day of kill -9 scenarios on a
+        shared machine used them up when exo made them (it makes none now; a library could)."""
         if node.process is None:
             return
         for _ in range(2):  # again, for a runner that was being spawned

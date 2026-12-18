@@ -8,7 +8,6 @@ from functools import wraps
 from inspect import iscoroutinefunction
 from math import inf
 from multiprocessing.reduction import ForkingPickler
-from multiprocessing.synchronize import Event
 from queue import Empty, Full
 from types import CoroutineType, TracebackType
 from typing import Any, Callable, NoReturn, Protocol, Self, cast, overload, override
@@ -32,6 +31,12 @@ from anyio.streams.memory import (
 )
 from anyio.streams.memory import (
     MemoryObjectStreamState as AnyioState,
+)
+
+from exo.utils.pipe_synchronize import (
+    PipeEvent,
+    PipeSemaphore,
+    pipe_context,
 )
 
 
@@ -246,8 +251,8 @@ class _ImmediateQueue[T]:
 
     def __init__(self) -> None:
         self._reader, self._writer = mp.Pipe(duplex=False)
-        self._read_lock = mp.Lock()
-        self._write_lock = mp.Lock()
+        self._read_lock = PipeSemaphore(1)
+        self._write_lock = PipeSemaphore(1)
         self._closed = False
 
     def put(self, obj: T, block: bool = True, timeout: float | None = None) -> None:
@@ -299,6 +304,10 @@ class _ImmediateQueue[T]:
 
 
 class MpState[T]:
+    """What the two ends of an Mp channel share. None of it is a POSIX named semaphore, as
+    multiprocessing's Queue, Lock and Event are: those leak when a node's process group is
+    killed with its resource tracker (exo.utils.pipe_synchronize)."""
+
     def __init__(self, max_buffer_size: float, send_immediately: bool = False):
         if max_buffer_size == inf:
             max_buffer_size = 0
@@ -312,8 +321,8 @@ class MpState[T]:
             assert max_buffer_size == 0, "Channels that send immediately are unbounded"
             self.buffer = _ImmediateQueue()
         else:
-            self.buffer = mp.Queue(max_buffer_size)
-        self.closed: Event = mp.Event()
+            self.buffer = pipe_context.Queue(max_buffer_size)
+        self.closed = PipeEvent()
         self._buffer_close_lock = threading.Lock()
         self._buffer_closed = False
 
