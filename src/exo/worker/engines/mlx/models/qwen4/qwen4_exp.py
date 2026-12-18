@@ -587,8 +587,10 @@ def ngram_table_prefixes(model_path: Path) -> list[str]:
 # ahead. It takes in decode, whose step reads 16 ids a token (48 for an MTP verify): on
 # node 1, cold random rows of the packed oQ8e table took 4.0 ms (16) and 12.2 ms (48)
 # read one fault after another, against 0.45 ms and 0.85 ms read ahead first. Rows
-# already in the page cache, as on an immediate repeat, pay the read-ahead for nothing:
-# 0.17 ms and 0.36 ms, against 0.02-0.03 ms without it. Reading a page's byte brings in
+# already in the page cache pay the read-ahead for nothing: 0.17 ms and 0.36 ms, against
+# 0.02-0.03 ms without it. With the default prewarm, a node whose page cache holds the
+# whole table pays that on every decode step, not only on an immediate repeat; that is
+# taken against the 4-11 ms a cold step saves. Reading a page's byte brings in
 # that page only (no read-around for these scattered reads), so the page cache holds
 # what the rows' own reads would have brought in. _READAHEAD_THREADS: the reads in
 # flight.
