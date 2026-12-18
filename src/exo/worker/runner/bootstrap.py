@@ -86,7 +86,7 @@ def exit_with_parent() -> None:
     def watch() -> None:
         parent.join()
         # No one is left to tell or to clean up for: the node's memory and GPU state go with
-        # this process, and its resource tracker releases its semaphores once it is gone
+        # this process, and its pipes with the last process that holds them
         os._exit(1)
 
     threading.Thread(target=watch, name="exit-with-parent", daemon=True).start()

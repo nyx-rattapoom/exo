@@ -164,22 +164,26 @@ def test_every_node_serves_every_token(make_cluster: MakeCluster) -> None:
 # --- the harness itself ----------------------------------------------------------------
 
 
-def test_killing_a_node_leaves_its_semaphores_to_the_resource_tracker(
-    make_cluster: MakeCluster,
-) -> None:
-    """The harness's kill -9 spares multiprocessing's resource tracker, which then unlinks
-    the node's named semaphores. Killed with the node, it would leak them until the
-    machine restarts; macOS allows 10,000, and a shared test machine ran out."""
+def test_a_killed_node_leaves_no_named_semaphores(make_cluster: MakeCluster) -> None:
+    """A node and its runner make no POSIX named semaphores (exo.utils.pipe_synchronize), so
+    multiprocessing's resource tracker, which unlinks those it was told of once their
+    processes are gone, finds none when a node with a runner is killed. A tracker killed with
+    its node left them until the machine restarted: about 40 per node with a runner, of the
+    10,000 macOS allows in all. A shared test machine ran out in a day of kill -9 scenarios,
+    and production after 39 days of relaunches."""
     cluster = make_cluster(2)
     follower = _roles(cluster).followers[0]
     cluster.launch(on=(follower,))
     node = cluster.nodes[follower]
-    cluster.kill(follower)
+    left = cluster.kill_node_only(follower)
+    assert len(left) == 2, f"expected the runner and the resource tracker: {left}"
     cluster.wait_for(
-        lambda: "leaked semaphore objects to clean up" in node.output_path.read_text(),
-        timeout=15,
-        what="the node's resource tracker to unlink its semaphores",
+        lambda: not any(process_is_running(p) for p in left),
+        timeout=_RUNNER_EXIT_BOUND,
+        what="the killed node's runner and resource tracker to exit",
     )
+    # The tracker says so as it exits, for each kind of resource it had to unlink
+    assert "leaked semaphore" not in node.output_path.read_text()
 
 
 @pytest.mark.slow
@@ -630,7 +634,7 @@ def test_a_runner_exits_when_its_node_is_killed(
     and nothing they wait on ends (each holds both ends of its pipes, so they never see an end
     of file). An orphan keeps the model's memory until the machine restarts, hundreds of GB
     with a big model, so a restarted exo can't load it; it also keeps the resource tracker
-    alive, so the node's named semaphores aren't released. Once the runner exits, the tracker
+    alive. Once the runner exits, the tracker
     follows. Measured: both gone within 0.2 s, idle, generating or loading; bound 10 s. Before,
     both were still running 90 s later, in every phase."""
     cluster = make_cluster(2)
