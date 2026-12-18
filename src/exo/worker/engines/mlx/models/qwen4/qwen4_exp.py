@@ -584,12 +584,15 @@ def ngram_table_prefixes(model_path: Path) -> list[str]:
 # byte of each from many threads, keeps many reads in flight: about 0.2 s. The rows are
 # then read from the map as before, so they are the same bytes (after strata-mlx's
 # PleTable._ahead). _READAHEAD_FROM: the fewest unique row ids in one call that are read
-# ahead. It leaves decode out: a step reads 16 ids a token (48 for an MTP verify), where
-# read-ahead saved 0.3-0.8 ms a step cold and cost 0.25 ms warm. Reading a page's byte
-# brings in that page only (no read-around for these scattered reads), so the page cache
-# holds what the rows' own reads would have brought in. _READAHEAD_THREADS: the reads in
+# ahead. It takes in decode, whose step reads 16 ids a token (48 for an MTP verify): on
+# node 1, cold random rows of the packed oQ8e table took 4.0 ms (16) and 12.2 ms (48)
+# read one fault after another, against 0.45 ms and 0.85 ms read ahead first. Rows
+# already in the page cache, as on an immediate repeat, pay the read-ahead for nothing:
+# 0.17 ms and 0.36 ms, against 0.02-0.03 ms without it. Reading a page's byte brings in
+# that page only (no read-around for these scattered reads), so the page cache holds
+# what the rows' own reads would have brought in. _READAHEAD_THREADS: the reads in
 # flight.
-_READAHEAD_FROM = 256
+_READAHEAD_FROM = 16
 _READAHEAD_THREADS = 32
 _PAGE_BYTES = os.sysconf("SC_PAGE_SIZE")
 
