@@ -1,9 +1,6 @@
 import ctypes
 import multiprocessing as mp
 import time
-from collections.abc import Iterator
-from multiprocessing import synchronize
-from multiprocessing.context import BaseContext
 
 import pytest
 from anyio import WouldBlock
@@ -15,28 +12,6 @@ from exo.utils.pipe_synchronize import (
     PipeSemaphore,
     pipe_context,
 )
-
-
-@pytest.fixture
-def named_semaphores(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[int]]:
-    """Records each POSIX named semaphore made in this process (by its kind): every
-    multiprocessing Lock, Semaphore, Event, Condition and Queue makes them in SemLock."""
-    made: list[int] = []
-    make = synchronize.SemLock.__init__
-
-    def counting(
-        self: synchronize.SemLock,
-        kind: int,
-        value: int,
-        maxvalue: int,
-        *,
-        ctx: BaseContext | None,
-    ) -> None:
-        made.append(kind)
-        make(self, kind, value, maxvalue, ctx=ctx)
-
-    monkeypatch.setattr(synchronize.SemLock, "__init__", counting)
-    yield made
 
 
 def test_the_count_sees_multiprocessings_own_semaphores(named_semaphores: list[int]):

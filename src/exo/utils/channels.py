@@ -34,7 +34,6 @@ from anyio.streams.memory import (
 )
 
 from exo.utils.pipe_synchronize import (
-    PIPE_SEMAPHORE_MAX,
     PipeEvent,
     PipeSemaphore,
     pipe_context,
@@ -578,10 +577,6 @@ class mp_channel[T]:  # noqa: N801
         ):
             raise ValueError(
                 "max_buffer_size must be either an integer or math.inf. 0-sized buffers are not supported by multiprocessing"
-            )
-        if max_buffer_size != inf and max_buffer_size > PIPE_SEMAPHORE_MAX:
-            raise ValueError(
-                f"a bounded mp_channel holds at most {PIPE_SEMAPHORE_MAX} items"
             )
         state = MpState[T](max_buffer_size, send_immediately)
         return MpSender(_state=state), MpReceiver(_state=state)

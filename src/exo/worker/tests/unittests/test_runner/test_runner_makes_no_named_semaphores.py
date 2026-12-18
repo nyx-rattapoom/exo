@@ -7,9 +7,6 @@ about 40 (16 for its log sinks, 23 for a runner's three channels), and after 39 
 relaunches exo could no longer start (ENOSPC in SemLock) until the machines restarted."""
 
 import sys
-from collections.abc import Iterator
-from multiprocessing import synchronize
-from multiprocessing.context import BaseContext
 
 import pytest
 from loguru import logger
@@ -23,28 +20,6 @@ from exo.shared.types.worker.runners import RunnerId
 from exo.utils.channels import channel
 from exo.worker.runner.supervisor import RunnerSupervisor
 from exo.worker.tests.unittests.conftest import get_bound_mlx_ring_instance
-
-
-@pytest.fixture
-def named_semaphores(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[int]]:
-    """Records each named semaphore made in this process: multiprocessing makes every one in
-    SemLock."""
-    made: list[int] = []
-    make = synchronize.SemLock.__init__
-
-    def counting(
-        self: synchronize.SemLock,
-        kind: int,
-        value: int,
-        maxvalue: int,
-        *,
-        ctx: BaseContext | None,
-    ) -> None:
-        made.append(kind)
-        make(self, kind, value, maxvalue, ctx=ctx)
-
-    monkeypatch.setattr(synchronize.SemLock, "__init__", counting)
-    yield made
 
 
 @pytest.mark.anyio
