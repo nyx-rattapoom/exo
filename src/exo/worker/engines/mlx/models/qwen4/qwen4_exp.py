@@ -1230,8 +1230,10 @@ class QSAKVCache(KVCache):
         super().__init__()
         self.index_keys: mx.array | None = None
         # QSAIndexer.pooled_keys: the pooled, normed and rotated keys of complete blocks,
-        # derived from index_keys. ``pooled_from`` is the index_keys array they came from:
-        # if index_keys is replaced from outside (a prefix-cache restore), they are rebuilt.
+        # derived from index_keys, in float32 (what the indexer scores them in). A buffer
+        # grown ``step`` blocks at a time, as the keys are: its first ``pooled_blocks``
+        # blocks are set. ``pooled_from`` is the index_keys array they came from: if
+        # index_keys is replaced from outside (a prefix-cache restore), they are rebuilt.
         self.pooled: mx.array | None = None
         self.pooled_blocks = 0
         self.pooled_from: mx.array | None = None
@@ -1254,6 +1256,27 @@ class QSAKVCache(KVCache):
                 self.pooled_from = new
         self.index_keys[:, previous : previous + length] = keys
         return self.index_keys[:, : previous + length]
+
+    def store_pooled(self, first: int, blocks: mx.array) -> mx.array:
+        """Store ``blocks`` (B, n, D), the pooled keys of blocks ``first .. first + n - 1``,
+        in the pooled buffer as float32 (exact for the indexer's bfloat16 keys), and
+        return the pooled keys of blocks 0 .. first + n - 1. The blocks before ``first``
+        must be set. They are written into the buffer rather than concatenated to its
+        blocks, so a step that completes a block copies that block, not every block."""
+        batch, count, dims = blocks.shape
+        last = first + count
+        pooled = self.pooled
+        if pooled is None or last > pooled.shape[1]:
+            step = self.step
+            new = mx.zeros(
+                (batch, ((step + count - 1) // step) * step, dims), mx.float32
+            )
+            if pooled is not None and first > 0:
+                new = mx.concatenate([pooled[:, :first], new], axis=1)
+            self.pooled = pooled = new
+        pooled[:, first:last] = blocks.astype(mx.float32)
+        self.pooled_blocks = last
+        return pooled[:, :last]
 
     @property
     def nbytes(self) -> int:
@@ -1314,27 +1337,22 @@ class QSAIndexer(nn.Module):
     def pooled_keys(
         self, raw_keys: mx.array, cache: QSAKVCache | None, offset: int
     ) -> mx.array:
-        """The pooled keys of every complete block of ``raw_keys`` (B, n_blocks, D). With
-        a cache, blocks pooled by earlier calls are kept and only new ones pooled: a block
-        depends only on its own keys and index, so this equals pooling them all. Blocks
-        that reach position ``offset`` or later (written by this call) are pooled again."""
+        """The pooled keys of every complete block of ``raw_keys`` (B, n_blocks, D), in
+        float32. With a cache, blocks pooled by earlier calls are kept and only new ones
+        pooled: a block depends only on its own keys and index, so this equals pooling
+        them all. Blocks that reach position ``offset`` or later (written by this call)
+        are pooled again."""
         n_blocks = raw_keys.shape[1] // self.ratio
         if cache is None:
-            return self._pool(raw_keys, 0, n_blocks)
-        if cache.pooled_from is None or cache.pooled_from is not cache.index_keys:
-            cache.pooled, cache.pooled_blocks = None, 0
-        keep = min(cache.pooled_blocks, offset // self.ratio, n_blocks)
-        if cache.pooled is None or keep == 0:
-            pooled = self._pool(raw_keys, 0, n_blocks)
-        elif keep == n_blocks:
-            pooled = cache.pooled[:, :n_blocks]
-        else:
-            pooled = mx.concatenate(
-                [cache.pooled[:, :keep], self._pool(raw_keys, keep, n_blocks)], axis=1
-            )
-        cache.pooled, cache.pooled_blocks = pooled, n_blocks
+            return self._pool(raw_keys, 0, n_blocks).astype(mx.float32)
+        if cache.pooled_from is not cache.index_keys:
+            cache.pooled_blocks = 0
         cache.pooled_from = cache.index_keys
-        return pooled
+        keep = min(cache.pooled_blocks, offset // self.ratio, n_blocks)
+        if cache.pooled is not None and keep == n_blocks:
+            cache.pooled_blocks = n_blocks
+            return cache.pooled[:, :n_blocks]
+        return cache.store_pooled(keep, self._pool(raw_keys, keep, n_blocks))
 
     def _queries_and_keys(
         self, x: mx.array, cache: QSAKVCache | None
@@ -1361,6 +1379,7 @@ class QSAIndexer(nn.Module):
         n_blocks = pooled.shape[1]
         queries = self.q_layernorm(queries).transpose(0, 2, 1, 3)
         queries = self._rope(queries, offset=offset)
+        # pooled_keys gives float32 pooled keys, for which the cast is a no-op
         scores = queries.astype(mx.float32) @ pooled[:, None].astype(
             mx.float32
         ).swapaxes(-1, -2)
@@ -1486,6 +1505,9 @@ class QSAIndexer(nn.Module):
         if kv_len // self.ratio <= self.block_topk:
             return [None] * length
         pooled = self.pooled_keys(raw_keys, cache, offset)
+        # Every row's top blocks at once, as select picks them: a row's scores for the
+        # blocks it cannot see yet (completed by later rows) are -inf
+        top, _, _, _ = self._top_blocks(queries, pooled, offset)
         ratio = mx.arange(self.ratio)
         rows: list[mx.array | None] = []
         for i in range(length):
@@ -1494,12 +1516,10 @@ class QSAIndexer(nn.Module):
             if n_blocks <= self.block_topk:
                 rows.append(None)
                 continue
-            # The row sees all of its complete blocks, so every block in `top` is visible;
-            # its own incomplete block is the keys from n_blocks * ratio up to itself
-            top, _, _, _ = self._top_blocks(
-                queries[:, i : i + 1], pooled[:, :n_blocks], offset + i
-            )
-            picked = (top.reshape(-1)[:, None] * self.ratio + ratio[None]).reshape(-1)
+            # The row sees more blocks than it picks, so every block in its top is
+            # visible; its own incomplete block is the keys from n_blocks * ratio up to
+            # itself
+            picked = (top[0, i][:, None] * self.ratio + ratio[None]).reshape(-1)
             own = mx.arange(n_blocks * self.ratio, row_len)
             rows.append(
                 mx.sort(mx.concatenate([picked.astype(mx.int32), own.astype(mx.int32)]))
