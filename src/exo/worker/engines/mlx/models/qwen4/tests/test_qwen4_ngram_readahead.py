@@ -155,7 +155,7 @@ def test_read_ahead_gives_the_rows_and_outputs_of_the_plain_read(
     are bit for bit those without read-ahead, and the pages read ahead are the table's
     (the card's table's, not the model's own)."""
     model, attach, files = _tables(tmp_path, monkeypatch, layout)
-    monkeypatch.setattr(qwen4_exp, "_READAHEAD_FROM", 1)  # decode's few rows too
+    monkeypatch.setattr(qwen4_exp, "_READAHEAD_FROM", 1)  # the tiny model's rows too
     rng = np.random.default_rng(2)
     tokens = rng.integers(0, 240, size=(1, 32 * 3 + 7 + 6))
     tokens[0, 40] = EOS
@@ -180,23 +180,32 @@ def test_read_ahead_gives_the_rows_and_outputs_of_the_plain_read(
         assert mx.array_equal(with_ahead, without).item()
 
 
-def test_read_ahead_starts_at_256_unique_row_ids(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("decode_ids", [16, 48])
+def test_decode_sized_calls_are_read_ahead_with_the_same_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decode_ids: int
 ) -> None:
-    """A call of fewer than 256 unique row ids (decode's, however many ids repeat) is
-    read without read-ahead; one of 256 or more is read ahead. The rows are the same."""
+    """A decode step's row ids (16 a token, 48 for an MTP verify of three) are read ahead
+    and give the rows of the plain read; a call of fewer than 16 unique row ids, however
+    many ids repeat, is read without read-ahead."""
     model, attach, _ = _tables(tmp_path, monkeypatch, "packed")
     attach()
     ple = model.layers[1].ple
     assert ple is not None and ple.ple_embedding.table is not None
     table = ple.ple_embedding.table
-    ids = np.arange(0, 2 * 256, 2, dtype=np.int64)
+    assert qwen4_exp._READAHEAD_FROM == 16
+    ids = np.arange(0, 2 * decode_ids, 2, dtype=np.int64)
     expected = table(ids)
     reads = _spy_reads(monkeypatch)
-    np.testing.assert_array_equal(table(ids[:255]), expected[:255])
+    np.testing.assert_array_equal(table(ids[:15]), expected[:15])
     np.testing.assert_array_equal(
-        table(np.tile(ids[:100], 3)), np.tile(expected[:100], (3, 1))
+        table(np.tile(ids[:15], 4)), np.tile(expected[:15], (4, 1))
     )
     assert reads == []
     np.testing.assert_array_equal(table(ids), expected)
     assert len(reads) > 0
+
+    monkeypatch.setenv("EXO_NGRAM_READAHEAD", "0")
+    attach()
+    plain = ple.ple_embedding.table
+    assert plain is not None and plain._readahead is None
+    np.testing.assert_array_equal(plain(ids), expected)
