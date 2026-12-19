@@ -3,6 +3,7 @@ Qwen4 MoE and Qwen3.8-Flash-Next (qwen3 family) alike."""
 
 from pathlib import Path
 
+import mlx.core as mx
 import mlx.nn as nn
 
 from exo.download.download_utils import build_ngram_table_path
@@ -31,7 +32,8 @@ def attach_ngram_table(model: nn.Module, model_path: Path, card: ModelCard) -> N
     tracker = model.language_model.mtp
     if tracker is not None:
         roots.append(tracker.head)
-    traced = precompile_hyper_connections(roots)
+    streams_dtype = model.language_model.model.embed_tokens(mx.array([[0]])).dtype
+    traced = precompile_hyper_connections(roots, streams_dtype)
     if traced:
         from exo.worker.runner.bootstrap import logger
 

@@ -88,14 +88,14 @@ def test_longer_calls_and_the_kill_switch_keep_the_plain_ops(
 
     monkeypatch.setattr(qwen4_exp, "HC_COMPILE", False)
     assert not hc_compiles(_streams(module, 1)[0])
-    assert precompile_hyper_connections([module]) == 0
+    assert precompile_hyper_connections([module], mx.float32) == 0
 
 
 def test_a_weight_update_after_tracing_is_seen(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(qwen4_exp, "HC_COMPILE", True)
     module = _module()
     container = nn.Sequential(module, module)
-    assert precompile_hyper_connections([container, module]) == 1
+    assert precompile_hyper_connections([container, module], mx.float32) == 1
 
     module.update(cast(dict[str, object], tree_map(_doubled, module.parameters())))
     hyper, _ = _streams(module, 2)

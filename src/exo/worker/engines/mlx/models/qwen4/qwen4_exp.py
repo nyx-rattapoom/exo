@@ -419,9 +419,10 @@ def add_to_streams_plain(
 _add_to_streams_compiled = mx.compile(add_to_streams_plain)
 
 
-def precompile_hyper_connections(modules: Sequence[nn.Module]) -> int:
-    """Trace the compiled hyper-connection calls of every decode-sized row count now, so
-    that no request (and no MTP DraftGate cost sample) pays the tracing. Returns the number
+def precompile_hyper_connections(modules: Sequence[nn.Module], dtype: mx.Dtype) -> int:
+    """Trace the compiled hyper-connection calls of every decode-sized row count now, in
+    the streams' runtime dtype, so that no request (and no MTP DraftGate cost sample)
+    pays the tracing. Returns the number
     of GatedResidual modules traced: 0 with EXO_QWEN4_HC_COMPILE=0."""
     if not HC_COMPILE:
         return 0
@@ -434,7 +435,6 @@ def precompile_hyper_connections(modules: Sequence[nn.Module]) -> int:
             if not isinstance(module, GatedResidual) or id(module) in traced:
                 continue
             traced.add(id(module))
-            dtype = module.hc_norm.weight.dtype
             width = module.hc_count * module.hidden_size
             outputs: list[mx.array] = []
             for rows in range(1, HC_COMPILE_MAX_ROWS + 1):
