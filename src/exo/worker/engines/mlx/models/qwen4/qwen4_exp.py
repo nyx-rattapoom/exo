@@ -62,6 +62,9 @@ Local changes against the fork's file:
 - oMLX oQh v2 checkpoints (``omlx_oqh.version`` 2): their trellis-coded projections and
   experts run in oMLX's trellis kernels (trellis.py, exo.worker.engines.mlx.trellis);
   Model.sanitize swaps the modules in. Pipeline parallel only.
+- Hyper-connection calls of at most 4 rows (decode, MTP verify and draft) run compiled
+  (mx.compile), traced at load (precompile_hyper_connections); EXO_QWEN4_HC_COMPILE=0
+  runs them as plain ops.
 - Strict typing.
 """
 
@@ -330,6 +333,23 @@ class SigmoidGatedRMSNorm(Qwen3NextRMSNormGated):
 
 # ------------------------------------------------------------------ hyper-connections
 
+# Decode-sized hyper-connection calls (at most HC_COMPILE_MAX_ROWS rows: a decode step, an
+# MTP verify or draft) run as one mx.compile graph each instead of a launch per op, the
+# same bits; longer calls (prefill) keep the plain ops. EXO_QWEN4_HC_COMPILE=0 (or off,
+# false, no) runs the plain ops everywhere.
+HC_COMPILE_MAX_ROWS = 4
+HC_COMPILE = os.environ.get("EXO_QWEN4_HC_COMPILE", "1").strip().lower() not in (
+    "0",
+    "off",
+    "false",
+    "no",
+)
+
+
+def hc_compiles(hyper: mx.array) -> bool:
+    """Whether the hyper-connection calls on the streams ``hyper`` run compiled."""
+    return HC_COMPILE and math.prod(hyper.shape[:-1]) <= HC_COMPILE_MAX_ROWS
+
 
 class GatedResidual(nn.Module):
     """Mixes the ``hc_count`` residual streams into one block input and, with
@@ -349,8 +369,25 @@ class GatedResidual(nn.Module):
             nn.Linear(hc_dims, self.hc_count, bias=False) if use_combine else None
         )
 
+        # Traced on the first decode-sized call of each row count (precompile_hyper_connections
+        # does it at load). The module's arrays are inputs, not constants of the trace, so a
+        # later weight update (sharding, a reload) is seen.
+        self._compiled_mix = mx.compile(self._mix_outputs, inputs=self)
+
     def mix(self, hyper: mx.array) -> tuple[mx.array, mx.array | None]:
         """(block input, injection weights or None) for the streams ``hyper``."""
+        if not hc_compiles(hyper):
+            return self.mix_plain(hyper)
+        outputs = self._compiled_mix(hyper)
+        return outputs[0], (outputs[1] if len(outputs) > 1 else None)
+
+    def _mix_outputs(self, hyper: mx.array) -> tuple[mx.array, ...]:
+        # A compiled function returns arrays only: the injection weights are left out, not None
+        mixed, inject = self.mix_plain(hyper)
+        return (mixed,) if inject is None else (mixed, inject)
+
+    def mix_plain(self, hyper: mx.array) -> tuple[mx.array, mx.array | None]:
+        """``mix`` as separate ops, never compiled."""
         normed = self.hc_norm(hyper)
         weights = nn.silu(self.input_mix_weight_down(normed) / self.hc_count)
         weights = mx.sigmoid(self.input_mix_weight_up(weights))
@@ -366,8 +403,49 @@ class GatedResidual(nn.Module):
 
 def add_to_streams(hyper: mx.array, block_out: mx.array, inject: mx.array) -> mx.array:
     """streams + block output scaled per stream by the injection weights."""
+    if hc_compiles(hyper):
+        return _add_to_streams_compiled(hyper, block_out, inject)
+    return add_to_streams_plain(hyper, block_out, inject)
+
+
+def add_to_streams_plain(
+    hyper: mx.array, block_out: mx.array, inject: mx.array
+) -> mx.array:
+    """``add_to_streams`` as separate ops, never compiled."""
     injection = block_out[..., None, :] * inject[..., None]
     return hyper + injection.reshape(*hyper.shape)
+
+
+_add_to_streams_compiled = mx.compile(add_to_streams_plain)
+
+
+def precompile_hyper_connections(modules: Sequence[nn.Module], dtype: mx.Dtype) -> int:
+    """Trace the compiled hyper-connection calls of every decode-sized row count now, in
+    the streams' runtime dtype, so that no request (and no MTP DraftGate cost sample)
+    pays the tracing. Returns the number of GatedResidual modules traced: 0 with
+    EXO_QWEN4_HC_COMPILE=0."""
+    if not HC_COMPILE:
+        return 0
+    traced: set[int] = set()
+    for root in modules:
+        for module in cast(
+            list[nn.Module],
+            root.modules(),  # pyright: ignore[reportUnknownMemberType]
+        ):
+            if not isinstance(module, GatedResidual) or id(module) in traced:
+                continue
+            traced.add(id(module))
+            width = module.hc_count * module.hidden_size
+            outputs: list[mx.array] = []
+            for rows in range(1, HC_COMPILE_MAX_ROWS + 1):
+                hyper = mx.zeros((1, rows, width), dtype=dtype)
+                mixed, inject = module.mix(hyper)
+                outputs.append(mixed)
+                if inject is not None:
+                    block_out = mx.zeros((1, rows, module.hidden_size), dtype=dtype)
+                    outputs.append(add_to_streams(hyper, block_out, inject))
+            mx.eval(*outputs)
+    return len(traced)
 
 
 # -------------------------------------------------------------- hashed n-gram (PLE)

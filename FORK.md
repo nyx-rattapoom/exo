@@ -257,6 +257,14 @@ in parentheses where it differs.
   per-request timings. oMLX measured ~51 → ~5 µs per layer on an M3 Ultra; on the M4 pipeline the step is GPU bound.
   oMLX's MoE gate/up fusion (one `gather_qmm` for gate and up) was measured in the same A/B with no gain (neutral to
   1.3 % slower per step than the router alone, Ornith's MLX peak up to 0.14 GiB higher) and is not shipped.
+- **Compiled Qwen4 hyper-connections** (`models/qwen4/qwen4_exp.py` `GatedResidual.mix`, `add_to_streams`,
+  `precompile_hyper_connections`; `loading.py`; 2026-12-19; not upstream) — a hyper-connection call of at most
+  `HC_COMPILE_MAX_ROWS` (4) rows (decode, MTP verify and draft) runs as one `mx.compile` graph instead of a launch per
+  op; longer calls (prefill) keep the plain ops. The post-load hook traces row counts 1-4 for every `GatedResidual` of
+  the model and the MTP head, in the streams' dtype, so no request pays the tracing. `EXO_QWEN4_HC_COMPILE=0` runs the
+  plain ops everywhere. Measured on the two-node cluster: decode +1.8 % tok/s (+2.1 % at 4k, +1.2 % at 32k, +1.6 % at
+  128k), outputs bit-identical on all 18 checks, no memory, prefill or load-time cost. Gated by
+  `test_qwen4_exp_hc_compile.py` (compiled vs plain at rows 1-4, the kill switch, a weight update after tracing).
 - **Qwen4 oQh v2 (trellis) checkpoints** (`engines/mlx/trellis/`, `models/qwen4/trellis.py`, `qwen4_exp.py` `sanitize`,
   `loading.py`, `sharding.py`; 2026-12-11; ported from oMLX at jundot/omlx `5872dbca`, Apache-2.0, FITQ codes CC BY 4.0;
   not upstream) — a Qwen4 checkpoint whose config carries `omlx_oqh.version` 2 and whose matrices are stored as trellis
