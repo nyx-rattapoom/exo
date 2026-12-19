@@ -422,8 +422,8 @@ _add_to_streams_compiled = mx.compile(add_to_streams_plain)
 def precompile_hyper_connections(modules: Sequence[nn.Module], dtype: mx.Dtype) -> int:
     """Trace the compiled hyper-connection calls of every decode-sized row count now, in
     the streams' runtime dtype, so that no request (and no MTP DraftGate cost sample)
-    pays the tracing. Returns the number
-    of GatedResidual modules traced: 0 with EXO_QWEN4_HC_COMPILE=0."""
+    pays the tracing. Returns the number of GatedResidual modules traced: 0 with
+    EXO_QWEN4_HC_COMPILE=0."""
     if not HC_COMPILE:
         return 0
     traced: set[int] = set()
