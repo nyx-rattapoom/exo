@@ -68,19 +68,41 @@ class DraftGate:
     (k + 1)-row step in the current context band. A second draft is chained (one more head
     call) only when it could win with the best acceptance a chained draft has had. Costs
     not measured yet in a band are guessed low from another row count's, so that each
-    choice gets tried; then exponential averages of the measured step times take over."""
+    choice gets tried; then exponential averages of the measured step times take over.
+
+    An over-estimated cost stops its row count from being chosen, so it would never be
+    measured again and never come down; an under-estimate keeps it chosen and is soon
+    corrected. So a cost starts from the guess the gate chose that step on (not the first
+    sample, which can be a KV-cache growth step's), each sample counts at most
+    ``CLAMP`` times the current cost, and a drafting row count (2 or 3 rows) that has not
+    run for ``REPROBE_STEPS`` decisions in its band runs once, whatever inflated it."""
 
     PRIOR_RATIO = {1: 1.0, 2: 1.3, 3: 1.6}
     DEFAULT_MS = 30.0
     PRIOR_WEIGHT = 8.0
     BINS = 10
     ALPHA = 0.1
+    CLAMP = 1.5
+    REPROBE_STEPS = 64
 
     def __init__(self) -> None:
         self.cost: dict[tuple[int, int], float] = {}  # (band, rows) -> ms
+        self.decisions: dict[int, int] = {}  # band -> steps the gate has decided there
+        # (band, rows) -> the band's decision count when that row count last ran
+        self.last_run: dict[tuple[int, int], int] = {}
+        self.probing_chain = False  # this step re-probes 3 rows: send the chained draft
         self.chain_ms = 2.0
         # [first or chained draft][probability bin] -> [kept, offered]
         self.accepted = [[[0, 0] for _ in range(self.BINS)] for _ in range(2)]
+
+    def _stale(self, band: int, chainable: bool) -> int | None:
+        """Counts this band's decision; the drafting row count to re-probe, if any."""
+        decisions = self.decisions.get(band, 0) + 1
+        self.decisions[band] = decisions
+        for rows in (3, 2) if chainable else (2,):
+            if decisions - self.last_run.get((band, rows), 0) > self.REPROBE_STEPS:
+                return rows
+        return None
 
     def _bin(self, p: float) -> int:
         return min(max(int(p * self.BINS), 0), self.BINS - 1)
@@ -107,6 +129,12 @@ class DraftGate:
             send = p1 >= _MIN_P1
             chain = chainable and _DEPTH2 is not None and p1 >= _CHAIN_P1
             return send, send and chain
+        self.probing_chain = False
+        stale = self._stale(band, chainable)
+        if stale is not None:
+            self.last_run[(band, stale)] = self.decisions[band]
+            self.probing_chain = stale == 3
+            return True, self.probing_chain
         a1 = self.acceptance(0, p1)
         plain = 1 / self.step_cost(band, 1)
         one = (1 + a1) / self.step_cost(band, 2)
@@ -122,6 +150,9 @@ class DraftGate:
         """Whether a chained draft of probability p2 goes with the first."""
         if not _ADAPTIVE:
             return _DEPTH2 is not None and p1 * p2 >= _DEPTH2 * (1 + p1)
+        if self.probing_chain:
+            self.probing_chain = False
+            return True
         a1 = self.acceptance(0, p1)
         one = (1 + a1) / self.step_cost(band, 2)
         two = (1 + a1 + a1 * self.acceptance(1, p2)) / self.step_cost(band, 3)
@@ -132,12 +163,14 @@ class DraftGate:
     ) -> None:
         """A step of ``rows`` rows took ``ms`` and kept ``kept`` of its drafts, whose
         probabilities were ``p``."""
-        cost = self.cost.get((band, rows))
-        self.cost[(band, rows)] = (
-            ms
-            if cost is None
-            else (1 - self.ALPHA) * cost + self.ALPHA * min(ms, 3 * cost)
+        key = (band, rows)
+        cost = self.cost.get(key)
+        if cost is None:
+            cost = self.step_cost(band, rows)
+        self.cost[key] = (1 - self.ALPHA) * cost + self.ALPHA * min(
+            ms, self.CLAMP * cost
         )
+        self.last_run[key] = self.decisions.get(band, 0)
         if rows >= 2:
             first = self.accepted[0][self._bin(p[0])]
             first[0] += int(kept >= 1)
