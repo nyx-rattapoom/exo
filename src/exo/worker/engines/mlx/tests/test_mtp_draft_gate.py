@@ -124,9 +124,10 @@ def test_a_single_draft_gate_never_chains(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def _measured(head_ms: float, one_row: float, two_rows: float) -> OrnithDraftPolicy:
-    """A policy that has timed 1- and 2-row rounds (head included) in band 0."""
+    """A policy that has timed 1- and 2-row rounds (head included) in band 0, long
+    enough for the costs to converge from the gate's guesses."""
     policy = OrnithDraftPolicy()
-    for _ in range(30):
+    for _ in range(200):
         policy.record_round(0, 1, one_row, 0.0, 0, head_ms)
         policy.record_round(0, 2, two_rows, 0.95, 1, head_ms)
     return policy
