@@ -26,7 +26,7 @@ import bisect
 import os
 import time
 from collections.abc import Callable, Generator, Sequence
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
 
 import mlx.core as mx
 from mlx_lm.generate import GenerationResponse, generation_stream, wired_limit
@@ -163,6 +163,14 @@ class DraftGate:
     ) -> None:
         """A step of ``rows`` rows took ``ms`` and kept ``kept`` of its drafts, whose
         probabilities were ``p``."""
+        self.record_cost(band, rows, ms)
+        if rows >= 2:
+            self.record_draft(0, p[0], kept >= 1)
+        if rows == 3 and kept >= 1:  # the chained draft's acceptance after a kept first
+            self.record_draft(1, p[1], kept == 2)
+
+    def record_cost(self, band: int, rows: int, ms: float) -> None:
+        """A step of ``rows`` rows took ``ms``."""
         key = (band, rows)
         cost = self.cost.get(key)
         if cost is None:
@@ -171,14 +179,13 @@ class DraftGate:
             ms, self.CLAMP * cost
         )
         self.last_run[key] = self.decisions.get(band, 0)
-        if rows >= 2:
-            first = self.accepted[0][self._bin(p[0])]
-            first[0] += int(kept >= 1)
-            first[1] += 1
-        if rows == 3 and kept >= 1:  # the chained draft's acceptance after a kept first
-            second = self.accepted[1][self._bin(p[1])]
-            second[0] += int(kept == 2)
-            second[1] += 1
+
+    def record_draft(self, which: int, p: float, right: bool) -> None:
+        """A first (0) or a chained (1) draft of probability ``p`` was the main model's
+        own sample or not, the drafts before it being right."""
+        accepted = self.accepted[which][self._bin(p)]
+        accepted[0] += int(right)
+        accepted[1] += 1
 
     def record_chain(self, ms: float) -> None:
         self.chain_ms = (1 - self.ALPHA) * self.chain_ms + self.ALPHA * ms
@@ -225,29 +232,37 @@ class MTPSpeculativeModel(Protocol):
     def spec_offsets(self, caches: Sequence[object]) -> tuple[int, int]: ...
 
 
-def mtp_speculative_agreed(
+DecodeMode = Literal["plain", "speculative", "overlapped"]
+_MODES: tuple[DecodeMode, ...] = ("plain", "speculative", "overlapped")
+
+
+def mtp_decode_mode(
     model: Model,
     task: TextGenerationTaskParams,
     has_media: bool,
     caches: KVCacheType,
     group: mx.distributed.Group | None,
-) -> bool:
-    """Whether this request decodes speculatively. Every rank of a model that supports it
-    asks, and they compare, so a node without the head (or with it turned off) only makes
-    the request decode as before. Requests that want logprobs or carry images do."""
+) -> DecodeMode:
+    """How this request decodes. Every rank of a model that supports speculative decoding
+    asks, and they take the least any of them can do, so a node without the head (or with
+    it turned off) only makes the request decode as before, and one without the overlap's
+    switch (mtp_overlap.py) only keeps the steps apart. Requests that want logprobs or
+    carry images decode plainly."""
+    # mtp_overlap imports this module's gate and protocol
+    from exo.worker.engines.mlx.generator.mtp_overlap import overlap_ready
+
     spec_ready = cast(
         Callable[[Sequence[object]], bool] | None, getattr(model, "spec_ready", None)
     )
     if spec_ready is None:
-        return False
+        return "plain"
     ready = not task.logprobs and not has_media and spec_ready(caches)
+    mode = 0 if not ready else 2 if overlap_ready(model, group) else 1
     if group is None:
-        return ready
-    gathered = mx.distributed.all_gather(
-        mx.array([int(ready)], dtype=mx.int32), group=group
-    )
+        return _MODES[mode]
+    gathered = mx.distributed.all_gather(mx.array([mode], dtype=mx.int32), group=group)
     mx.eval(gathered)
-    return bool(int(mx.min(gathered).item()))
+    return _MODES[int(mx.min(gathered).item())]
 
 
 def mtp_stream_generate(

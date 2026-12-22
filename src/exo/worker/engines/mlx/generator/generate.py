@@ -61,8 +61,11 @@ from exo.worker.engines.mlx.constants import (
     KV_GROUP_SIZE,
     MAX_TOKENS,
 )
+from exo.worker.engines.mlx.generator.mtp_overlap import (
+    mtp_overlap_stream_generate,
+)
 from exo.worker.engines.mlx.generator.mtp_speculative import (
-    mtp_speculative_agreed,
+    mtp_decode_mode,
 )
 from exo.worker.engines.mlx.generator.mtp_speculative import (
     mtp_stream_generate as qwen4_exp_mtp_stream_generate,
@@ -1056,9 +1059,17 @@ def mlx_generate(
             head_cache=mtp_head_cache,
             prompt_tokens_total=len(all_prompt_tokens),
         )
-    elif mtp_speculative_agreed(model, task, vision is not None, caches, group):
-        # qwen4_exp: speculative decoding with the model's own MTP head (exo#2608)
-        token_stream = qwen4_exp_mtp_stream_generate(
+    elif (
+        mode := mtp_decode_mode(model, task, vision is not None, caches, group)
+    ) != "plain":
+        # qwen4_exp: speculative decoding with the model's own MTP head (exo#2608), and
+        # with EXO_MTP_OVERLAP the next step started while the last stage checks this one
+        generate_speculatively = (
+            mtp_overlap_stream_generate
+            if mode == "overlapped"
+            else qwen4_exp_mtp_stream_generate
+        )
+        token_stream = generate_speculatively(
             model,
             tokenizer,
             cast(list[int], last_token.tolist()),
