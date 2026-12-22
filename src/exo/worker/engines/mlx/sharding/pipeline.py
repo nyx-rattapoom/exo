@@ -1,4 +1,5 @@
 from collections.abc import Generator
+from dataclasses import dataclass
 from inspect import signature
 from typing import Any, Literal, Protocol, cast
 
@@ -41,6 +42,16 @@ def _indexed_keys(x: mx.array, cache: object) -> int:
     return int(cast(mx.array, offset).max().item()) + x.shape[1]
 
 
+@dataclass
+class ReceivedAhead:
+    """A previous rank's output that PipelineFirstLayer.receive_ahead took in (an object of
+    its own, as nn.Module files arrays set on it under its parameters)."""
+
+    output: mx.array | None = None
+    # (features, dtype) of what the layer receives, once it has received something
+    width: tuple[int, mx.Dtype] | None = None
+
+
 class PipelineFirstLayer(CustomMlxLayer):
     def __init__(
         self,
@@ -57,14 +68,37 @@ class PipelineFirstLayer(CustomMlxLayer):
         # as layer(x, mask, cache, prev_topk) and return (x, topk); the previous rank
         # sends the selection its last layer used once the context exceeds index_topk.
         self.shared_topk_size: int | None = None
+        # The previous rank's output for the next call, when receive_ahead took it in
+        # already (generator/mtp_overlap.py)
+        self.ahead = ReceivedAhead()
+
+    def receive_ahead(self, rows: int) -> None:
+        """Take in the previous rank's output of ``rows`` rows (one sequence) now, for the
+        next call to use instead of receiving. Only after a call has received one."""
+        if self.ahead.width is None or self.ahead.output is not None:
+            raise RuntimeError("receive_ahead: nothing received yet, or one is waiting")
+        width, dtype = self.ahead.width
+        output = mx.distributed.recv(
+            (1, rows, width), dtype, self.r - 1, group=self.group
+        )
+        mx.eval(output)
+        self.ahead.output = output
 
     def __call__(self, x: mx.array, *args: object, **kwargs: object) -> mx.array:
         if self.r != 0:
             # We want to avoid GPU timeout errors by evalling the distributed operation
             # so that it stays on CPU, which does not have a timeout.
             mx.eval(x)
-            x = mx.distributed.recv_like(x, (self.r - 1), group=self.group)
-            mx.eval(x)
+            if self.ahead.output is not None:
+                if self.ahead.output.shape != x.shape:
+                    raise RuntimeError(
+                        f"received {self.ahead.output.shape} ahead for {x.shape}"
+                    )
+                x, self.ahead.output = self.ahead.output, None
+            else:
+                x = mx.distributed.recv_like(x, (self.r - 1), group=self.group)
+                mx.eval(x)
+            self.ahead.width = (x.shape[-1], x.dtype)
             if self.shared_topk_size is not None and len(args) >= 2:
                 mask, cache = args[0], args[1]
                 if _indexed_keys(x, cache) > self.shared_topk_size:
@@ -94,6 +128,9 @@ class PipelineLastLayer(CustomMlxLayer):
         self.original_layer_signature = signature(self.original_layer.__call__)
         self.is_prefill: bool = False
         self.queue_sends: bool = False
+        # The ranks don't meet at the end of a forward: the last one keeps its output, and
+        # what the others need of it comes in a message (generator/mtp_overlap.py)
+        self.one_way: bool = False
         # See PipelineFirstLayer.shared_topk_size.
         self.shared_topk_size: int | None = None
 
@@ -158,7 +195,7 @@ class PipelineLastLayer(CustomMlxLayer):
             if cache is not None and hasattr(_cache, "keys"):  # type: ignore
                 mx.eval(_cache.keys)  # type: ignore
 
-        if not self.is_prefill:
+        if not self.is_prefill and not self.one_way:
             # Wait for the other ranks on the CPU, as for the send and the receive: a GPU
             # command buffer that waited for the gather (the slice below) would wait for
             # the slowest rank, and the GPU watchdog fails command buffers that wait too
@@ -183,6 +220,16 @@ def set_pipeline_queue_sends(model: nn.Module, queue_sends: bool) -> None:
     for layer in model.layers:  # type: ignore
         if isinstance(layer, PipelineLastLayer):
             layer.queue_sends = queue_sends
+
+
+def set_pipeline_one_way(model: nn.Module, one_way: bool) -> None:
+    """Whether forwards leave out the gather at their end (see PipelineLastLayer.one_way);
+    turning it off also drops an output that was received ahead and never used."""
+    for layer in model.layers:  # type: ignore
+        if isinstance(layer, PipelineLastLayer):
+            layer.one_way = one_way
+        elif isinstance(layer, PipelineFirstLayer) and not one_way:
+            layer.ahead.output = None
 
 
 def get_inner_model(model: nn.Module) -> nn.Module:

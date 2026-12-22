@@ -148,6 +148,19 @@ _QSA_SPARSE_PREFILL_BYTES = int(
 )
 
 
+@dataclass(frozen=True)
+class SpecSnapshot:
+    """This stage's layer caches before a whole step (Model.spec_snapshot): per layer, a KV
+    cache's length, or a recurrent cache's states and what it kept to roll back the step
+    before (``spec_undo``). The states are the arrays themselves: steps replace them and
+    never write into them. The indexer's pooled keys need nothing: pooled_keys pools every
+    block that reaches past the trimmed length again."""
+
+    layers: tuple[
+        int | tuple[tuple[mx.array | None, ...], dict[int, list[mx.array]] | None], ...
+    ]
+
+
 def _spec_undo(cache: object, length: int) -> dict[int, list[mx.array]] | None:
     """The cache's undo slots during a verify step of ``length`` rows, else None."""
     if not _spec_verify or cache is None or not 2 <= length <= SPEC_MAX_ROWS:
@@ -2384,6 +2397,42 @@ class Model(nn.Module):
                         )
                     cache[slot] = states[len(states) - n]
                 setattr(cache, "spec_undo", {})  # noqa: B010
+
+    def spec_snapshot(self, caches: Sequence[object]) -> SpecSnapshot:
+        """This stage's layer caches as they are, to undo a whole step that may turn out
+        to have run on wrong tokens (generator/mtp_overlap.py), whatever its rows."""
+        layers: list[
+            int | tuple[tuple[mx.array | None, ...], dict[int, list[mx.array]] | None]
+        ] = []
+        for i, cache in enumerate(caches[: len(self.layers)]):
+            if isinstance(cache, QSAKVCache):
+                layers.append(int(cache.offset))
+            elif isinstance(cache, ArraysCache):
+                undo = cast(
+                    dict[int, list[mx.array]] | None, getattr(cache, "spec_undo", None)
+                )
+                layers.append((tuple(cache.cache), undo))
+            else:
+                raise RuntimeError(f"qwen4_exp: layer {i} has no cache to snapshot")
+        return SpecSnapshot(tuple(layers))
+
+    def spec_restore(self, caches: Sequence[object], snapshot: SpecSnapshot) -> None:
+        """Forget everything after ``snapshot``. The step before it can still be rolled
+        back (spec_rollback), as if nothing had run since."""
+        for cache, saved in zip(
+            caches[: len(self.layers)], snapshot.layers, strict=True
+        ):
+            if isinstance(cache, QSAKVCache):
+                assert isinstance(saved, int)
+                cache.trim(int(cache.offset) - saved)
+            else:
+                assert isinstance(cache, ArraysCache) and isinstance(saved, tuple)
+                states, undo = saved
+                cache.cache = list(states)
+                if undo is not None:
+                    setattr(cache, "spec_undo", undo)  # noqa: B010
+                elif hasattr(cache, "spec_undo"):
+                    delattr(cache, "spec_undo")
 
     def spec_release(self, caches: Sequence[object]) -> None:
         """After the speculative loop: drop the kept states."""
