@@ -163,6 +163,14 @@ class DraftGate:
     ) -> None:
         """A step of ``rows`` rows took ``ms`` and kept ``kept`` of its drafts, whose
         probabilities were ``p``."""
+        self.record_cost(band, rows, ms)
+        if rows >= 2:
+            self.record_draft(0, p[0], kept >= 1)
+        if rows == 3 and kept >= 1:  # the chained draft's acceptance after a kept first
+            self.record_draft(1, p[1], kept == 2)
+
+    def record_cost(self, band: int, rows: int, ms: float) -> None:
+        """A step of ``rows`` rows took ``ms``."""
         key = (band, rows)
         cost = self.cost.get(key)
         if cost is None:
@@ -171,14 +179,13 @@ class DraftGate:
             ms, self.CLAMP * cost
         )
         self.last_run[key] = self.decisions.get(band, 0)
-        if rows >= 2:
-            first = self.accepted[0][self._bin(p[0])]
-            first[0] += int(kept >= 1)
-            first[1] += 1
-        if rows == 3 and kept >= 1:  # the chained draft's acceptance after a kept first
-            second = self.accepted[1][self._bin(p[1])]
-            second[0] += int(kept == 2)
-            second[1] += 1
+
+    def record_draft(self, which: int, p: float, right: bool) -> None:
+        """A first (0) or a chained (1) draft of probability ``p`` was the main model's
+        own sample or not, the drafts before it being right."""
+        accepted = self.accepted[which][self._bin(p)]
+        accepted[0] += int(right)
+        accepted[1] += 1
 
     def record_chain(self, ms: float) -> None:
         self.chain_ms = (1 - self.ALPHA) * self.chain_ms + self.ALPHA * ms

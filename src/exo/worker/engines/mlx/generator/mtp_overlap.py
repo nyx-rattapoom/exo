@@ -187,7 +187,6 @@ class _Drafter:
     row: int = 0
     tokens: list[int] = field(default_factory=list)
     probs: list[float] = field(default_factory=list)
-    sent_p: tuple[float, float] = (0.0, 0.0)  # of the drafts the gate last sent
     gate_chain_ms: float = 0.0  # the gate's own chain call, timed apart from the step
 
     def start(self, drafts: mx.array, probs: mx.array, row: int) -> None:
@@ -195,9 +194,22 @@ class _Drafter:
         self.tokens = [int(drafts[row].item())]
         self.probs = [float(probs[row].item())]
 
-    def drop_chain(self) -> None:
-        self.model.spec_head_trim(self.caches, max(len(self.tokens) - 1, 0))
+    def learn(self, chain: list[tuple[int, float]], tokens: list[int]) -> None:
+        """What a chain's drafts turned out to be: ``tokens`` are the main model's own
+        after the row it started from. Every step teaches the gate this way, started early
+        or not, and about every draft made: the ones its rows checked and the guess of the
+        token after them. The drafts after a wrong one had the wrong tokens before them."""
+        for depth, ((draft, p), token) in enumerate(zip(chain, tokens, strict=False)):
+            self.gate.record_draft(int(depth > 0), p, token == draft)
+            if token != draft:
+                break
+
+    def drop_chain(self) -> list[tuple[int, float]]:
+        """The chain's drafts and their probabilities; only the first is left of it."""
+        chain = list(zip(self.tokens, self.probs, strict=True))
+        self.model.spec_head_trim(self.caches, max(len(chain) - 1, 0))
         self.tokens, self.probs = self.tokens[:1], self.probs[:1]
+        return chain
 
     def draft(self, depth: int) -> tuple[int, float]:
         """The draft of the ``depth``-th token (from 1) after the last kept row's sample,
@@ -214,7 +226,7 @@ class _Drafter:
     def next_drafts(self, band: int) -> list[int]:
         """The drafts a step sends when it isn't started early, as the gate decides."""
         d1, p1 = self.draft(1)
-        self.sent_p, self.gate_chain_ms = (p1, 0.0), 0.0
+        self.gate_chain_ms = 0.0
         send, chain = self.gate.first(band, p1)
         if not send:
             return []
@@ -224,24 +236,24 @@ class _Drafter:
         d2, p2 = self.draft(2)
         self.gate_chain_ms = 1000 * (time.perf_counter() - began)
         self.gate.record_chain(self.gate_chain_ms)
-        self.sent_p = (p1, p2)
         return [d1, d2] if self.gate.second(band, p1, p2) else [d1]
 
-    def guess(self, drafts: list[int]) -> list[int]:
+    def guess(self, drafts: list[int]) -> tuple[list[int], float]:
         """The input tokens to start the step after one that verifies ``drafts`` on: the
-        guessed sample after them and the drafts after that. None if they are unlikely to
-        be right: every one of ``drafts`` must stand, and the guessed sample be the one."""
+        guessed sample after them and the drafts after that, and the chance that they are
+        right: every one of ``drafts`` must stand, and the guessed sample be the one. No
+        tokens if that is unlikely."""
         chance = 1.0
         for depth in range(1, len(drafts) + 2):
             token, p = self.draft(depth)
             # A step started early carries older drafts than the head's now
             if depth <= len(drafts) and token != drafts[depth - 1]:
-                return []
+                return [], 0.0
             chance *= self.gate.acceptance(int(depth > 1), p)
             if chance < _EARLY_MIN_P:
-                return []
+                return [], 0.0
         first = len(drafts) + 1
-        return [self.draft(first + i)[0] for i in range(_EARLY_ROWS)]
+        return [self.draft(first + i)[0] for i in range(_EARLY_ROWS)], chance
 
 
 @final
@@ -252,6 +264,7 @@ class _Tally:
     steps: int = 0
     drafts_kept: int = 0
     guesses: int = 0
+    expected: float = 0.0  # of the guesses to be right, by the chances they started on
     # The steps run on the real tokens, and those started early that stood: [count, ms]
     real: list[float] = field(default_factory=lambda: [0, 0.0])
     early: list[float] = field(default_factory=lambda: [0, 0.0])
@@ -271,7 +284,9 @@ class _Tally:
         )
         return (
             f"{self.drafts_kept} drafts kept, {self.guesses} steps started early, "
-            f"{self.early[0]:.0f} of them kept; steps after a wait {real}, "
+            f"{self.early[0]:.0f} of them kept"
+            + (f" ({self.expected:.0f} expected)" if self.expected else "")
+            + f"; steps after a wait {real}, "
             f"overlapped {early}, waited {self.late_ms:.0f} ms for early steps"
         )
 
@@ -326,13 +341,14 @@ def mtp_overlap_stream_generate(
             )
             samples.append(pick(logits[:, i, :], seen))
         rows = mx.concatenate(samples)
-        drafter.drop_chain()
+        chain = drafter.drop_chain()
         next_drafts, probs = m.spec_draft(rows, caches)
         mx.eval(rows, next_drafts, probs)
         ys = cast(list[int], rows.tolist())
         kept = 0
         while kept < len(drafts) and ys[kept] == drafts[kept]:
             kept += 1
+        drafter.learn(chain, ys[: kept + 1])
         m.spec_head_trim(caches, len(drafts) - kept)
         drafter.start(next_drafts, probs, kept)
         return kept, ys[: kept + 1]
@@ -406,13 +422,15 @@ def mtp_overlap_stream_generate(
                 began = time.perf_counter()
                 if last_stage:
                     band = context_band(context + index)
-                    sent_p = drafter.sent_p
                     # No step follows one that reaches the length or the end of the text
-                    guess = (
-                        drafter.guess(ds) if index + len(inputs) < max_tokens else []
+                    guess, chance = (
+                        drafter.guess(ds)
+                        if index + len(inputs) < max_tokens
+                        else ([], 0.0)
                     )
                     if guess and guess[0] in eos:
-                        guess = []
+                        guess, chance = [], 0.0
+                    tally.expected += chance
                     link.send_guess(step, guess)
                     logits = forward(inputs)
                     assert logits is not None
@@ -435,7 +453,7 @@ def mtp_overlap_stream_generate(
                     if not started_early:
                         # What the gate compares: steps that wait for the first stage
                         chain_ms = 0.0 if right else drafter.gate_chain_ms
-                        gate.record(band, len(inputs), ms - chain_ms, sent_p, kept)
+                        gate.record_cost(band, len(inputs), ms - chain_ms)
                     tally.add(started_early, ms, kept, bool(guess))
                     if guess:
                         decided = time.perf_counter()
