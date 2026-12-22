@@ -273,8 +273,6 @@ in parentheses where it differs.
   is what decodes speculatively on Qwen4 across two pipeline stages over MLX's ring; everything else (JACCL, images,
   logprobs, one node, a node without the switch) decodes as before. Kept tokens are the main model's own samples; the
   mix of 1, 2 and 3-row steps differs, and with it the rounding, so greedy text can differ in wording.
-  `EXO_MTP_OVERLAP=seed:N` overlaps only requests with seed N (to compare both loops on one load),
-  `EXO_MTP_OVERLAP_ROWS` (2) and `EXO_MTP_OVERLAP_MIN_P` (0.2) set an early step's rows and the least chance to start one.
   Launch line of our two-node cluster (the first four variables are the ones it had before):
 
   ```

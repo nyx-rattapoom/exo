@@ -91,10 +91,8 @@ class Run:
     processed: bool = False  # with a logits processor that reads the tokens so far
     die: tuple[int, int] | None = None  # (rank, forward): that process ends there
     switched_on: tuple[bool, bool] = (True, True)
-    only_seed: int | None = None
-    seed: int | None = None
-    # What the ranks' environment says of EXO_MTP_OVERLAP, instead of the two above
-    environment: Literal["unset", "0", "1", "seed:5"] | None = None
+    # What the ranks' environment says of EXO_MTP_OVERLAP, instead of switched_on
+    environment: Literal["unset", "0", "1", "yes"] | None = None
 
 
 # A conversation: its prompt has a turn's header at TURN_AT, where prefill checkpoints
@@ -276,7 +274,6 @@ def _one_run(
         _gates(run, patch)
         if run.environment is None:
             patch.setattr(mtp_overlap, "_ON", run.switched_on[rank])
-            patch.setattr(mtp_overlap, "_ONLY_SEED", run.only_seed)
         if rank == 1 and run.guesses != "the head's":
             _stand_in(model, plain, run.guesses, patch)
         _record(model, report, patch)
@@ -300,7 +297,7 @@ def _one_run(
         caches = cast(KVCacheType, cache)
         task = cast(
             TextGenerationTaskParams,
-            cast(object, SimpleNamespace(logprobs=False, seed=run.seed)),
+            cast(object, SimpleNamespace(logprobs=False)),
         )
         report.mode = mtp_speculative.mtp_decode_mode(
             exo_model, task, False, caches, group
@@ -380,7 +377,6 @@ def _one_talk(
             # The drafter's own guesses too, but the same steps on every machine
             patch.setattr(mtp_speculative, "_ADAPTIVE", False)
             patch.setattr(mtp_overlap, "_ON", loop == "overlapped")
-            patch.setattr(mtp_overlap, "_ONLY_SEED", None)
             patch.setattr(generate, "PREFILL_STEP_SIZE", talk.chunk)
             patch.setattr(prefix_cache, "_MEMORY_THRESHOLD", 2.0)
             if rank == 1 and talk.guesses != "the head's":
@@ -665,21 +661,17 @@ def test_only_a_switch_on_both_ranks_overlaps() -> None:
         Run(loop="speculative", switched_on=on)
         for on in ((False, False), (True, False), (False, True))
     ]
-    runs.append(Run(loop="speculative", only_seed=5))  # not the request's seed
-    runs.append(Run(only_seed=5, seed=5))
     for run, (first, last) in zip(runs, _on_two_ranks(runs), strict=True):
         assert first.mode == last.mode == run.loop
 
 
 def test_the_environment_switches_it() -> None:
-    """Off unless EXO_MTP_OVERLAP says so, and 1 is for every request, seeded or not."""
+    """Off unless EXO_MTP_OVERLAP is 1; any other value keeps it off."""
     runs = [
         Run(loop="speculative", environment="unset"),
         Run(loop="speculative", environment="0"),
         Run(environment="1"),
-        Run(environment="1", seed=5),
-        Run(loop="speculative", environment="seed:5"),
-        Run(environment="seed:5", seed=5),
+        Run(loop="speculative", environment="yes"),
     ]
     for run, (first, last) in zip(runs, _on_two_ranks(runs), strict=True):
         assert first.mode == last.mode == run.loop

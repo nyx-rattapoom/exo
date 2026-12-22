@@ -26,10 +26,6 @@ It runs over MLX's ring between two nodes: a ring's send returns once the socket
 data. JACCL's may wait for the receive, which here can come later, so there the requests
 keep the other loop (``overlap_ready``).
 
-- ``EXO_MTP_OVERLAP`` (0): 1 for every request, or ``seed:N`` for only the requests that
-  carry the seed N, to compare the two loops on one loaded model;
-- ``EXO_MTP_OVERLAP_ROWS`` (2): input tokens of a step started early, 1 to 3;
-- ``EXO_MTP_OVERLAP_MIN_P`` (0.2): the least chance that the guess is right to start one.
 """
 
 import os
@@ -57,11 +53,9 @@ from exo.worker.engines.mlx.sharding.pipeline import (
 from exo.worker.engines.mlx.types import KVCacheType, Model
 from exo.worker.runner.bootstrap import logger
 
-_SWITCH = os.environ.get("EXO_MTP_OVERLAP", "0").strip().lower()
-_ONLY_SEED = int(_SWITCH.removeprefix("seed:")) if _SWITCH.startswith("seed:") else None
-_ON = _ONLY_SEED is not None or _SWITCH in ("1", "true", "on")
-_EARLY_ROWS = min(max(int(os.environ.get("EXO_MTP_OVERLAP_ROWS", "2")), 1), 3)
-_EARLY_MIN_P = float(os.environ.get("EXO_MTP_OVERLAP_MIN_P", "0.2"))
+_ON = os.environ.get("EXO_MTP_OVERLAP", "0").strip() == "1"
+_EARLY_ROWS = 2  # input tokens of a step started early
+_EARLY_MIN_P = 0.2  # the least chance that the guess is right to start one
 
 # This loop's own: its steps that wait for the first stage aren't timed quite as the other
 # loop's are, and neither should learn from the other
@@ -83,15 +77,10 @@ class OverlapModel(MTPSpeculativeModel, Protocol):
     def spec_restore(self, caches: Sequence[object], snapshot: object) -> None: ...
 
 
-def overlap_ready(
-    model: Model, seed: int | None, group: mx.distributed.Group | None
-) -> bool:
-    """Whether this rank can overlap its steps with the other's: switched on (for a request
-    with this seed), the first or the last of two pipeline stages over MLX's ring, of a
-    model that can undo a step."""
+def overlap_ready(model: Model, group: mx.distributed.Group | None) -> bool:
+    """Whether this rank can overlap its steps with the other's: switched on, the first or
+    the last of two pipeline stages over MLX's ring, of a model that can undo a step."""
     if not _ON or group is None or group.size() != 2:
-        return False
-    if _ONLY_SEED is not None and seed != _ONLY_SEED:
         return False
     if "MLX_JACCL_COORDINATOR" in os.environ or not hasattr(model, "spec_restore"):
         return False

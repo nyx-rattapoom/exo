@@ -257,7 +257,7 @@ def mtp_decode_mode(
     if spec_ready is None:
         return "plain"
     ready = not task.logprobs and not has_media and spec_ready(caches)
-    mode = 0 if not ready else 2 if overlap_ready(model, task.seed, group) else 1
+    mode = 0 if not ready else 2 if overlap_ready(model, group) else 1
     if group is None:
         return _MODES[mode]
     gathered = mx.distributed.all_gather(mx.array([mode], dtype=mx.int32), group=group)
