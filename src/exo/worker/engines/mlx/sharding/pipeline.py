@@ -216,6 +216,13 @@ def set_pipeline_prefill(model: nn.Module, is_prefill: bool) -> None:
             layer.is_prefill = is_prefill
 
 
+def _is_prefilling(model: nn.Module) -> bool:
+    return any(
+        isinstance(layer, PipelineLastLayer) and layer.is_prefill
+        for layer in model.layers  # type: ignore
+    )
+
+
 def set_pipeline_queue_sends(model: nn.Module, queue_sends: bool) -> None:
     for layer in model.layers:  # type: ignore
         if isinstance(layer, PipelineLastLayer):
@@ -376,8 +383,15 @@ def patch_pipeline_model[T](model: T, group: mx.distributed.Group) -> T:
             "cache", None
         )
 
-        # Add dependency to last cache entry to ensure distributed ops are evaluated
-        if cache is not None and len(cache) > 0:  # type: ignore
+        # Add dependency to last cache entry to ensure distributed ops are evaluated.
+        # Not during prefill: its layers evaluate their own sends and receives, nobody
+        # reads a chunk's logits, and the dependency would compute them for every token
+        # of the prompt (1 GB for 2048 tokens and a 248K vocabulary in bfloat16).
+        if (
+            cache is not None
+            and len(cache) > 0  # type: ignore
+            and not _is_prefilling(cast(nn.Module, self))
+        ):
             last = cache[-1]  # type: ignore
             dep_cache = last[0] if hasattr(last, "caches") else last  # type: ignore
             if hasattr(dep_cache, "keys") and dep_cache.keys is not None:  # type: ignore

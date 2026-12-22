@@ -1649,6 +1649,27 @@ class Attention(nn.Module):
             offset=offset,
         )
 
+    def _keys_and_values(self, x: mx.array, offset: int) -> tuple[mx.array, mx.array]:
+        """The keys (rotated) and values of new tokens ``x`` at ``offset``."""
+        batch, length, _ = x.shape
+        keys = self.k_norm(
+            self.k_proj(x).reshape(batch, length, self.n_kv_heads, -1)
+        ).transpose(0, 2, 1, 3)
+        values = (
+            self.v_proj(x)
+            .reshape(batch, length, self.n_kv_heads, -1)
+            .transpose(0, 2, 1, 3)
+        )
+        return self._rope(keys, offset), values
+
+    def remember(self, x: mx.array, cache: QSAKVCache) -> None:
+        """Leave ``cache`` as __call__ on ``x`` would, without attending."""
+        idx = self.indexer
+        _, idx_keys, offset = idx._queries_and_keys(x, cache)  # pyright: ignore[reportPrivateUsage]
+        if idx_keys.shape[1] // idx.ratio > idx.block_topk:
+            idx.pooled_keys(idx_keys, cache, offset)
+        cache.update_and_fetch(*self._keys_and_values(x, offset))
+
     def __call__(
         self, x: mx.array, mask: AttentionMask, cache: QSAKVCache | None
     ) -> mx.array:
@@ -1680,16 +1701,8 @@ class Attention(nn.Module):
         )
         gate = gate.reshape(batch, length, -1)
         queries = self.q_norm(queries).transpose(0, 2, 1, 3)
-        keys = self.k_norm(
-            self.k_proj(x).reshape(batch, length, self.n_kv_heads, -1)
-        ).transpose(0, 2, 1, 3)
-        values = (
-            self.v_proj(x)
-            .reshape(batch, length, self.n_kv_heads, -1)
-            .transpose(0, 2, 1, 3)
-        )
         queries = self._rope(queries, offset)
-        keys = self._rope(keys, offset)
+        keys, values = self._keys_and_values(x, offset)
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
 
@@ -1770,16 +1783,8 @@ class Attention(nn.Module):
         )
         gate = gate.reshape(batch, length, -1)
         queries = self.q_norm(queries).transpose(0, 2, 1, 3)
-        keys = self.k_norm(
-            self.k_proj(x).reshape(batch, length, self.n_kv_heads, -1)
-        ).transpose(0, 2, 1, 3)
-        values = (
-            self.v_proj(x)
-            .reshape(batch, length, self.n_kv_heads, -1)
-            .transpose(0, 2, 1, 3)
-        )
         queries = self._rope(queries, offset)
-        keys = self._rope(keys, offset)
+        keys, values = self._keys_and_values(x, offset)
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
 

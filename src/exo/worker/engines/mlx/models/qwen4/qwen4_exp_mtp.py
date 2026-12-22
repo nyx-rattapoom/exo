@@ -152,19 +152,33 @@ class Qwen4ExpMTP(nn.Module):
         # is chained from them, as vLLM chains this family's MTP layer
         object.__setattr__(self, "last_streams", None)
 
-    def __call__(
-        self, streams: mx.array, token_embeddings: mx.array, cache: QSAKVCache
-    ) -> mx.array:
-        """The collapsed output [B, S, d] (for the lm_head) of S (streams, next token)
-        pairs, which are appended to ``cache``."""
+    def _join(self, streams: mx.array, token_embeddings: mx.array) -> mx.array:
+        """The layer's input [B, S, hc*d] for S (streams, next token) pairs."""
         batch, length, width = streams.shape
         hidden = self.pre_fc_norm_hidden(streams).reshape(
             batch, length, self.hc_count, -1
         )
         embedded = self.fc_embedding(self.pre_fc_norm_embedding(token_embeddings))
-        h = (self.fc_hidden(hidden) + embedded[:, :, None, :]).reshape(
+        return (self.fc_hidden(hidden) + embedded[:, :, None, :]).reshape(
             batch, length, width
         )
+
+    def remember(
+        self, streams: mx.array, token_embeddings: mx.array, cache: QSAKVCache
+    ) -> None:
+        """Append S pairs to ``cache`` as __call__ does, without the rest of the layer:
+        no attention (which would evaluate its slices one by one at long context), MoE or
+        mixer. ``last_streams`` stays the last __call__'s."""
+        layer = self.layers[0]
+        x, _ = layer.attn_hyper_connection.mix(self._join(streams, token_embeddings))
+        layer.self_attn.remember(x, cache)
+
+    def __call__(
+        self, streams: mx.array, token_embeddings: mx.array, cache: QSAKVCache
+    ) -> mx.array:
+        """The collapsed output [B, S, d] (for the lm_head) of S (streams, next token)
+        pairs, which are appended to ``cache``."""
+        h = self._join(streams, token_embeddings)
         mask = create_attention_mask(h, cache)
         h = self.layers[0](h, mask, cache)
         object.__setattr__(self, "last_streams", h)
@@ -302,25 +316,24 @@ class MTPTracker:
         )
         embedded = embed(inputs)
         if previous is None and at == start - 1:
-            self.head(streams[:, :1], embedded[:, :1], head_cache)
+            self.head.remember(streams[:, :1], embedded[:, :1], head_cache)
         if previous is not None:
             pair_streams = mx.concatenate([previous, streams[:, :-1]], axis=1)
             pair_tokens = embedded
         else:
             pair_streams, pair_tokens = streams[:, :-1], embedded[:, 1:]
         if pair_streams.shape[1] > 0:
-            # Only the cache is used: evaluating it skips the layer's MoE and the mixer
-            self.head(pair_streams, pair_tokens, head_cache)
+            self.head.remember(pair_streams, pair_tokens, head_cache)
         kept = range(max(0, length - self.RING), length)
         self.recent = [(p, h) for p, h in self.recent if p < start]
         self.recent = (
             self.recent + [(start + i, streams[:, i : i + 1]) for i in kept]
         )[-self.RING :]
-        # The indexer's pooled keys too: the head's attention rebuilds them lazily on
-        # every call and nothing else evaluates them here (only the cache is used), so on
-        # plain decode steps the unevaluated chain would grow a step per token and keep a
-        # whole index_keys buffer alive per completed block (~3.9 MiB a token at 63k
-        # context on Qwen4-35B-A3B), until the GPU runs out of memory
+        # The indexer's pooled keys too: every call extends them lazily and nothing else
+        # evaluates them here, so on plain decode steps the unevaluated chain would grow a
+        # step per token and keep a whole index_keys buffer alive per completed block
+        # (~3.9 MiB a token at 63k context on Qwen4-35B-A3B), until the GPU runs out of
+        # memory
         mx.async_eval(
             *[
                 a

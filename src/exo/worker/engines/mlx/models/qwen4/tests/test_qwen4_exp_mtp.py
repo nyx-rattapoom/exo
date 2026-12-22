@@ -6,6 +6,7 @@ generator/mtp_speculative.py), on the tiny model of test_qwen4_exp.py:
 - the converted head loads, and attaches only when its file is present; without it the
   checkpoint's own head (an MTPLX sidecar or oQ's mtp.* tensors) loads, gains unfolded;
 - the head's cache follows the trunk's through chunked prefill;
+- which it does without running the head's attention, and leaves the same bits;
 - plain decode steps past the indexer's budget keep the head's memory flat;
 - speculative greedy decoding gives the plain greedy tokens whether every draft is kept,
   none is, or some are.
@@ -26,7 +27,7 @@ from mlx_lm.models.cache import ArraysCache
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.worker.engines.mlx.generator import mtp_speculative
-from exo.worker.engines.mlx.models.qwen4 import qwen4_exp_mtp
+from exo.worker.engines.mlx.models.qwen4 import qwen4_exp, qwen4_exp_mtp
 from exo.worker.engines.mlx.models.qwen4.qwen4_exp import (
     Model,
     QSAKVCache,
@@ -420,10 +421,77 @@ def test_the_heads_cache_follows_chunked_prefill(tmp_path: Path) -> None:
     assert _close(head_cache.keys[..., :61, :], want.keys[..., :61, :])
 
 
+def _head_cache_bits(cache: QSAKVCache) -> list[mx.array]:
+    assert cache.keys is not None and cache.values is not None
+    assert cache.index_keys is not None and cache.pooled is not None
+    assert cache.pooled_from is cache.index_keys
+    end = cache.offset
+    return [
+        cache.keys[:, :, :end],
+        cache.values[:, :, :end],
+        cache.index_keys[:, :end],
+        cache.pooled[:, : cache.pooled_blocks],
+    ]
+
+
+def test_the_head_remembers_a_prompt_without_attending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prefill and plain decode steps only need the head's cache. It must be, bit for bit,
+    the one the head's whole forward leaves, and so must the drafts made from it."""
+    model = _with_head(tmp_path)
+    tracker = model.language_model.mtp
+    assert tracker is not None
+    head = tracker.head
+    rng = np.random.default_rng(12)
+    tokens = mx.array(rng.integers(0, 240, size=(1, 300)))
+    streams = mx.array(rng.normal(size=(1, 2, 256))).astype(mx.float32)
+    # Slices of 16 query rows, as at long context: attending would evaluate each
+    monkeypatch.setattr(qwen4_exp, "_ATTN_SLICE_BYTES", 1)
+    attended: list[int] = []
+    attention = head.layers[0].self_attn
+    real_attend = qwen4_exp.Attention.__call__
+
+    def attend(
+        self: qwen4_exp.Attention,
+        x: mx.array,
+        mask: qwen4_exp.AttentionMask,
+        cache: QSAKVCache | None,
+    ) -> mx.array:
+        if self is attention:
+            attended.append(int(x.shape[1]))
+        return real_attend(self, x, mask, cache)
+
+    monkeypatch.setattr(qwen4_exp.Attention, "__call__", attend)
+
+    def read(chunks: Sequence[int]) -> list[mx.array]:
+        cache, start = model.make_cache(), 0
+        for length in chunks:
+            mx.eval(model(tokens[:, start : start + length], cache))
+            start += length
+        remembered = cache[-1]
+        assert isinstance(remembered, QSAKVCache) and remembered.offset == 299
+        bits = _head_cache_bits(remembered)
+        remembered.trim(5)  # as for drafts that were not kept
+        draft = tracker.draft(model.language_model, streams, tokens[0, :2], remembered)
+        chained = tracker.chain(model.language_model, 7, 1, remembered)
+        return [*bits, *draft, *chained, *_head_cache_bits(remembered)]
+
+    for chunks in ([200, 100], [128, 72, 95, 1, 2, 1, 1], [3] * 100):
+        attended.clear()
+        got = read(chunks)
+        assert attended == [2, 1], chunks  # the draft and the chained one only
+        with monkeypatch.context() as patch:
+            patch.setattr(Qwen4ExpMTP, "remember", Qwen4ExpMTP.__call__)
+            want = read(chunks)
+        assert len(got) == len(want)
+        assert all(_same(a, b) for a, b in zip(got, want, strict=True)), chunks
+
+
 def test_plain_decode_steps_keep_the_heads_memory_flat(tmp_path: Path) -> None:
     """Plain decode steps (a request with an image or asking for logprobs, which the
     speculative loop refuses) keep the head's cache in step through observe. Past the
-    indexer's budget the head's attention rebuilds its pooled keys lazily on each of them,
+    indexer's budget each of them extends the head's pooled keys lazily,
     and nothing but observe evaluates them: left unevaluated, their chain kept one whole
     index_keys buffer alive per completed block, until the GPU ran out of memory."""
     model = _with_head(tmp_path)
