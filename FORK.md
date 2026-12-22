@@ -238,6 +238,13 @@ in parentheses where it differs.
   32k (in the dense chunks, cause not found), +10 % at 64k, +49 % at 128k and +81 % at 160k (time to first token 20.5 →
   11.4 min); peak memory, decode and Ornith were unchanged. Gated by `test_qwen4_exp_sliced_prefill.py` (parity with the
   dense path across chunk and part boundaries, at the threshold edge and on two pipeline stages).
+- **Prefill leaves out what nobody reads** (`sharding/pipeline.py` `patch_pipeline_model`, `models/qwen4/qwen4_exp_mtp.py`
+  `Qwen4ExpMTP.remember`; 2026-12-22; not upstream) — two pieces of work were done for every prompt chunk and thrown
+  away. The last cache entry depended on the chunk's logits, so every pipeline rank computed the scores of the whole
+  vocabulary at every prompt token (1 GB per 2,048 tokens on Qwen4); during prefill it no longer does, for any model:
+  the layers evaluate their own sends and receives. And the MTP head ran its attention to fill its cache (evaluated part
+  by part at long context); `observe` now only stores the cache rows. Same bits: caches, logits, drafts and tokens.
+  Gated by `test_prefill_logits.py` and `test_qwen4_exp_mtp.py`; the speed and memory at 128k are not measured yet.
 - **Fused MoE router** (`engines/mlx/moe_router.py`, `patches/fused_moe_router.py`, `models/qwen4/qwen4_exp.py`
   `SparseMoeBlock`; 2026-12-08; after oMLX `patches/qwen35_moe_router.py`; not upstream) — for rows of up to 8 (decode
   and MTP verify) on a Metal GPU stream, one `mx.fast.metal_kernel` launch per row, on that stream, does the top-k,
