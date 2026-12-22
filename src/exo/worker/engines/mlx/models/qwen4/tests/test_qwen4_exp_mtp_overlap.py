@@ -13,6 +13,7 @@ Conversations go through mlx_generate and its prefix cache: whatever the first t
 second one must be, bit for bit, what it is after a first turn on the loop without overlap.
 """
 
+import importlib
 import json
 import multiprocessing
 import os
@@ -92,6 +93,8 @@ class Run:
     switched_on: tuple[bool, bool] = (True, True)
     only_seed: int | None = None
     seed: int | None = None
+    # What the ranks' environment says of EXO_MTP_OVERLAP, instead of the two above
+    environment: Literal["unset", "0", "1", "seed:5"] | None = None
 
 
 # A conversation: its prompt has a turn's header at TURN_AT, where prefill checkpoints
@@ -263,10 +266,17 @@ def _one_run(
 ) -> Report:
     report = Report()
     forwards = [0]
+    if run.environment is not None:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.delenv("EXO_MTP_OVERLAP", raising=False)
+            if run.environment != "unset":
+                patch.setenv("EXO_MTP_OVERLAP", run.environment)
+            importlib.reload(mtp_overlap)
     with pytest.MonkeyPatch.context() as patch:
         _gates(run, patch)
-        patch.setattr(mtp_overlap, "_ON", run.switched_on[rank])
-        patch.setattr(mtp_overlap, "_ONLY_SEED", run.only_seed)
+        if run.environment is None:
+            patch.setattr(mtp_overlap, "_ON", run.switched_on[rank])
+            patch.setattr(mtp_overlap, "_ONLY_SEED", run.only_seed)
         if rank == 1 and run.guesses != "the head's":
             _stand_in(model, plain, run.guesses, patch)
         _record(model, report, patch)
@@ -657,6 +667,20 @@ def test_only_a_switch_on_both_ranks_overlaps() -> None:
     ]
     runs.append(Run(loop="speculative", only_seed=5))  # not the request's seed
     runs.append(Run(only_seed=5, seed=5))
+    for run, (first, last) in zip(runs, _on_two_ranks(runs), strict=True):
+        assert first.mode == last.mode == run.loop
+
+
+def test_the_environment_switches_it() -> None:
+    """Off unless EXO_MTP_OVERLAP says so, and 1 is for every request, seeded or not."""
+    runs = [
+        Run(loop="speculative", environment="unset"),
+        Run(loop="speculative", environment="0"),
+        Run(environment="1"),
+        Run(environment="1", seed=5),
+        Run(loop="speculative", environment="seed:5"),
+        Run(environment="seed:5", seed=5),
+    ]
     for run, (first, last) in zip(runs, _on_two_ranks(runs), strict=True):
         assert first.mode == last.mode == run.loop
 

@@ -265,6 +265,31 @@ in parentheses where it differs.
   plain ops everywhere. Measured on the two-node cluster: decode +1.8 % tok/s (+2.1 % at 4k, +1.2 % at 32k, +1.6 % at
   128k), outputs bit-identical on all 18 checks, no memory, prefill or load-time cost. Gated by
   `test_qwen4_exp_hc_compile.py` (compiled vs plain at rows 1-4, the kill switch, a weight update after tracing).
+- **Overlapped Qwen4 MTP decode** (`generator/mtp_overlap.py`; `sharding/pipeline.py` `receive_ahead`, `one_way`;
+  `models/qwen4/qwen4_exp.py` `spec_snapshot`/`spec_restore`; 2026-12-22; not upstream; fork issue #46) — opt-in with
+  `EXO_MTP_OVERLAP=1`, set on both nodes; unset or `0` keeps the loop where the two pipeline stages take turns. The
+  first stage starts the next step on the drafter's guessed tokens while the last stage still checks the current one. A
+  right guess stands; a wrong one is undone whole and the real step runs. The drafter stays on the last stage. Eligible
+  is what decodes speculatively on Qwen4 across two pipeline stages over MLX's ring; everything else (JACCL, images,
+  logprobs, one node, a node without the switch) decodes as before. Kept tokens are the main model's own samples; the
+  mix of 1, 2 and 3-row steps differs, and with it the rounding, so greedy text can differ in wording.
+  `EXO_MTP_OVERLAP=seed:N` overlaps only requests with seed N (to compare both loops on one load),
+  `EXO_MTP_OVERLAP_ROWS` (2) and `EXO_MTP_OVERLAP_MIN_P` (0.2) set an early step's rows and the least chance to start one.
+  Launch line of our two-node cluster (the first four variables are the ones it had before):
+
+  ```
+  env MLX_SDPA_BLOCKS=1024 MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=500 EXO_NGRAM_PACKED=1 EXO_MLX_MEMORY_LIMIT_GB=20 EXO_MTP_OVERLAP=1 ~/exo-current/bin/exo -v --no-fast-synch
+  ```
+
+  Measured on that cluster (2026-12-22, oQ4h, 512 tokens, one run per prompt and loop), decode tok/s against the loop
+  without overlap: +11.6 % at 4k (6 prompts: code +16.2 %, prose +7.1 %), +11.7 % at 32k (2), +8.9 % at 128k (2),
+  +12.4 % sampled at 4k (2), +2.6 % in Thai (2; within the noise, the drafter is rarely sure there). No prompt got
+  slower. MLX peak at 128k: +0.1 GB between requests with the whole prompt cached; 18.4 GB at most. The main model's own
+  first choice agrees with the text as often as without overlap (4k: 96.7 % against 96.1 %; 32k prose and Thai: 92.9 %
+  against 93.6 %, one Thai answer 3 points lower). A follow-up turn after a finished and after a cancelled answer
+  reused the prefix cache. Not tested live: thinking on, tool calls, many hours of use. Gated by
+  `test_qwen4_exp_mtp_overlap.py` (two processes over the ring: every wrong guess undone bit for bit, a request ending
+  anywhere, the next turn from the prefix cache, a lost peer, the switch).
 - **Qwen4 oQh v2 (trellis) checkpoints** (`engines/mlx/trellis/`, `models/qwen4/trellis.py`, `qwen4_exp.py` `sanitize`,
   `loading.py`, `sharding.py`; 2026-12-11; ported from oMLX at jundot/omlx `5872dbca`, Apache-2.0, FITQ codes CC BY 4.0;
   not upstream) — a Qwen4 checkpoint whose config carries `omlx_oqh.version` 2 and whose matrices are stored as trellis
@@ -390,6 +415,7 @@ the source of truth for anything operational.
 |---|---|
 | Running closure | built from this branch's head (the merge of upstream `a60b9569`), independently on both nodes to the same store path. Store paths live in the operator notes, not here: this file is flake source, so naming a hash here would change it |
 | One-step rollback | `~/exo-rollback-0pwl4ryv` → the build from `5a1d5d15` (tag `backup/internal-use-5a1d5d15`); next back `~/exo-rollback-prf6kjvg` → `e1dcc398`. `~/exo-rollback-*`, `~/exo-prev` and `~/exo-archive-*` roots hold the older builds |
+| Launch variables | see "Overlapped Qwen4 MTP decode" above for the full line; `EXO_MTP_OVERLAP=1` must be set on both nodes |
 | Deploy step | re-point the `~/exo-current` GC root and restart the `exo` tmux session on both nodes; the supervisor resolves the binary through that symlink. Roll back both nodes together: the `build_id` gate keeps mixed builds apart |
 
 ## Installing / building

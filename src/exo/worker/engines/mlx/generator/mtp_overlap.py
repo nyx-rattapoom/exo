@@ -1,5 +1,5 @@
-"""Speculative decoding with the two pipeline stages overlapped (prototype, off unless
-``EXO_MTP_OVERLAP=1`` on both nodes).
+"""Speculative decoding with the two pipeline stages overlapped. Off unless
+``EXO_MTP_OVERLAP=1`` on both nodes.
 
 In mtp_speculative.py's loop the stages take turns: while one runs its layers the other's
 GPU is idle. Here the first stage starts step k + 1 on tokens the drafter guesses while the
