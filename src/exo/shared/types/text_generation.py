@@ -12,6 +12,9 @@ from exo.shared.logging import logger
 from exo.shared.types.common import ModelId, TruncatingString
 
 MessageRole = Literal["user", "assistant", "system", "developer", "tool"]
+# Whether the model may call a tool, must or must not. A named function is "required" with
+# only that tool offered (see exo.api.tool_choice).
+ToolChoice = Literal["none", "auto", "required"]
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
 # How a model wants prior-turn reasoning content handled. Drives both the
 # server-side encoder (drop vs keep) and the integration configs we emit
@@ -113,6 +116,8 @@ class TextGenerationTaskParams(BaseModel, frozen=True):
     # stream reads those parts
     stream_tool_calls: bool = False
     tools: list[dict[str, Any]] | None = None
+    tool_choice: ToolChoice = "auto"
+    parallel_tool_calls: bool = True
     bench: bool = False
     use_prefix_cache: bool = False
     top_k: int | None = None

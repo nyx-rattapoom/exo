@@ -46,7 +46,10 @@
                     "frequencyPenalty": null,
                     "thinking": null,
                     "nonThinking": null
-                  }
+                  },
+                  "weightsRepo": "",
+                  "mtp": null,
+                  "ngramTable": ""
                 },
                 "deviceRank": 0,
                 "worldSize": 2,
@@ -97,7 +100,10 @@
                     "frequencyPenalty": null,
                     "thinking": null,
                     "nonThinking": null
-                  }
+                  },
+                  "weightsRepo": "",
+                  "mtp": null,
+                  "ngramTable": ""
                 },
                 "deviceRank": 1,
                 "worldSize": 2,
@@ -165,7 +171,10 @@
                     "frequencyPenalty": null,
                     "thinking": null,
                     "nonThinking": null
-                  }
+                  },
+                  "weightsRepo": "",
+                  "mtp": null,
+                  "ngramTable": ""
                 },
                 "deviceRank": 0,
                 "worldSize": 1,
@@ -245,7 +254,10 @@
                   "frequencyPenalty": null,
                   "thinking": null,
                   "nonThinking": null
-                }
+                },
+                "weightsRepo": "",
+                "mtp": null,
+                "ngramTable": ""
               },
               "deviceRank": 0,
               "worldSize": 2,
@@ -306,7 +318,10 @@
                   "frequencyPenalty": null,
                   "thinking": null,
                   "nonThinking": null
-                }
+                },
+                "weightsRepo": "",
+                "mtp": null,
+                "ngramTable": ""
               },
               "deviceRank": 0,
               "worldSize": 1,
@@ -366,7 +381,10 @@
                   "frequencyPenalty": null,
                   "thinking": null,
                   "nonThinking": null
-                }
+                },
+                "weightsRepo": "",
+                "mtp": null,
+                "ngramTable": ""
               },
               "deviceRank": 0,
               "worldSize": 1,
@@ -456,7 +474,10 @@
                   "frequencyPenalty": null,
                   "thinking": null,
                   "nonThinking": null
-                }
+                },
+                "weightsRepo": "",
+                "mtp": null,
+                "ngramTable": ""
               },
               "deviceRank": 0,
               "worldSize": 1,
@@ -546,7 +567,10 @@
                   "frequencyPenalty": null,
                   "thinking": null,
                   "nonThinking": null
-                }
+                },
+                "weightsRepo": "",
+                "mtp": null,
+                "ngramTable": ""
               },
               "deviceRank": 0,
               "worldSize": 1,
@@ -588,7 +612,10 @@
           "temperature": null,
           "top_p": null,
           "stream": false,
+          "stream_tool_calls": false,
           "tools": null,
+          "tool_choice": "auto",
+          "parallel_tool_calls": true,
           "bench": false,
           "use_prefix_cache": false,
           "top_k": null,
@@ -750,7 +777,10 @@
           "frequencyPenalty": null,
           "thinking": null,
           "nonThinking": null
-        }
+        },
+        "weightsRepo": "",
+        "mtp": null,
+        "ngramTable": ""
       },
       "revision": 0,
       "hold": null,
@@ -808,7 +838,10 @@
           "frequencyPenalty": null,
           "thinking": null,
           "nonThinking": null
-        }
+        },
+        "weightsRepo": "",
+        "mtp": null,
+        "ngramTable": ""
       },
       "revision": 0,
       "hold": null,

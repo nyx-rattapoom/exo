@@ -37,6 +37,8 @@ GenerationErrorCode = Literal[
     "context_length_exceeded",
     # The request can't be run as it is (its chat template can't render it, say)
     "invalid_request",
+    # The model answered in text although tool_choice required a tool call (Groq's code)
+    "tool_use_failed",
 ]
 
 DEVICE_DISCONNECTED = (
@@ -90,6 +92,9 @@ MODEL_NOT_READY = "The model is not ready yet: "
 CONTEXT_LENGTH_EXCEEDED = "This model's maximum context length is "
 # Followed by what was wrong with the request
 INVALID_REQUEST = "This request can't be run on this model: "
+TOOL_NOT_CALLED = (
+    "tool_choice requires a tool call, but the model answered without a valid one."
+)
 # Followed by the model's name: no instance of the model to send a request to (one deleted just
 # after the API checked for it)
 NO_INSTANCE_FOR_MODEL = "No instance found for model "
@@ -109,6 +114,7 @@ _CODES: dict[str, GenerationErrorCode] = {
     MODEL_STALLED: "model_stalled",
     MODEL_FAILED: "model_failed",
     INTERRUPTED: "interrupted",
+    TOOL_NOT_CALLED: "tool_use_failed",
 }
 _PREFIX_CODES: tuple[tuple[str, GenerationErrorCode], ...] = (
     (MODEL_FAILED_BECAUSE, "model_failed"),

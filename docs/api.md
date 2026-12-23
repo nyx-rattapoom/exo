@@ -277,6 +277,8 @@ Executes a chat completion request using an OpenAI-compatible schema. Supports s
 * `seed`: integer (optional) - Random seed for reproducibility
 * `enable_thinking`: boolean (optional) - Enable thinking mode for capable models (DeepSeek V3.1, Qwen3, GLM-4.7)
 * `tools`: array (optional) - Tool definitions for function calling
+* `tool_choice`: string or object (optional) - `auto` (default), `none`, `required`, or `{"type": "function", "function": {"name": "..."}}`. The model is offered only the tools it may call and told when it must call one, but what it writes isn't constrained: if it still answers in text, the request fails with the code `tool_use_failed`. The Claude and Responses APIs take theirs the same way
+* `parallel_tool_calls`: boolean (optional) - With `false`, a reply has at most one tool call
 * `logprobs`: boolean (optional) - Return log probabilities
 * `top_logprobs`: integer (optional) - Number of top log probabilities to return
 
@@ -340,6 +342,7 @@ data: [DONE]
 | `model_not_ready` | The model isn't ready to serve yet (with a `503`; see below) |
 | `context_length_exceeded` | The prompt and `max_tokens` don't fit in the model's context (see below) |
 | `invalid_request` | The request can't be run on this model, such as one its chat template can't render |
+| `tool_use_failed` | The model answered in text although `tool_choice` required a tool call (with a `400`) |
 
 Errors without a known cause have the HTTP status (`500`) as their `code`.
 

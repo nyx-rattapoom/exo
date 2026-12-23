@@ -6,10 +6,12 @@ from typing import Any, cast
 
 from exo.api.adapters.claude import (
     ClaudeMessagesResponse,
+    claude_request_to_text_generation,
     collect_claude_response,
     generate_claude_stream,
 )
 from exo.api.types import ToolCallItem
+from exo.api.types.claude_api import ClaudeMessagesRequest
 from exo.shared.types.chunks import ErrorChunk, TokenChunk, ToolCallChunk
 from exo.shared.types.common import CommandId, ModelId
 
@@ -278,3 +280,73 @@ class TestGenerateClaudeStreamToolUse:
         stop_indices = [e["index"] for e in block_stops]
         assert 0 in stop_indices
         assert 1 in stop_indices
+
+
+async def test_a_call_kept_from_a_reply_cut_off_by_max_tokens():
+    """The reply ended at max_tokens, in the call after this one"""
+    chunk = ToolCallChunk(
+        model=MODEL,
+        usage=None,
+        tool_calls=[ToolCallItem(id="a", name="get_weather", arguments="{}")],
+        finish_reason="length",
+    )
+
+    response = await _collect_response(COMMAND_ID, "m", _chunks_to_stream([chunk]))
+    events = [
+        event
+        async for event in generate_claude_stream(
+            COMMAND_ID, "m", _chunks_to_stream([chunk])
+        )
+    ]
+
+    assert response.stop_reason == "max_tokens"
+    assert [block.type for block in response.content] == ["tool_use"]
+    (ending,) = [e for e in _parse_sse_events(events) if e["type"] == "message_delta"]
+    assert ending["delta"]["stop_reason"] == "max_tokens"
+
+
+async def test_an_image_in_a_tool_result_keeps_its_place():
+    def image(data: str) -> dict[str, Any]:
+        source = {"type": "base64", "media_type": "image/png", "data": data}
+        return {"type": "image", "source": source}
+
+    params = await claude_request_to_text_generation(
+        ClaudeMessagesRequest.model_validate(
+            {
+                "model": MODEL,
+                "max_tokens": 9,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "one",
+                                "content": [
+                                    {"type": "text", "text": "Saved."},
+                                    image("AA"),
+                                ],
+                            },
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "two",
+                                "content": "ok",
+                            },
+                        ],
+                    },
+                    {"role": "user", "content": [image("BB")]},
+                ],
+            }
+        )
+    )
+
+    assert params.chat_template_messages == [
+        {
+            "role": "tool",
+            "tool_call_id": "one",
+            "content": [{"type": "text", "text": "Saved."}, {"type": "image"}],
+        },
+        {"role": "tool", "tool_call_id": "two", "content": "ok"},
+        {"role": "user", "content": [{"type": "image"}]},
+    ]
+    assert [str(picture) for picture in params.images] == ["AA", "BB"]

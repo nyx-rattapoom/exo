@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 from exo.api.collected_response import GenerationFailedError, request_error
+from exo.api.tool_choice import with_tool_choice
 from exo.api.types import (
     ChatCompletionChoice,
     ChatCompletionMessage,
@@ -144,6 +145,8 @@ async def chat_request_to_text_generation(
                     "role": msg.role,
                     "content": multimodal_content,
                 }
+                if msg.tool_call_id is not None:
+                    multimodal_msg["tool_call_id"] = msg.tool_call_id
                 if msg.reasoning_content is not None:
                     multimodal_msg["reasoning_content"] = msg.reasoning_content
                 chat_template_messages.append(multimodal_msg)
@@ -157,7 +160,7 @@ async def chat_request_to_text_generation(
         request.reasoning_effort, request.enable_thinking
     )
 
-    return TextGenerationTaskParams(
+    params = TextGenerationTaskParams(
         model=request.model,
         input=input_messages
         if input_messages
@@ -185,6 +188,7 @@ async def chat_request_to_text_generation(
         frequency_penalty=request.frequency_penalty,
         images=images,
     )
+    return with_tool_choice(params, request.tool_choice, request.parallel_tool_calls)
 
 
 def chunk_to_response(
@@ -378,7 +382,7 @@ async def generate_chat_stream(
                         command_id,
                         chunk.model,
                         _rest_of_tool_calls(chunk.tool_calls, streamed),
-                        finish_reason="tool_calls",
+                        finish_reason=chunk.finish_reason,
                         usage=None if include_usage else last_usage,
                     )
                 else:
@@ -396,7 +400,7 @@ async def generate_chat_stream(
                                         for i, tool in enumerate(chunk.tool_calls)
                                     ],
                                 ),
-                                finish_reason="tool_calls",
+                                finish_reason=chunk.finish_reason,
                             )
                         ],
                         usage=None if include_usage else last_usage,

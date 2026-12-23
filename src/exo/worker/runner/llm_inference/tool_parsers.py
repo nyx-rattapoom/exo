@@ -3,6 +3,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, Literal, cast
 
 from exo.api.types import ToolCallItem
@@ -79,22 +80,97 @@ def _json_type_matches(value: Any, expected_type: str) -> bool:  # pyright: igno
     return False
 
 
-def _coerce_tool_arg_with_schema(value: Any, schema: dict[str, Any]) -> Any:  # pyright: ignore[reportAny]
+# The one rule for a value whose schema allows several types (anyOf, a type list, a $ref to
+# either, ...): what the model wrote stays text wherever text is allowed, and otherwise gets
+# the type the schema leaves for it. So "5" is 5 for an optional integer, and "5" for a
+# string or null. The word null is no value where the schema allows null or the argument
+# may be left out, and text where text is required (_typed_parameter).
+def _allowed_types(
+    schema: object, root: dict[str, Any], depth: int = 0
+) -> dict[str, dict[str, Any]] | None:
+    """The JSON types a schema allows, each with the part of the schema that describes it;
+    None if the schema doesn't say. `root` is the schema that a $ref points into."""
+    if not isinstance(schema, dict) or depth > _MAX_SCHEMA_DEPTH:
+        return None
+    schema = cast(dict[str, Any], schema)
+    declared = cast(object, schema.get("type"))
+    if isinstance(declared, (str, list)):
+        kinds = (
+            [declared] if isinstance(declared, str) else cast(list[object], declared)
+        )
+        declared_types = {str(kind): {**schema, "type": str(kind)} for kind in kinds}
+        if schema.get("nullable") is True:
+            declared_types["null"] = {"type": "null"}
+        return declared_types or None
+
+    reference = cast(object, schema.get("$ref"))
+    if isinstance(reference, str):
+        return _allowed_types(_referenced(reference, root), root, depth + 1)
+
+    for word in ("anyOf", "oneOf"):
+        options = cast(object, schema.get(word))
+        if isinstance(options, list) and options:
+            allowed: dict[str, dict[str, Any]] = {}
+            for option in cast(list[object], options):
+                option_types = _allowed_types(option, root, depth + 1)
+                if option_types is None:
+                    return None
+                for kind, part in option_types.items():
+                    # Two objects, say: which of them is meant can't be told
+                    allowed[kind] = {"type": kind} if kind in allowed else part
+            return allowed
+
+    for option in cast(list[object], schema.get("allOf") or []):
+        if (option_types := _allowed_types(option, root, depth + 1)) is not None:
+            return option_types
+
+    values = cast(list[object], schema.get("enum") or [])
+    if "const" in schema:
+        values = [cast(object, schema["const"])]
+    return {
+        kind: {"type": kind}
+        for value in values
+        for kind in _JSON_TYPES
+        if _json_type_matches(value, kind)
+    } or None
+
+
+_MAX_SCHEMA_DEPTH = 16
+_JSON_TYPES = ("string", "integer", "number", "boolean", "null", "array", "object")
+
+
+def _referenced(reference: str, root: dict[str, Any]) -> object:
+    """What a $ref within the same schema ("#/$defs/Name") points to, None if nothing"""
+    if not reference.startswith("#/"):
+        return None
+    target: object = root
+    for key in reference.removeprefix("#/").split("/"):
+        if not isinstance(target, dict):
+            return None
+        target = cast(dict[str, object], target).get(
+            key.replace("~1", "/").replace("~0", "~")
+        )
+    return target
+
+
+def _coerce_tool_arg_with_schema(  # pyright: ignore[reportAny]
+    value: Any,  # pyright: ignore[reportAny]
+    schema: dict[str, Any],
+    root: dict[str, Any],
+) -> Any:
     schema_type = schema.get("type")
 
-    if isinstance(schema_type, list):
-        for candidate in schema_type:  # pyright: ignore[reportUnknownVariableType]
-            if not isinstance(candidate, str):
-                continue
-            if candidate == "null" and value is None:
-                return None
-            candidate_schema = {**schema, "type": candidate}
-            coerced = _coerce_tool_arg_with_schema(value, candidate_schema)  # pyright: ignore[reportAny]
-            if _json_type_matches(coerced, candidate):
-                return coerced  # pyright: ignore[reportAny]
-        return value  # pyright: ignore[reportAny]
-
     if not isinstance(schema_type, str):
+        allowed = _allowed_types(schema, root) or {}
+        # A value that is right as it is stays so: text isn't made into a number because
+        # the schema happens to name the number first
+        for kind, part in allowed.items():
+            if _json_type_matches(value, kind):
+                return _coerce_tool_arg_with_schema(value, part, root)  # pyright: ignore[reportAny]
+        for kind, part in allowed.items():
+            coerced = _coerce_tool_arg_with_schema(value, part, root)  # pyright: ignore[reportAny]
+            if _json_type_matches(coerced, kind):
+                return coerced  # pyright: ignore[reportAny]
         return value  # pyright: ignore[reportAny]
 
     if schema_type == "object":
@@ -114,7 +190,7 @@ def _coerce_tool_arg_with_schema(value: Any, schema: dict[str, Any]) -> Any:  # 
             return parsed  # pyright: ignore[reportUnknownVariableType]
         return {
             key: (
-                _coerce_tool_arg_with_schema(prop_value, prop_schema)  # pyright: ignore[reportUnknownArgumentType]
+                _coerce_tool_arg_with_schema(prop_value, prop_schema, root)  # pyright: ignore[reportUnknownArgumentType]
                 if isinstance(prop_schema, dict)
                 else prop_value
             )
@@ -136,7 +212,10 @@ def _coerce_tool_arg_with_schema(value: Any, schema: dict[str, Any]) -> Any:  # 
         item_schema = schema.get("items")
         if not isinstance(item_schema, dict):
             return parsed  # pyright: ignore[reportUnknownVariableType]
-        return [_coerce_tool_arg_with_schema(item, item_schema) for item in parsed]  # type: ignore
+        return [
+            _coerce_tool_arg_with_schema(item, cast(dict[str, Any], item_schema), root)
+            for item in cast(list[object], parsed)
+        ]
 
     if schema_type == "integer":
         if isinstance(value, bool):
@@ -213,7 +292,7 @@ def _coerce_tool_calls_to_schema(
             coerced_calls.append(tool_call)
             continue
 
-        coerced_args = _coerce_tool_arg_with_schema(parsed_args, schema)  # pyright: ignore[reportAny]
+        coerced_args = _coerce_tool_arg_with_schema(parsed_args, schema, schema)  # pyright: ignore[reportAny]
         if not isinstance(coerced_args, dict):
             coerced_calls.append(tool_call)
             continue
@@ -354,10 +433,10 @@ def _parse_xml_with_schema(
         arguments[opening_tag.group(1).strip()] = _closed_parameter_value(
             body[opening_tag.end() : value_end]
         )
-    properties = _tool_properties(name, tools)
+    parameters_schema = _tool_parameters(name, tools)
     try:
         typed_arguments = {
-            key: _convert_qwen3_coder_value(value, properties.get(key))
+            key: _typed_parameter(key, value, parameters_schema)
             for key, value in arguments.items()
         }
     except Exception:
@@ -382,24 +461,47 @@ def _closed_parameter_value(value: str) -> str:
     return closed_value.removeprefix("\n")
 
 
-def _tool_properties(name: str, tools: list[dict[str, Any]]) -> dict[str, Any]:
-    for tool in tools:
-        function = cast(object, tool.get("function"))
-        if (
-            isinstance(function, dict)
-            and cast(dict[str, object], function).get("name") == name
-        ):
-            parameters = cast(dict[str, object], function).get("parameters")
-            if isinstance(parameters, dict):
-                properties = cast(dict[str, object], parameters).get("properties")
-                if isinstance(properties, dict):
-                    return cast(dict[str, Any], properties)
-    return {}
-
-
 _string_types = {"string", "str", "text", "varchar", "char", "enum"}
 _bool_types = {"boolean", "bool", "binary"}
 _object_types = {"object", "array", "arr"}
+
+
+def _typed_parameter(name: str, value: str, parameters: dict[str, Any]) -> object:
+    """The value of a parameter as its schema types it (see _allowed_types for the rule).
+    What is no literal in JSON or Python ("007", say) is still text here:
+    _coerce_tool_arg_with_schema, which reads the value next, types it."""
+    properties = cast(dict[str, object], parameters.get("properties") or {})
+    schema = properties.get(name)
+    allowed = _allowed_types(schema, parameters)
+    is_null = value.lower() == "null"
+    if (
+        is_null
+        and allowed is not None
+        and "string" in allowed
+        and "null" not in allowed
+        and name in cast(list[object], parameters.get("required") or [])
+    ):
+        return value
+    if allowed is None or isinstance(cast(dict[str, object], schema).get("type"), str):
+        return cast(object, _convert_qwen3_coder_value(value, schema))
+    if is_null:
+        return None
+    if "string" in allowed:
+        return value
+    return _decoded_literal(value)
+
+
+def _decoded_literal(value: str) -> object:
+    """What a value reads as in JSON or, as models also write it, in Python; the text
+    itself if it is neither, or nothing that JSON can hold"""
+    for decode in (partial(json.loads, strict=False), ast.literal_eval):
+        try:
+            decoded = cast(object, decode(value))
+            json.dumps(decoded, allow_nan=False)
+        except (ValueError, SyntaxError, TypeError):
+            continue
+        return decoded
+    return value
 
 
 def _convert_qwen3_coder_value(value: str, schema: Any) -> Any:  # pyright: ignore[reportAny]
@@ -677,17 +779,16 @@ class XmlToolCallArgumentStream:
         isn't the start of what the schema parser makes of it"""
         value = _closed_parameter_value("".join(parameter.raw_parts))
         try:
-            typed = cast(
-                object,
-                _convert_qwen3_coder_value(value, self._properties.get(parameter.name)),
-            )
+            typed = _typed_parameter(parameter.name, value, self._parameters_schema)
         except Exception:
             # _parse_xml_with_schema gives up on the call, and another parser reads it
             return False
         coerced = cast(
             dict[str, object],
             _coerce_tool_arg_with_schema(
-                {parameter.name: typed}, self._parameters_schema
+                {parameter.name: typed},
+                self._parameters_schema,
+                self._parameters_schema,
             ),
         )
         value_json = json.dumps(coerced[parameter.name])

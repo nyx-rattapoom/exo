@@ -764,6 +764,33 @@ def render_chat_template(
     return prompt
 
 
+def tool_result_text(parts: list[dict[str, Any]]) -> str:
+    return "\n".join(str(part["text"]) for part in parts if part.get("type") == "text")  # pyright: ignore[reportAny]
+
+
+def _tool_results_as_text(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The messages with each picture in a tool's result replaced by a note: this prompt is
+    for a model that isn't shown any (vision.vision_prompt makes the one that shows them),
+    and many templates take only text from a tool"""
+
+    def as_text(msg: dict[str, Any]) -> dict[str, Any]:
+        content = cast(object, msg.get("content"))
+        if msg.get("role") != "tool" or not isinstance(content, list):
+            return msg
+        noted = [
+            {"type": "text", "text": _IMAGE_NOT_SHOWN}
+            if part.get("type") == "image"
+            else part
+            for part in cast(list[dict[str, Any]], content)
+        ]
+        return {**msg, "content": tool_result_text(noted)}
+
+    return [as_text(msg) for msg in messages]
+
+
+_IMAGE_NOT_SHOWN = "[image: not shown, this model reads only text]"
+
+
 def apply_chat_template(
     tokenizer: TokenizerWrapper,
     task_params: TextGenerationTaskParams,
@@ -785,7 +812,9 @@ def apply_chat_template(
                 continue
             messages.append({"role": msg.role, "content": msg.content})
 
-    prompt = render_chat_template(tokenizer, messages, task_params, model_type)
+    prompt = render_chat_template(
+        tokenizer, _tool_results_as_text(messages), task_params, model_type
+    )
     logger.debug(prompt)
 
     return prompt

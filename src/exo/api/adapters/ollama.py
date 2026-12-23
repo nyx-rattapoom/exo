@@ -218,7 +218,7 @@ async def generate_ollama_chat_stream(
                         thinking="".join(thinking_parts) if thinking_parts else None,
                     ),
                     done=True,
-                    done_reason="tool_call",
+                    done_reason=_map_done_reason(chunk.finish_reason),
                     prompt_eval_count=prompt_eval,
                     eval_count=eval_count,
                 )

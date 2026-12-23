@@ -42,7 +42,8 @@ class ErrorChunk(BaseChunk):
 class ToolCallChunk(BaseChunk):
     tool_calls: list[ToolCallItem]
     usage: Usage | None
-    finish_reason: Literal["tool_calls"] = "tool_calls"
+    # "length": the reply was cut off in another call after these
+    finish_reason: Literal["tool_calls", "length"] = "tool_calls"
     stats: GenerationStats | None = None
 
 

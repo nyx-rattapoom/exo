@@ -12,9 +12,12 @@ def request_error(message: str) -> ErrorInfo | None:
     """The error to answer with, the way OpenAI reports it, if a generation failed because of
     the request itself (one the client has to fix); None for any other failure."""
     code = generation_error_code(message)
-    if code in ("context_length_exceeded", "invalid_request"):
+    if code in ("context_length_exceeded", "invalid_request", "tool_use_failed"):
         return ErrorInfo(
-            message=message, type="invalid_request_error", param="messages", code=code
+            message=message,
+            type="invalid_request_error",
+            param="tool_choice" if code == "tool_use_failed" else "messages",
+            code=code,
         )
     return None
 
