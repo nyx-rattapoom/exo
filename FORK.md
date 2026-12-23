@@ -71,10 +71,12 @@ in parentheses where it differs.
   - An answer cut off by the length limit inside a call keeps the finished calls before it, ends with
     `finish_reason: "length"`, and shows no raw tool text.
   - `tool_choice` `none` leaves the tools out of the prompt. `required`, or a named function, tells the model it
-    must call (a named one is the only tool offered). This is an instruction, not constrained decoding, so the
-    model can still answer in text. **Then the request fails**: HTTP 400 with code `tool_use_failed`, or, when
-    streaming, an error event after the text already sent. A request with `auto`, `none` or no `tool_choice`
-    never ends that way: a text answer is a normal answer there. Gated by `test_tool_choice.py`.
+    must call (a named one is the only tool offered). Qwen4 with thinking off also starts its reply with the
+    call's opening (`generator/forced_tool_call.py`): told only, it obeyed 2 times in 9. This is not
+    constrained decoding, so the model can still fail to give a valid call. **Then the request fails**: HTTP
+    400 with code `tool_use_failed`, or, when streaming, an error event after the text already sent. A request
+    with `auto`, `none` or no `tool_choice` never ends that way: a text answer is a normal answer there. Gated
+    by `test_tool_choice.py` and `test_qwen4_forced_tool_call.py`.
 - **Streamed usage in its own `choices: []` event** (`api/adapters/chat_completions.py`, `api/main.py`,
   `3c11bf39` (`14e2a298`)) — upstream has the `stream_options.include_usage` request field but not the
   event. With `stream_options.include_usage`, the finish chunk no longer carries `usage`; a trailing

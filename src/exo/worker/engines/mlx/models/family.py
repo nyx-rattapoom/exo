@@ -102,6 +102,10 @@ class Architecture:
     # is still being built (sharding/submit.py; EXO_SUBMIT_EVERY sets how many, 0 = off).
     # Not under tensor parallelism.
     submit_forward_in_parts: bool = False
+    # How the model writes the start of a tool call, up to the `=` before the function's name:
+    # a call that tool_choice forces starts with it when the model doesn't think first
+    # (generator/forced_tool_call.py). None leaves it to the model.
+    tool_call_opening: str | None = None
 
 
 @final

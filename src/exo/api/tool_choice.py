@@ -1,7 +1,9 @@
 """tool_choice and parallel_tool_calls, for every API that has them.
 
 The model can't be made to call a tool: nothing constrains what it writes. So it is offered
-only the tools it may call and told when it must, and the reply is then held to the choice:
+only the tools it may call and told when it must (Qwen4, with thinking off, also has the
+start of the call written for it: worker/engines/mlx/generator/forced_tool_call.py), and the
+reply is then held to the choice:
 a call that wasn't allowed is left out, and an answer in text where a call was required ends
 with an error (TOOL_NOT_CALLED) rather than pass for what the client asked for.
 """
