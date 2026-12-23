@@ -160,17 +160,22 @@ async def enforce_tool_choice(
     )
     # Calls let through while they are written: their id and their index for the client
     streamed: dict[str, int] = {}
+    left_out: list[int] = []
     async with contextlib.aclosing(chunks):
         async for chunk in chunks:
             match chunk:
                 case ToolCallDeltaChunk() if mode == "none":
                     continue
                 case ToolCallDeltaChunk():
-                    if chunk.name is not None and not (
+                    if chunk.name is not None and (
                         (allowed is not None and chunk.name not in allowed)
                         or (one_call and streamed)
                     ):
-                        streamed[chunk.id] = len(streamed)
+                        left_out.append(chunk.index)
+                    elif chunk.name is not None:
+                        streamed[chunk.id] = chunk.index - sum(
+                            index < chunk.index for index in left_out
+                        )
                     if chunk.id in streamed:
                         yield chunk.model_copy(update={"index": streamed[chunk.id]})
                 case ToolCallChunk() if mode == "none":

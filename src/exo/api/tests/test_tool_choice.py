@@ -473,3 +473,15 @@ async def test_auto_lets_a_call_to_another_function_through():
     params = await _chat(messages=HISTORY)
 
     assert await _enforced(reply, params) == reply
+
+
+async def test_auto_keeps_the_index_of_a_call_after_one_that_did_not_stream():
+    """The first call parsed only whole; the second streamed at its own index, 1"""
+    reply: list[TextChunk] = [
+        ToolCallDeltaChunk(model=MODEL, index=1, id=TIME.id, name=TIME.name),
+        ToolCallDeltaChunk(model=MODEL, index=1, id=TIME.id, arguments=TIME.arguments),
+        ToolCallChunk(model=MODEL, tool_calls=[SEARCH, TIME], usage=None),
+    ]
+
+    for params in (await _chat(messages=HISTORY), await _chat(tool_choice="auto")):
+        assert await _enforced(reply, params) == reply
