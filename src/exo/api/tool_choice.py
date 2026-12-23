@@ -135,6 +135,17 @@ def _function_name(tool: dict[str, object]) -> object:
     return cast(dict[str, object], function).get("name")
 
 
+def _without_a_call(chunk: ToolCallChunk) -> TokenChunk:
+    return TokenChunk(
+        model=chunk.model,
+        text="",
+        token_id=0,
+        usage=chunk.usage,
+        stats=chunk.stats,
+        finish_reason="length" if chunk.finish_reason == "length" else "stop",
+    )
+
+
 async def enforce_tool_choice(
     chunks: AsyncGenerator[TextChunk, None], params: TextGenerationTaskParams
 ) -> AsyncGenerator[TextChunk, None]:
@@ -142,33 +153,54 @@ async def enforce_tool_choice(
     # A benchmark's text isn't parsed for calls
     mode = "auto" if params.bench else params.tool_choice
     one_call = not params.bench and not params.parallel_tool_calls
+    allowed = (
+        {_function_name(tool) for tool in params.tools or []}
+        if mode == "required"
+        else None
+    )
+    # Calls let through while they are written: their id and their index for the client
+    streamed: dict[str, int] = {}
     async with contextlib.aclosing(chunks):
         async for chunk in chunks:
             match chunk:
-                case ToolCallDeltaChunk() if mode == "none" or (
-                    one_call and chunk.index > 0
-                ):
+                case ToolCallDeltaChunk() if mode == "none":
                     continue
+                case ToolCallDeltaChunk():
+                    if chunk.name is not None and not (
+                        (allowed is not None and chunk.name not in allowed)
+                        or (one_call and streamed)
+                    ):
+                        streamed[chunk.id] = len(streamed)
+                    if chunk.id in streamed:
+                        yield chunk.model_copy(update={"index": streamed[chunk.id]})
                 case ToolCallChunk() if mode == "none":
                     logger.warning("Left out a tool call made despite tool_choice none")
-                    yield TokenChunk(
-                        model=chunk.model,
-                        text="",
-                        token_id=0,
-                        usage=chunk.usage,
-                        stats=chunk.stats,
-                        finish_reason="length"
-                        if chunk.finish_reason == "length"
-                        else "stop",
-                    )
-                case ToolCallChunk() if one_call and chunk.tool_calls:
-                    # Whole, even if the reply was cut off in a call after it
-                    yield chunk.model_copy(
-                        update={
-                            "tool_calls": chunk.tool_calls[:1],
-                            "finish_reason": "tool_calls",
-                        }
-                    )
+                    yield _without_a_call(chunk)
+                case ToolCallChunk():
+                    calls = [
+                        call
+                        for call in chunk.tool_calls
+                        if allowed is None or call.name in allowed
+                    ]
+                    if len(calls) < len(chunk.tool_calls):
+                        logger.warning("Left out a call to a function not allowed")
+                    if not calls and chunk.tool_calls and mode == "required":
+                        if chunk.finish_reason == "length":
+                            yield _without_a_call(chunk)
+                        else:
+                            yield ErrorChunk(
+                                model=chunk.model, error_message=TOOL_NOT_CALLED
+                            )
+                    elif one_call and calls:
+                        # Whole, even if the reply was cut off in a call after it
+                        yield chunk.model_copy(
+                            update={
+                                "tool_calls": calls[:1],
+                                "finish_reason": "tool_calls",
+                            }
+                        )
+                    else:
+                        yield chunk.model_copy(update={"tool_calls": calls})
                 case TokenChunk(finish_reason="stop") if mode == "required":
                     logger.warning("The model answered without the tool call required")
                     yield ErrorChunk(model=chunk.model, error_message=TOOL_NOT_CALLED)

@@ -395,3 +395,81 @@ async def test_a_client_that_hangs_up_ends_the_generation_at_once():
     await held.aclose()
 
     assert closed
+
+
+SEARCH = ToolCallItem(id="s", name="search", arguments='{"city": "Oslo"}')
+TIME = ToolCallItem(id="t", name="get_time", arguments='{"city": "Lima"}')
+# An earlier turn called search, which this request doesn't offer
+HISTORY = [
+    {"role": "user", "content": "Look up Oslo"},
+    {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "s0",
+                "type": "function",
+                "function": {"name": "search", "arguments": '{"city": "Oslo"}'},
+            }
+        ],
+    },
+    {"role": "tool", "tool_call_id": "s0", "content": "Cold"},
+    {"role": "user", "content": "And the time?"},
+]
+
+
+async def _forced_with_history() -> list[TextGenerationTaskParams]:
+    return [
+        await _chat(messages=HISTORY, tool_choice=NAMED),
+        await _chat(messages=HISTORY, tool_choice="required"),
+        await _claude(tool_choice={"type": "tool", "name": "get_time"}),
+        await _claude(tool_choice={"type": "any"}),
+    ]
+
+
+@pytest.mark.parametrize("streamed", [True, False])
+async def test_a_forced_choice_lets_no_call_to_another_function_through(
+    streamed: bool,
+):
+    final = ToolCallChunk(model=MODEL, tool_calls=[SEARCH], usage=None)
+    reply: list[TextChunk] = [*_streamed([SEARCH]), final] if streamed else [final]
+
+    for params in await _forced_with_history():
+        chunks = await _enforced(reply, params)
+
+        (last,) = chunks
+        assert isinstance(last, ErrorChunk)
+        assert last.error_message == TOOL_NOT_CALLED
+
+
+async def test_a_forced_choice_keeps_the_allowed_call_beside_another():
+    reply: list[TextChunk] = [
+        *_streamed([SEARCH, TIME]),
+        ToolCallChunk(model=MODEL, tool_calls=[SEARCH, TIME], usage=None),
+    ]
+
+    for params in await _forced_with_history():
+        events = await _events(await _enforced(reply, params))
+
+        parts: list[dict[str, Any]] = []
+        for event in events:
+            parts.extend(event["delta"].get("tool_calls") or [])
+        assert {part["index"] for part in parts} == {0}
+        assert {part.get("id") for part in parts} <= {TIME.id, None}
+        assert [p["function"]["name"] for p in parts if "name" in p["function"]] == [
+            "get_time"
+        ]
+        assert "".join(p["function"].get("arguments") or "" for p in parts) == (
+            TIME.arguments
+        )
+        assert events[-1]["finish_reason"] == "tool_calls"
+
+
+async def test_auto_lets_a_call_to_another_function_through():
+    reply: list[TextChunk] = [
+        *_streamed([SEARCH]),
+        ToolCallChunk(model=MODEL, tool_calls=[SEARCH], usage=None),
+    ]
+    params = await _chat(messages=HISTORY)
+
+    assert await _enforced(reply, params) == reply
