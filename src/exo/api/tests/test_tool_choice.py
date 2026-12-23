@@ -243,6 +243,62 @@ async def test_what_keeps_the_choice_goes_through(choice: str):
     assert await _enforced(cut, params) == cut
 
 
+async def _claude(**fields: object) -> TextGenerationTaskParams:
+    return await claude_request_to_text_generation(
+        ClaudeMessagesRequest.model_validate(
+            {
+                "model": MODEL,
+                "max_tokens": 9,
+                "messages": [{"role": "user", "content": "Hello"}],
+                "tools": [{"name": "get_time", "input_schema": SCHEMA}],
+                **fields,
+            }
+        )
+    )
+
+
+async def _responses_api(**fields: object) -> TextGenerationTaskParams:
+    return await responses_request_to_text_generation(
+        ResponsesRequest.model_validate(
+            {
+                "model": MODEL,
+                "input": "Hello",
+                "tools": [
+                    {"type": "function", "name": "get_time", "parameters": SCHEMA}
+                ],
+                **fields,
+            }
+        )
+    )
+
+
+@pytest.mark.parametrize("finish_reason", ["stop", "length", "content_filter"])
+async def test_a_text_answer_is_never_an_error_unless_a_call_was_required(
+    finish_reason: str,
+):
+    """Whatever API a request comes from, with or without a tool_choice"""
+    chunks: list[TextChunk] = [_token("Hi"), _token("!", finish_reason)]
+
+    for params in (
+        await _chat(),
+        await _chat(tools=None),
+        await _chat(tool_choice="auto"),
+        await _chat(tool_choice={"type": "auto"}),
+        await _chat(tool_choice="none"),
+        await _chat(parallel_tool_calls=False),
+        await _claude(),
+        await _claude(tool_choice={"type": "auto"}),
+        await _claude(tool_choice={"type": "auto", "disable_parallel_tool_use": True}),
+        await _claude(tool_choice={"type": "none"}),
+        await _responses_api(),
+        await _responses_api(tool_choice="auto"),
+        await _responses_api(tool_choice="none"),
+        # Ollama's requests have no tool_choice: what a request is by default
+        TextGenerationTaskParams(model=MODEL, input=[]),
+    ):
+        assert await _enforced(chunks, params) == chunks
+
+
 async def test_none_lets_no_call_through():
     params = await _chat(tool_choice="none")
 
