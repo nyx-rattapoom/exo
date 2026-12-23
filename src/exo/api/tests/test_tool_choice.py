@@ -476,6 +476,24 @@ async def test_one_call_at_a_time_after_a_call_that_did_not_stream():
     assert events[-1]["finish_reason"] == "tool_calls"
 
 
+async def test_one_call_at_a_time_cut_off_in_the_call_that_streamed_says_so():
+    """The whole first call didn't stream; the length limit cut off the second"""
+    params = await _chat(parallel_tool_calls=False)
+    reply: list[TextChunk] = [
+        *AFTER_A_WHOLE_CALL[:2],
+        ToolCallChunk(
+            model=MODEL, tool_calls=[SEARCH], usage=None, finish_reason="length"
+        ),
+    ]
+
+    events = await _events(await _enforced(reply, params))
+
+    assert _client_calls(events) == {
+        0: {"name": TIME.name, "arguments": TIME.arguments[:9]}
+    }
+    assert events[-1]["finish_reason"] == "length"
+
+
 async def test_a_forced_choice_keeps_the_allowed_call_beside_another():
     for params in await _forced_with_history():
         events = await _events(await _enforced(AFTER_A_WHOLE_CALL, params))

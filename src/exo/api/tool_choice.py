@@ -187,12 +187,13 @@ async def enforce_tool_choice(
                     if len(calls) < len(chunk.tool_calls):
                         logger.warning("Left out a call to a function not allowed")
                     if one_call and streamed:
+                        kept = [call for call in calls if call.id in streamed]
                         yield chunk.model_copy(
                             update={
-                                "tool_calls": [
-                                    call for call in calls if call.id in streamed
-                                ],
-                                "finish_reason": "tool_calls",
+                                "tool_calls": kept,
+                                "finish_reason": "tool_calls"
+                                if kept
+                                else chunk.finish_reason,
                             }
                         )
                     elif not calls and chunk.tool_calls and mode == "required":
