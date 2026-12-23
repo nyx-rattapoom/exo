@@ -442,12 +442,53 @@ async def test_a_forced_choice_lets_no_call_to_another_function_through(
         assert last.error_message == TOOL_NOT_CALLED
 
 
+# What the runner sends for a call to search and then one to get_time: a call to a tool
+# it doesn't know the parameters of is only parsed whole, and the one that streams has
+# the index it has among all the calls
+AFTER_A_WHOLE_CALL: list[TextChunk] = [
+    ToolCallDeltaChunk(model=MODEL, index=1, id=TIME.id, name=TIME.name),
+    ToolCallDeltaChunk(model=MODEL, index=1, id=TIME.id, arguments=TIME.arguments[:9]),
+    ToolCallDeltaChunk(model=MODEL, index=1, id=TIME.id, arguments=TIME.arguments[9:]),
+    ToolCallChunk(model=MODEL, tool_calls=[SEARCH, TIME], usage=None),
+]
+
+
+def _client_calls(events: list[dict[str, Any]]) -> dict[int, dict[str, str]]:
+    """The tool calls a Chat Completions client puts together from the stream"""
+    calls: dict[int, dict[str, str]] = {}
+    for event in events:
+        parts: list[dict[str, Any]] = event["delta"].get("tool_calls") or []
+        for part in parts:
+            call = calls.setdefault(part["index"], {"name": "", "arguments": ""})
+            call["name"] += part["function"].get("name") or ""
+            call["arguments"] += part["function"].get("arguments") or ""
+    return calls
+
+
+async def test_one_call_at_a_time_after_a_call_that_did_not_stream():
+    params = await _chat(parallel_tool_calls=False)
+
+    events = await _events(await _enforced(AFTER_A_WHOLE_CALL, params))
+
+    assert _client_calls(events) == {
+        0: {"name": TIME.name, "arguments": TIME.arguments}
+    }
+    assert events[-1]["finish_reason"] == "tool_calls"
+
+
 async def test_a_forced_choice_keeps_the_allowed_call_beside_another():
+    for params in await _forced_with_history():
+        events = await _events(await _enforced(AFTER_A_WHOLE_CALL, params))
+
+        assert _client_calls(events) == {
+            0: {"name": TIME.name, "arguments": TIME.arguments}
+        }
+        assert events[-1]["finish_reason"] == "tool_calls"
+
     reply: list[TextChunk] = [
         *_streamed([SEARCH, TIME]),
         ToolCallChunk(model=MODEL, tool_calls=[SEARCH, TIME], usage=None),
     ]
-
     for params in await _forced_with_history():
         events = await _events(await _enforced(reply, params))
 
@@ -477,11 +518,5 @@ async def test_auto_lets_a_call_to_another_function_through():
 
 async def test_auto_keeps_the_index_of_a_call_after_one_that_did_not_stream():
     """The first call parsed only whole; the second streamed at its own index, 1"""
-    reply: list[TextChunk] = [
-        ToolCallDeltaChunk(model=MODEL, index=1, id=TIME.id, name=TIME.name),
-        ToolCallDeltaChunk(model=MODEL, index=1, id=TIME.id, arguments=TIME.arguments),
-        ToolCallChunk(model=MODEL, tool_calls=[SEARCH, TIME], usage=None),
-    ]
-
     for params in (await _chat(messages=HISTORY), await _chat(tool_choice="auto")):
-        assert await _enforced(reply, params) == reply
+        assert await _enforced(AFTER_A_WHOLE_CALL, params) == AFTER_A_WHOLE_CALL
