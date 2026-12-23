@@ -21,6 +21,7 @@ def create_causal_mask(
     left_padding: Optional[mx.array] = ...,
 ):  # -> array:
     ...
+def sdpa_config() -> dict[str, bool | tuple[int, ...]]: ...
 def create_attention_mask(
     h: mx.array,
     cache: Any = ...,

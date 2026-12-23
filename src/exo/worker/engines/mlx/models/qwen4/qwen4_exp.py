@@ -57,7 +57,9 @@ Local changes against the fork's file:
   two, the PLE conv state and the n-gram context) and a KVCache that also keeps the
   indexer's keys.
 - Prefill attends in slices of query rows (EXO_ATTN_SLICE_BYTES), so that the dense
-  scores and masks of a long prompt fit in GPU memory. At long context
+  scores and masks of a long prompt fit in GPU memory. From EXO_QSA_EXACT_FROM keys, on
+  the GPUs whose dense kernel qsa_exact.py copies, a Metal kernel reads only the selected
+  keys and gives the same bits (EXO_QSA_EXACT=0 turns it off). At long context
   (EXO_QSA_SPARSE_PREFILL_FROM keys) each row instead attends to its selected keys,
   gathered in parts (EXO_QSA_SPARSE_PREFILL, EXO_QSA_SPARSE_PREFILL_BYTES).
 - oMLX oQh v2 checkpoints (``omlx_oqh.version`` 2): their trellis-coded projections and
@@ -101,6 +103,11 @@ from mlx_lm.models.qwen3_5 import TextModelArgs as Qwen3_5TextModelArgs
 from mlx_lm.models.qwen3_next import Qwen3NextMLP, Qwen3NextRMSNormGated
 from mlx_lm.models.switch_layers import SwitchGLU
 
+from exo.worker.engines.mlx.models.qwen4.qsa_exact import (
+    TILE_BLOCKS,
+    attend_exact,
+    serves,
+)
 from exo.worker.engines.mlx.models.qwen4.trellis import (
     has_trellis_tensors,
     swap_trellis_modules,
@@ -147,6 +154,15 @@ _QSA_SPARSE_PREFILL_FROM = int(os.environ.get("EXO_QSA_SPARSE_PREFILL_FROM", "36
 _QSA_SPARSE_PREFILL_BYTES = int(
     os.environ.get("EXO_QSA_SPARSE_PREFILL_BYTES", str(1 << 28))
 )
+# Exact sparse prefill (EXO_QSA_EXACT, on unless "0"): from EXO_QSA_EXACT_FROM keys (cached
+# plus new) until prefill gathers, a chunk attends to its selected keys where they lie in the
+# cache, with a Metal kernel that repeats the dense kernel's arithmetic (qsa_exact.py): the
+# same bits, without the scores of the keys that are masked anyway. On an M4 (Qwen4-35B-A3B,
+# one layer, a chunk of 2,048 rows of real text) 0.08 s instead of 0.10 at 4k keys, 0.13
+# instead of 0.29 at 16k and 0.16 instead of 0.56 at 31k. Prefill that gathers and decode
+# keep their paths, which round differently. "0" restores the dense path.
+_QSA_EXACT = os.environ.get("EXO_QSA_EXACT", "1").strip() != "0"
+_QSA_EXACT_FROM = int(os.environ.get("EXO_QSA_EXACT_FROM", "4096"))
 
 
 @dataclass(frozen=True)
@@ -1449,6 +1465,15 @@ def _log_sparse_prefill_once() -> None:
     )
 
 
+@functools.cache
+def _log_exact_prefill_once() -> None:
+    from exo.worker.runner.bootstrap import logger
+
+    logger.info(
+        f"qwen4_exp: exact sparse prefill attention from {_QSA_EXACT_FROM} keys"
+    )
+
+
 class QSAKVCache(KVCache):
     """A KVCache that also keeps the indexer's raw keys (B, L, index_head_dim)."""
 
@@ -1685,6 +1710,27 @@ class QSAIndexer(nn.Module):
             tokens[None] <= positions[:, None]
         )
         return (keep | own[None])[:, None]
+
+    def select_tiles(
+        self, queries: mx.array, pooled: mx.array, start: int, kv_len: int
+    ) -> mx.array:
+        """The blocks select_rows marks, as bits: (rows, tiles) uint8 over tiles of
+        TILE_BLOCKS blocks, bit b for a tile's block b. Not the row's own incomplete block,
+        which attend_exact adds itself. The arguments are those of select_cells."""
+        length = queries.shape[1]
+        n_blocks = kv_len // self.ratio
+        assert queries.shape[0] == 1 and n_blocks > self.block_topk
+        top, picked, _, _ = self._top_blocks(queries, pooled[:, :n_blocks], start)
+        n_tiles = math.ceil(kv_len / (TILE_BLOCKS * self.ratio))
+        # Unpicked slots scatter to an extra column that is dropped
+        keep = mx.put_along_axis(
+            mx.zeros((length, n_tiles * TILE_BLOCKS + 1), dtype=mx.bool_),
+            mx.where(picked[0], top[0], n_tiles * TILE_BLOCKS),
+            mx.array(True),
+            axis=-1,
+        )[:, :-1].reshape(length, n_tiles, TILE_BLOCKS)
+        bits = mx.array([1 << block for block in range(TILE_BLOCKS)], dtype=mx.uint8)
+        return (keep.astype(mx.uint8) * bits).sum(axis=-1).astype(mx.uint8)
 
     @property
     def row_keys(self) -> int:
@@ -1945,6 +1991,18 @@ class Attention(nn.Module):
             ]
         else:
             slices = attention_slices(length, kv_len)
+        exact = (
+            _QSA_EXACT
+            and not gather
+            and pooled is not None
+            and not isinstance(mask, mx.array)
+            and kv_len >= _QSA_EXACT_FROM
+            and serves(
+                self.n_heads, self.n_kv_heads, self.head_dim, idx.ratio, keys.dtype
+            )
+        )
+        if exact:
+            _log_exact_prefill_once()
         outs: list[mx.array] = []
         for start, stop in slices:
             visible = (
@@ -1962,6 +2020,27 @@ class Attention(nn.Module):
                 )
                 if len(slices) > 1:
                     mx.eval(out)  # one part's gathered keys and values at a time
+                outs.append(out)
+                continue
+            if (
+                exact
+                and stop - start > _VECTOR_KERNEL_ROWS
+                and visible // idx.ratio > idx.block_topk
+            ):
+                assert pooled is not None
+                tiles = idx.select_tiles(
+                    idx_queries[:, start:stop], pooled, offset + start, visible
+                )
+                out = attend_exact(
+                    queries[:, :, start:stop],
+                    keys,
+                    values,
+                    tiles,
+                    offset + start,
+                    self.scale,
+                )
+                if len(slices) > 1:
+                    mx.eval(out)  # one slice's selection at a time
                 outs.append(out)
                 continue
             selected = (
