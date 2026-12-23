@@ -245,6 +245,20 @@ in parentheses where it differs.
   the layers evaluate their own sends and receives. And the MTP head ran its attention to fill its cache (evaluated part
   by part at long context); `observe` now only stores the cache rows. Same bits: caches, logits, drafts and tokens.
   Gated by `test_prefill_logits.py` and `test_qwen4_exp_mtp.py`; the speed and memory at 128k are not measured yet.
+- **Prefill waits less: 2 GiB attention slices and n-gram rows read a chunk ahead** (`models/qwen4/qwen4_exp.py`
+  `attention_slices`, `_RowsAhead`, `generator/prompt_ahead.py`; 2026-12-24; not upstream) — two changes to Qwen4's
+  reading speed, each off on its own. `EXO_ATTN_SLICE_BYTES` now defaults to 2 GiB (`1073741824` restores 1 GiB): the
+  dense prefill path cuts a 2,048-token chunk at 32k keys into about half as many slices and waits for each. From
+  `EXO_QSA_SPARSE_PREFILL_FROM` keys on, that setting is not used. MLX attends slices of up to 8 rows with kernels that sum
+  in 16 bits, so a plain change of the slice size changed the answers; `attention_slices` keeps exactly the rows that
+  1 GiB slices leave over in such a slice. And while the GPU works on a chunk, a helper thread reads and unpacks the next
+  chunk's n-gram rows, which the PLE stage's GPU used to wait for (0.12 s a chunk on code, 0.20 s on prose;
+  `EXO_NGRAM_PREFETCH=0` turns it off). `prefill()` announces the prompt to a model that has `announce_prompt`; the rows are
+  used only for a chunk that asks for exactly those row ids, one chunk at most is held, a cancelled prompt drops it
+  without waiting, and an error of the read is raised by the chunk that needs it. Checked on an M4 with the real weights
+  and two 32k prompts: with both changes, every layer's output has the same bits as before. Live at 32k, reading went from
+  452 to 461 tok/s on code and from 448 to 461 on prose with the rows read ahead alone (two runs each), and to 460 and 453
+  with the slices alone (one run each). Gated by `test_qwen4_ngram_prefetch.py` and `test_qwen4_exp_sliced_prefill.py`.
 - **Fused MoE router** (`engines/mlx/moe_router.py`, `patches/fused_moe_router.py`, `models/qwen4/qwen4_exp.py`
   `SparseMoeBlock`; 2026-12-08; after oMLX `patches/qwen35_moe_router.py`; not upstream) — for rows of up to 8 (decode
   and MTP verify) on a Metal GPU stream, one `mx.fast.metal_kernel` launch per row, on that stream, does the top-k,

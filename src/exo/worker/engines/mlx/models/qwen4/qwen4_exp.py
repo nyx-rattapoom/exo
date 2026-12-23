@@ -47,8 +47,9 @@ Local changes against the fork's file:
   read from a row-interleaved copy (scripts/pack_ngram_table.py), one page a row instead
   of three; without a valid copy they are read from the checkpoint's files, with a
   warning. The pages of a call's rows are read ahead, many at a time, before the rows are
-  read (_PageReader; EXO_NGRAM_READAHEAD=0 turns it off). EXO_NGRAM_STATS=1 logs the
-  read time of each long chunk.
+  read (_PageReader; EXO_NGRAM_READAHEAD=0 turns it off). While the GPU works on a prefill
+  chunk, a helper thread reads the next chunk's rows (_RowsAhead; EXO_NGRAM_PREFETCH=0
+  turns it off). EXO_NGRAM_STATS=1 logs the read time of each long chunk.
 - The checkpoint's MTP head is not part of this model: qwen4_exp_mtp.py loads it, when
   converted, for speculative decoding. Model.spec_* are the hooks it uses: verify steps of
   a few rows that also keep the recurrent states after each row, and their rollback.
@@ -78,10 +79,10 @@ import struct
 import threading
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Self, cast
+from typing import TYPE_CHECKING, Literal, Self, cast, final
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -699,13 +700,16 @@ class _PageReader:
         self._threads = max(1, threads)
         self._pool: ThreadPoolExecutor | None = None
         self._fds: dict[str, int] = {}
+        # A chunk's rows are read by _RowsAhead's thread, others by the caller's
+        self._opening = threading.Lock()
 
     def _fd(self, file_name: str) -> int:
-        fd = self._fds.get(file_name)
-        if fd is None:
-            fd = os.open(file_name, os.O_RDONLY)
-            self._fds[file_name] = fd
-        return fd
+        with self._opening:
+            fd = self._fds.get(file_name)
+            if fd is None:
+                fd = os.open(file_name, os.O_RDONLY)
+                self._fds[file_name] = fd
+            return fd
 
     def __call__(
         self, parts: Sequence[tuple[npt.NDArray[np.generic], IntArray]]
@@ -732,11 +736,12 @@ class _PageReader:
             return
         # the arrays of one file (a shard's weight, scales and biases) can share pages
         reads = list(dict.fromkeys(reads))
-        if self._pool is None:
-            self._pool = ThreadPoolExecutor(
-                self._threads, thread_name_prefix="ngram-readahead"
-            )
-        pool = self._pool
+        with self._opening:
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(
+                    self._threads, thread_name_prefix="ngram-readahead"
+                )
+            pool = self._pool
 
         def read(some: list[tuple[int, int]]) -> None:
             for fd, offset in some:
@@ -1158,17 +1163,96 @@ class NGramEmbedding(nn.Module):
             )
         self._table = table
 
-    def rows(self, ids: IntArray, dtype: mx.Dtype) -> mx.array:
-        """Embeddings (..., ple_embed_dim) of row ids (..., ngram_heads)."""
+    def rows(
+        self, ids: IntArray, dtype: mx.Dtype, read: FloatArray | None = None
+    ) -> mx.array:
+        """Embeddings (..., ple_embed_dim) of row ids (..., ngram_heads). ``read``: the
+        table's rows of these ids, when they have been read already."""
         if self._table is None:
             raise RuntimeError(
                 "qwen4_exp: the n-gram table is not attached "
                 "(Model.attach_ngram_table after loading)"
             )
-        rows = self._table(ids.reshape(-1))
+        rows = self._table(ids.reshape(-1)) if read is None else read
         shape = [np.size(ids, axis) for axis in range(ids.ndim)]
         shape[-1] *= self.width
         return mx.array(rows).reshape(*shape).astype(dtype)
+
+
+def _log_failed_read(read: "Future[FloatArray]") -> None:
+    """Log the error of a read whose rows nobody asked for."""
+    if not read.cancelled() and (error := read.exception()) is not None:
+        from exo.worker.runner.bootstrap import logger
+
+        logger.opt(exception=error).warning(
+            "Reading the n-gram rows of a prefill chunk that was not used failed"
+        )
+
+
+@final
+class _RowsAhead:
+    """Reads the table rows of a prompt's next prefill chunk on a helper thread, while the
+    GPU works on the chunk before it (EXO_NGRAM_PREFETCH, on unless 0). Without it the GPU
+    of the PLE stage has nothing to do while they are read: 0.12 s a chunk of 2,048 tokens
+    on code and 0.20 s on prose (Qwen4-35B-A3B, packed oQ8e table, M4).
+
+    The rows are used only for a call that asks for the same row ids (or for the first of
+    them, when a chunk ends early at a checkpoint); any other call reads its own. One chunk
+    at most is read ahead, so at most one chunk's rows are held. An error of the read is
+    raised by the call that needs the rows."""
+
+    def __init__(
+        self,
+        embedding: NGramEmbedding,
+        reader: ThreadPoolExecutor,
+        tokens: IntArray,
+        chunk: int,
+    ):
+        self._hasher = embedding.hasher
+        self._table = embedding.table
+        self._reader = reader
+        self._tokens = tokens
+        self._chunk = chunk
+        self._position = 0
+        self._pending: tuple[IntArray, Future[FloatArray]] | None = None
+
+    def take(self, row_ids: IntArray) -> FloatArray | None:
+        """The rows of ``row_ids`` (1, L, heads) if they are what was read ahead (waiting
+        for the rest of the read), else None."""
+        if self._pending is None:
+            return None
+        ahead, read = self._pending
+        if not np.array_equal(ahead[:, : np.size(row_ids, 1)], row_ids):
+            self.drop()
+            return None
+        self._pending = None
+        return read.result()[: np.size(row_ids)]
+
+    def read_next(self, ids: IntArray, context: IntArray) -> None:
+        """Start reading the rows of the chunk after the tokens ``ids`` (1, L), which the
+        model is running now; ``context`` (1, context_len) are the tokens that end there."""
+        end = self._position + np.size(ids)
+        if not np.array_equal(self._tokens[self._position : end], ids.reshape(-1)):
+            return  # not the prompt's next tokens: leave the reading to the calls
+        self._position = end
+        upcoming = self._tokens[end : end + self._chunk]
+        if self._table is None or not len(upcoming):
+            return
+        history = np.concatenate([context, upcoming[None]], axis=1)
+        row_ids = self._hasher(history)[:, -len(upcoming) :]
+        self.drop()
+        self._pending = (
+            row_ids,
+            self._reader.submit(self._table, row_ids.reshape(-1)),
+        )
+
+    def drop(self) -> None:
+        """Forget what was read ahead, without waiting for a read under way."""
+        if self._pending is not None:
+            _, read = self._pending
+            self._pending = None
+            if not read.cancel():
+                read.add_done_callback(_log_failed_read)
 
 
 # The PLE layer's cache entries, after the Gated DeltaNet's (0: conv state, 1: state)
@@ -1200,6 +1284,25 @@ class PLELayer(nn.Module):
             groups=hc_dims,
             bias=False,
         )
+        self._ahead: _RowsAhead | None = None
+        # One thread: a read left over from a cancelled prompt ends before the next starts
+        self._ahead_reader: ThreadPoolExecutor | None = None
+
+    def announce_prompt(self, tokens: IntArray, chunk: int) -> None:
+        """Prefill is about to read ``tokens`` in chunks of up to ``chunk`` tokens: from
+        the second chunk on, their rows are read ahead (_RowsAhead)."""
+        self.forget_prompt()
+        if self._ahead_reader is None:
+            self._ahead_reader = ThreadPoolExecutor(
+                1, thread_name_prefix="ngram-prefetch"
+            )
+        self._ahead = _RowsAhead(self.ple_embedding, self._ahead_reader, tokens, chunk)
+
+    def forget_prompt(self) -> None:
+        """The announced prompt has been read, or won't be."""
+        if self._ahead is not None:
+            self._ahead.drop()
+            self._ahead = None
 
     def _ngram_ids(self, ids: IntArray, cache: ArraysCache | None) -> IntArray:
         """Row ids (B, L, heads) of the tokens ``ids`` (B, L), after the cached context."""
@@ -1246,7 +1349,13 @@ class PLELayer(nn.Module):
     ) -> mx.array:
         batch, length, _ = hyper.shape
         streams = (batch, length, self.hc_count, self.hidden_size)
-        embedding = self.ple_embedding.rows(self._ngram_ids(ids, cache), hyper.dtype)
+        row_ids = self._ngram_ids(ids, cache)
+        ahead = self._ahead if cache is not None else None
+        embedding = self.ple_embedding.rows(
+            row_ids, hyper.dtype, None if ahead is None else ahead.take(row_ids)
+        )
+        if ahead is not None and cache is not None:
+            ahead.read_next(ids, np.array(cache[_PLE_CONTEXT], dtype=np.int64))
         key = self.norm_key(self.key_proj(embedding)).reshape(*streams)
         value = self.value_proj(embedding)
         query = self.norm_query(hyper).reshape(*streams)
@@ -1262,18 +1371,44 @@ class PLELayer(nn.Module):
 # so prefill materializes (heads x new tokens x keys) scores, plus the indexer's scores and
 # masks of the same shape. At long context that is many GB per layer: a 2048-token chunk
 # over 67K keys exhausted the GPU of a 48 GB Mac holding 21 layers. Prefill therefore attends
-# in slices of query rows sized to about EXO_ATTN_SLICE_BYTES; the result is the same, only
-# the peak memory changes (and a little time: at 90K keys, 2.65 s per layer with 256 MiB
-# slices, 1.32 s with 1 GiB, 0.87 s with 2 GiB, against peaks of 0.94 / 1.04 / 1.42 GiB).
-_ATTN_SLICE_BYTES = int(os.environ.get("EXO_ATTN_SLICE_BYTES", str(1 << 30)))
+# in slices of query rows sized to about EXO_ATTN_SLICE_BYTES (see attention_slices), for
+# the peak memory and a little time: at 90K keys, 2.65 s per layer with 256 MiB slices,
+# 1.32 s with 1 GiB, 0.87 s with 2 GiB, against peaks of 0.94 / 1.04 / 1.42 GiB.
+# At 32K keys on an M4 (Qwen4-35B-A3B): 0.61 s with 1 GiB, 0.55 s with 2 GiB, 0.53 s with
+# 4 GiB, against peaks of 0.21 / 0.31 / 0.51 GB above the cache.
+_ATTN_SLICE_BYTES = int(os.environ.get("EXO_ATTN_SLICE_BYTES", str(1 << 31)))
 # Bytes per (query, key) pair: bf16 scores and the float32 softmax over 24 heads, the
 # indexer's float32 block scores, and the boolean masks.
 _BYTES_PER_QUERY_KEY = 160
+# MLX 0.32.5 attends with its vector kernels for up to this many query rows, and those keep
+# partial sums in the queries' 16 bits; more rows get the matrix kernel, with 32-bit sums.
+_VECTOR_KERNEL_ROWS = 8
+# The slices whose last few rows get the vector kernel, whatever EXO_ATTN_SLICE_BYTES is
+_REFERENCE_SLICE_BYTES = 1 << 30
 
 
-def attention_rows(length: int, kv_len: int) -> int:
+def attention_rows(length: int, kv_len: int, slice_bytes: int | None = None) -> int:
     """Query rows per attention slice for ``length`` new tokens against ``kv_len`` keys."""
-    return max(16, min(length, _ATTN_SLICE_BYTES // (_BYTES_PER_QUERY_KEY * kv_len)))
+    budget = _ATTN_SLICE_BYTES if slice_bytes is None else slice_bytes
+    return max(16, min(length, budget // (_BYTES_PER_QUERY_KEY * kv_len)))
+
+
+def attention_slices(length: int, kv_len: int) -> list[tuple[int, int]]:
+    """The query rows [start, stop) of each attention slice for ``length`` new tokens
+    against ``kv_len`` keys: slices of attention_rows, the last with what is left.
+
+    MLX rounds a slice of up to _VECTOR_KERNEL_ROWS rows differently, so which rows end up
+    in one must not depend on the slice size, or it would change the model's answers: they
+    are always those that 1 GiB slices leave over (_REFERENCE_SLICE_BYTES), in a slice of
+    their own. Other short leftovers join the slice before them."""
+    left = length % attention_rows(length, kv_len, _REFERENCE_SLICE_BYTES)
+    end = length - left if left <= _VECTOR_KERNEL_ROWS else length
+    starts = list(range(0, end, attention_rows(length, kv_len)))
+    if len(starts) > 1 and end - starts[-1] <= _VECTOR_KERNEL_ROWS:
+        starts.pop()
+    if end < length:
+        starts.append(end)
+    return list(zip(starts, [*starts[1:], length], strict=True))
 
 
 # Sparse prefill, per query row: bytes per pooled block of the indexer's selection (float32
@@ -1675,7 +1810,7 @@ class Attention(nn.Module):
     ) -> mx.array:
         batch, length, _ = x.shape
         if batch == 1 and length > SPEC_MAX_ROWS:
-            # Prefill of one sequence: attend in slices of query rows (see attention_rows)
+            # Prefill of one sequence: attend in slices of query rows (see attention_slices)
             return self._prefill(x, mask, cache)
         # Decode and verify steps (up to SPEC_MAX_ROWS new tokens of one sequence) attend
         # each row to the keys the indexer selects for it, gathered; prefill takes the
@@ -1770,7 +1905,7 @@ class Attention(nn.Module):
         self, x: mx.array, mask: AttentionMask, cache: QSAKVCache | None
     ) -> mx.array:
         """__call__ for several new tokens of one sequence, attending in slices of query rows
-        (see attention_rows) so the dense scores and masks stay bounded at long context."""
+        (see attention_slices) so the dense scores and masks stay bounded at long context."""
         batch, length, _ = x.shape
         idx = self.indexer
         idx_queries, idx_keys, offset = idx._queries_and_keys(x, cache)  # pyright: ignore[reportPrivateUsage]
@@ -1805,11 +1940,13 @@ class Attention(nn.Module):
                 self.head_dim,
                 keys.dtype.size,
             )
+            slices = [
+                (start, min(length, start + rows)) for start in range(0, length, rows)
+            ]
         else:
-            rows = attention_rows(length, kv_len)
+            slices = attention_slices(length, kv_len)
         outs: list[mx.array] = []
-        for start in range(0, length, rows):
-            stop = min(length, start + rows)
+        for start, stop in slices:
             visible = (
                 offset + stop
             )  # keys these rows can see; later ones are masked anyway
@@ -1823,7 +1960,7 @@ class Attention(nn.Module):
                         idx_queries[:, start:stop], pooled, offset + start, visible
                     ),
                 )
-                if rows < length:
+                if len(slices) > 1:
                     mx.eval(out)  # one part's gathered keys and values at a time
                 outs.append(out)
                 continue
@@ -1853,7 +1990,7 @@ class Attention(nn.Module):
                 scale=self.scale,
                 mask=attention_mask,
             )
-            if rows < length:
+            if len(slices) > 1:
                 mx.eval(out)  # one slice's scores at a time
             outs.append(out)
         out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
@@ -2337,6 +2474,24 @@ class Model(nn.Module):
         if self.language_model.mtp is not None:
             caches.append(QSAKVCache())
         return caches
+
+    def announce_prompt(self, tokens: mx.array, chunk: int) -> None:
+        """Prefill is about to read ``tokens`` in chunks of up to ``chunk`` tokens: the
+        stage with the PLE layer then reads each next chunk's n-gram rows while the GPU
+        works on the chunk before it (_RowsAhead), unless EXO_NGRAM_PREFETCH is 0."""
+        if len(tokens) <= chunk or (
+            os.environ.get("EXO_NGRAM_PREFETCH", "1").strip() == "0"
+        ):
+            return
+        for layer in self.layers:
+            if layer.ple is not None:
+                layer.ple.announce_prompt(np.array(tokens, dtype=np.int64), chunk)
+
+    def forget_prompt(self) -> None:
+        """The announced prompt has been read, or won't be."""
+        for layer in self.layers:
+            if layer.ple is not None:
+                layer.ple.forget_prompt()
 
     # Speculative decoding with the MTP head (qwen4_exp_mtp.py; driven by
     # generator/mtp_speculative.py). Each step verifies [last token, drafts...] in one
