@@ -5,6 +5,7 @@ for bit those of a prefill that reads each chunk's rows itself, whatever the pro
 length, the cache it continues or the chunks it is read in; a cancelled prompt leaves
 nothing behind; an error of the helper thread reaches the caller."""
 
+import functools
 import threading
 from collections.abc import Callable, Generator
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import cast
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx_lm.generate import stream_generate
 from mlx_lm.models.cache import KVCache
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 from tokenizers import Tokenizer
@@ -43,6 +45,17 @@ HELPER = "ngram-prefetch"
 def _on_the_cpu_in_small_chunks(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     monkeypatch.setattr(generate_module, "PREFILL_STEP_SIZE", CHUNK)
     device = mx.default_device()
+    # With a GPU, prefill also reads its memory size from the default device's
+    # device_info(), and works on a GPU stream of its own
+    device_info = mx.device_info()
+    monkeypatch.setattr(mx, "device_info", lambda: device_info)
+    stream = mx.new_stream(mx.Device(mx.cpu))
+    monkeypatch.setattr(generate_module, "generation_stream", stream)
+    monkeypatch.setattr(
+        generate_module,
+        "stream_generate",
+        functools.partial(stream_generate, stream=stream),
+    )
     mx.set_default_device(mx.cpu)
     try:
         yield
