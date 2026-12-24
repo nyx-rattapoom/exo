@@ -180,7 +180,12 @@ CASES: list[tuple[str, dict[str, Any], str, object]] = [
     ("number with an exponent", {"type": "number"}, "1e3", 1000),
     ("number at 2^53", {"type": "number"}, "9007199254740992", 9007199254740992),
     ("large number", {"type": "number"}, "9007199254740993", 9007199254740993),
-    ("large negative number", {"type": "number"}, "-9007199254740993", -9007199254740993),
+    (
+        "large negative number",
+        {"type": "number"},
+        "-9007199254740993",
+        -9007199254740993,
+    ),
     ("number larger than 64 bits", {"type": "number"}, "1" * 30, int("1" * 30)),
     (
         "large number written as a decimal",
