@@ -57,7 +57,7 @@ Local changes against the fork's file:
   two, the PLE conv state and the n-gram context) and a KVCache that also keeps the
   indexer's keys.
 - Prefill attends in slices of query rows (EXO_ATTN_SLICE_BYTES), so that the dense
-  scores and masks of a long prompt fit in GPU memory. From EXO_QSA_EXACT_FROM keys, on
+  scores and masks of a long prompt fit in GPU memory. From 4,096 keys, on
   the GPUs whose dense kernel qsa_exact.py copies, a Metal kernel reads only the selected
   keys and gives the same bits (EXO_QSA_EXACT=0 turns it off). At long context
   (EXO_QSA_SPARSE_PREFILL_FROM keys) each row instead attends to its selected keys,
@@ -154,7 +154,7 @@ _QSA_SPARSE_PREFILL_FROM = int(os.environ.get("EXO_QSA_SPARSE_PREFILL_FROM", "36
 _QSA_SPARSE_PREFILL_BYTES = int(
     os.environ.get("EXO_QSA_SPARSE_PREFILL_BYTES", str(1 << 28))
 )
-# Exact sparse prefill (EXO_QSA_EXACT, on unless "0"): from EXO_QSA_EXACT_FROM keys (cached
+# Exact sparse prefill (EXO_QSA_EXACT, on unless "0"): from _QSA_EXACT_FROM keys (cached
 # plus new) until prefill gathers, a chunk attends to its selected keys where they lie in the
 # cache, with a Metal kernel that repeats the dense kernel's arithmetic (qsa_exact.py): the
 # same bits, without the scores of the keys that are masked anyway. On an M4 (Qwen4-35B-A3B,
@@ -162,7 +162,7 @@ _QSA_SPARSE_PREFILL_BYTES = int(
 # instead of 0.29 at 16k and 0.16 instead of 0.56 at 31k. Prefill that gathers and decode
 # keep their paths, which round differently. "0" restores the dense path.
 _QSA_EXACT = os.environ.get("EXO_QSA_EXACT", "1").strip() != "0"
-_QSA_EXACT_FROM = int(os.environ.get("EXO_QSA_EXACT_FROM", "4096"))
+_QSA_EXACT_FROM = 4096
 
 
 @dataclass(frozen=True)

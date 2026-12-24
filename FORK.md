@@ -274,7 +274,7 @@ in parentheses where it differs.
   with the slices alone (one run each). Gated by `test_qwen4_ngram_prefetch.py` and `test_qwen4_exp_sliced_prefill.py`.
 - **Exact sparse prefill attention for Qwen4** (`models/qwen4/qsa_exact.py`, `models/qwen4/qwen4_exp.py` `Attention._prefill`,
   `QSAIndexer.select_tiles`; 2026-12-24; the kernel's operations are those of MLX 0.32.5's `steel_attention`; not upstream) —
-  from `EXO_QSA_EXACT_FROM` keys (default 4096) until prefill gathers (`EXO_QSA_SPARSE_PREFILL_FROM`, 36864), a chunk attends
+  from 4,096 keys until prefill gathers (`EXO_QSA_SPARSE_PREFILL_FROM`, 36864), a chunk attends
   only to the keys the indexer selects, read where they lie in the cache, instead of scoring every key and masking most of
   them. The Metal kernel repeats the dense kernel's arithmetic in its order and leaves out only the tiles in which nothing is
   selected, which add 0 there: the output has the same bits. It runs only where MLX would attend with the kernel it copies

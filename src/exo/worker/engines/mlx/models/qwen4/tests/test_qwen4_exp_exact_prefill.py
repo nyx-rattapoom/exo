@@ -1,5 +1,5 @@
 # pyright: reportPrivateUsage=false
-"""Exact sparse prefill (qwen4_exp._QSA_EXACT, qsa_exact.py): from EXO_QSA_EXACT_FROM keys
+"""Exact sparse prefill (qwen4_exp._QSA_EXACT, qsa_exact.py): from 4,096 keys
 until prefill gathers, a Metal kernel attends to the selected keys only, with the bits of
 the dense path. On the CPU: which keys it is told to read, and which slices take it, with a
 stand-in for the kernel. On a Metal GPU: the bits, against the dense path itself."""
@@ -243,3 +243,43 @@ def test_the_kernel_gives_the_dense_paths_bits(
     assert sum(calls) == rows - sum(vector_rows)
     shift = 1
     assert _same_bits(attend(True), dense) < 0.99
+
+
+@on_the_kernels_gpu
+@pytest.mark.parametrize(("start", "rows"), [(4033, 64), (30_001, 2048)])
+def test_the_kernel_reads_no_key_past_the_last(start: int, rows: int) -> None:
+    """The keys end inside the last tile's half (as a cache grown by a follow-up turn does),
+    and NaN lies right behind them: the output has the dense path's bits all the same."""
+    kv_len = start + rows
+    assert kv_len % 8 > 0
+    mx.random.seed(kv_len)
+    rng = np.random.default_rng(kv_len)
+
+    def noise(*shape: int) -> mx.array:
+        return mx.random.normal(shape).astype(mx.bfloat16)
+
+    poison = mx.full((1, 2, 16, 256), float("nan"), dtype=mx.bfloat16)
+    keys = mx.concatenate([noise(1, 2, kv_len, 256), poison], axis=2)[:, :, :kv_len]
+    values = mx.concatenate([noise(1, 2, kv_len, 256), poison], axis=2)[:, :, :kv_len]
+    queries = noise(1, 16, rows, 256)
+
+    n_tiles = -(-kv_len // 16)
+    positions = start + np.arange(rows)[:, None]
+    complete = np.arange(n_tiles * 4)[None] < (positions + 1) // 4
+    picked = (rng.random((rows, n_tiles * 4)) < 0.1) & complete
+    blocks = mx.array(picked.reshape(rows, n_tiles, 4)).astype(mx.uint8)
+    bits = mx.array([1, 2, 4, 8], dtype=mx.uint8)
+    tiles = (blocks * bits).sum(axis=-1).astype(mx.uint8)
+
+    scale = 1 / 16
+    exact = qsa_exact.attend_exact(queries, keys, values, tiles, start, scale)
+    dense = mx.fast.scaled_dot_product_attention(
+        queries,
+        keys,
+        values,
+        scale=scale,
+        mask=_tiles_mask(tiles, start, kv_len)[None, None],
+    )
+    mx.eval(exact, dense)
+    assert not bool(mx.any(mx.isnan(exact)).item())
+    assert _same_bits(exact, dense) == 1.0

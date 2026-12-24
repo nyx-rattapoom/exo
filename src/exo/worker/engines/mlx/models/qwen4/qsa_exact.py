@@ -88,6 +88,7 @@ _SOURCE = """
   const device T* head_values = values + key_head * int64_t(values_strides[1]);
   const uint n_tiles = tiles_shape[1], n_rows = queries_shape[2];
   const device uint8_t* picked = tiles + row * n_tiles;
+  const int last_key = int(keys_shape[2]) - 1, last_value = int(values_shape[2]) - 1;
 
   // The row's own incomplete block: keys own ... position, none when it completes one
   const int position = start + int(row);
@@ -118,13 +119,15 @@ _SOURCE = """
       if (!on[half_]) continue;
       // wn 2: the first and last 128 dimensions summed apart, then together
       float2 first = float2(0), last = float2(0);
-      const device T* k = head_keys + (base + half_ * 8 + sn) * ks + sm;
+      const int key_row = base + half_ * 8 + sn;
+      const device T* k = head_keys + min(key_row, last_key) * ks + sm;
+      const device T* k_next = head_keys + min(key_row + 1, last_key) * ks + sm;
       UNROLL for (short d = 0; d < 16; d++) {
-        T2 pair = T2(k[d * 8], k[ks + d * 8]);
+        T2 pair = T2(k[d * 8], k_next[d * 8]);
         multiply_accumulate<T, T>(first, q[d], pair);
       }
       UNROLL for (short d = 0; d < 16; d++) {
-        T2 pair = T2(k[128 + d * 8], k[ks + 128 + d * 8]);
+        T2 pair = T2(k[128 + d * 8], k_next[128 + d * 8]);
         multiply_accumulate<T, T>(last, q[16 + d], pair);
       }
       first += last;
@@ -153,7 +156,7 @@ _SOURCE = """
     UNROLL for (short d = 0; d < 32; d++) o[d] *= factor;
     UNROLL for (short half_ = 0; half_ < 2; half_++)
       if (on[half_]) {
-        const device T* v = head_values + (base + half_ * 8 + sm) * vs + sn;
+        const device T* v = head_values + min(base + half_ * 8 + sm, last_value) * vs + sn;
         UNROLL for (short d = 0; d < 32; d++) {
           T2 pair = T2(v[d * 8], v[d * 8 + 1]);
           multiply_accumulate<float, T>(o[d], s[half_], pair);
