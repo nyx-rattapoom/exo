@@ -12,8 +12,10 @@ the same bits. With every guess wrong the steps themselves are the other loop's,
 Conversations go through mlx_generate and its prefix cache: whatever the first turn did, the
 second one must be, bit for bit, what it is after a first turn on the loop without overlap,
 and what it is when the prefix cache keeps copies instead of lending its buffers.
+So do conversations about pictures: made-up features take the place of the picture tokens.
 """
 
+import contextlib
 import importlib
 import json
 import multiprocessing
@@ -40,6 +42,7 @@ from transformers import PreTrainedTokenizerFast
 
 from exo.shared.types.common import ModelId
 from exo.shared.types.text_generation import (
+    Base64Image,
     InputMessage,
     InputMessageContent,
     TextGenerationTaskParams,
@@ -66,6 +69,12 @@ from exo.worker.engines.mlx.models.qwen4.tests.test_qwen4_exp_mtp import (
 )
 from exo.worker.engines.mlx.types import KVCacheType
 from exo.worker.engines.mlx.types import Model as ExoModel
+from exo.worker.engines.mlx.vision import (
+    MediaRegion,
+    VisionProcessor,
+    VisionResult,
+    create_vision_embeddings,
+)
 
 LAYERS, SPLIT = 8, 4
 # Both stages hold recurrent and attention layers; the n-gram layer is on the first
@@ -106,6 +115,8 @@ TURN, TURN_AT = 250, 200
 TALK = [*PROMPT[:TURN_AT], TURN, *PROMPT[TURN_AT:]]
 REPLY = 16  # tokens of an answer
 OTHER_TALK = [*PROMPT[TURN_AT::-1], TURN, *PROMPT[:40]]  # a chat that shares nothing
+PICTURE, PICTURE_TOKENS = 251, 30  # each picture is a run of this many of this token
+PICTURE_AT = 20  # where a turn's first picture stands in its text
 
 
 @dataclass(frozen=True)
@@ -123,6 +134,14 @@ class Talk:
     )
     unread: int | None = None  # the second prompt is first cancelled after these chunks
     interrupted: bool = False  # another chat has a turn between the two
+    # The pictures each turn's own message brings; equal numbers are the same picture
+    pictures: tuple[tuple[int, ...], tuple[int, ...]] = ((), ())
+
+
+@dataclass(frozen=True)
+class Prompt:
+    tokens: tuple[int, ...]
+    pictures: tuple[int, ...] = ()  # in the order of their runs of PICTURE
 
 
 @dataclass
@@ -137,6 +156,7 @@ class Report:
     offsets: tuple[int, int] = (0, 0)
     early: int = 0  # steps this rank ran and undid or saw confirmed
     drafts: list[list[list[int]]] = field(default_factory=list)  # DraftGate.accepted
+    expected: list[int] = field(default_factory=list)  # a talk's: decoded plainly
     reused: int = 0  # prompt tokens a second turn took from the prefix cache
     entries: list[tuple[list[int], list[list[np.ndarray]]]] = field(
         default_factory=list
@@ -168,9 +188,34 @@ def _no_repeats(tokens: mx.array, logits: mx.array) -> mx.array:
     return logits
 
 
-def _plain(model: Model, prompt: list[int] = PROMPT) -> list[int]:
+def _picture_embeddings(
+    model: ExoModel, tokens: mx.array, pictures: Sequence[int]
+) -> mx.array:
+    """The prompt's embeddings, with each picture's features in place of its tokens."""
+    hidden = cast(Model, cast(object, model)).language_model.args.hidden_size
+    features = [
+        0.1 * mx.random.normal((PICTURE_TOKENS, hidden), key=mx.random.key(picture))
+        for picture in pictures
+    ]
+    return create_vision_embeddings(model, tokens, mx.concatenate(features), PICTURE)
+
+
+def _plain(
+    model: Model, prompt: list[int] = PROMPT, pictures: Sequence[int] = ()
+) -> list[int]:
+    """The greedy answer, one token at a time."""
     cache = model.make_cache()
-    model(mx.array([prompt[:-2]]), cache)
+    exo_model = cast(ExoModel, cast(object, model))
+    with (
+        generate.patch_embed_tokens(
+            exo_model,
+            _picture_embeddings(exo_model, mx.array(prompt), pictures),
+            token_count=len(prompt),
+        )
+        if pictures
+        else contextlib.nullcontext()
+    ):
+        model(mx.array([prompt[:-2]]), cache)
     logits = model(mx.array([prompt[-2:]]), cache)
     out = [int(_greedy(logits[:, -1]).item())]
     while len(out) < COUNT + 16:
@@ -329,9 +374,7 @@ def _one_run(
             TextGenerationTaskParams,
             cast(object, SimpleNamespace(logprobs=False)),
         )
-        report.mode = mtp_speculative.mtp_decode_mode(
-            exo_model, task, False, caches, group
-        )
+        report.mode = mtp_speculative.mtp_decode_mode(exo_model, task, caches, group)
         tokenizer = _Tokenizer()
         tokenizer.eos_token_ids = run.eos
         mx.random.seed(11)
@@ -388,17 +431,55 @@ def _never(_cache: object) -> bool:
     return False
 
 
-def _second_prompt(talk: Talk, plain: list[int]) -> list[int]:
+def _with_pictures(tokens: list[int], count: int) -> list[int]:
+    """``tokens`` with ``count`` pictures from PICTURE_AT on, a few words between them."""
+    out = tokens[:PICTURE_AT]
+    for n in range(count):
+        at = PICTURE_AT + 5 * n
+        out += [PICTURE] * PICTURE_TOKENS + tokens[at : at + 5]
+    return out + tokens[PICTURE_AT + 5 * count :]
+
+
+def _first_prompt(talk: Talk) -> Prompt:
+    pictures = talk.pictures[0]
+    return Prompt(tuple(_with_pictures(TALK, len(pictures))), pictures)
+
+
+def _second_prompt(talk: Talk, plain: list[int]) -> Prompt:
     """What the client sends next: the conversation so far, or its last message edited."""
     if talk.edited:
-        return [*TALK[: TURN_AT + 1], *PROMPT[:80]]
+        return Prompt((*TALK[: TURN_AT + 1], *PROMPT[:80]))
+    first, (_, pictures) = _first_prompt(talk), talk.pictures
     reply = plain[: talk.cancelled_after or REPLY]
-    return [*TALK, *reply, TURN, *PROMPT[20:100]]
+    message = _with_pictures(PROMPT[20:100], len(pictures))
+    return Prompt((*first.tokens, *reply, TURN, *message), (*first.pictures, *pictures))
+
+
+def _vision(prompt: Prompt) -> VisionProcessor:
+    """Stands in for the vision tower: exo's own embeddings and regions, made-up features."""
+
+    def process(model: ExoModel, **_: object) -> VisionResult:
+        tokens, runs = mx.array(prompt.tokens), list[int]()
+        for at, token in enumerate(prompt.tokens):
+            if token == PICTURE and (not runs or at >= runs[-1] + PICTURE_TOKENS):
+                runs.append(at)
+        return VisionResult(
+            prompt="",
+            prompt_tokens=tokens,
+            embeddings=_picture_embeddings(model, tokens, prompt.pictures),
+            media_regions=[
+                MediaRegion(str(picture), at, at + PICTURE_TOKENS)
+                for picture, at in zip(prompt.pictures, runs, strict=True)
+            ],
+            image_token_id=PICTURE,
+        )
+
+    return cast(VisionProcessor, cast(object, SimpleNamespace(process=process)))
 
 
 def _one_talk(
     model: Model,
-    plains: dict[tuple[int, ...], list[int]],
+    plains: dict[Prompt, list[int]],
     talk: Talk,
     rank: int,
     group: mx.distributed.Group,
@@ -408,13 +489,13 @@ def _one_talk(
     kept = prefix_cache.KVPrefixCache(group)
 
     def turn(
-        prompt: list[int],
+        prompt: Prompt,
         loop: Loop,
         cancelled_after: int | None,
         unread: int | None = None,
     ) -> Report:
         report, caches = Report(), list[object]()
-        plain = plains[tuple(prompt)]
+        plain = plains[prompt]
         with pytest.MonkeyPatch.context() as patch:
             _gates(Run(guesses=talk.guesses), patch)
             # The drafter's own guesses too, but the same steps on every machine
@@ -427,7 +508,7 @@ def _one_talk(
             if talk.lent is False:
                 patch.setattr(prefix_cache, "_can_lend", _never)
             if rank == 1 and talk.guesses != "the head's":
-                _stand_in(model, plain, talk.guesses, patch, len(prompt))
+                _stand_in(model, plain, talk.guesses, patch, len(prompt.tokens))
             _record(model, report, patch)
             real_release = model.spec_release
 
@@ -475,12 +556,15 @@ def _one_talk(
                     input=[InputMessage(role="user", content=InputMessageContent(""))],
                     max_output_tokens=REPLY,
                     temperature=0.0,
+                    images=[Base64Image(str(p)) for p in prompt.pictures],
+                    chat_template_messages=[{"role": "user", "content": ""}],
                 ),
-                tokenizer.decode(prompt),
+                tokenizer.decode(list(prompt.tokens)),
                 kept,
                 group,
                 on_generation_token=on_token,
                 distributed_prompt_progress_callback=on_chunk,
+                vision_processor=_vision(prompt) if prompt.pictures else None,
             )
             try:
                 for out in stream:
@@ -492,16 +576,18 @@ def _one_talk(
             except generate.PrefillCancelled:
                 report.finish = "cancelled"
         assert caches or unread, "the request decoded plainly"
+        report.expected = plain[:REPLY]
         return report
 
-    first = turn(TALK, talk.first, talk.cancelled_after)
+    opening = _first_prompt(talk)
+    first = turn(opening, talk.first, talk.cancelled_after)
     cancelled = talk.cancelled_after is not None
     assert first.finish == ("cancelled" if cancelled else "length")
-    plain = plains[tuple(TALK)]
+    plain = plains[opening]
     assert first.tokens == plain[: (talk.cancelled_after or REPLY + 1) - 1]
     second = _second_prompt(talk, plain)
     if talk.interrupted:
-        assert turn(OTHER_TALK, talk.first, None).finish == "length"
+        assert turn(Prompt(tuple(OTHER_TALK)), talk.first, None).finish == "length"
     if talk.unread is not None:
         stopped = turn(second, talk.second, None, talk.unread)
         assert stopped.finish == "cancelled" and not stopped.tokens
@@ -522,15 +608,18 @@ def _rank(
     place = Path(directory) / str(rank)
     model = _model(place)
     plain = _plain(model)
-    plains: dict[tuple[int, ...], list[int]] = {}
+    plains: dict[Prompt, list[int]] = {}
+
+    def answer(prompt: Prompt) -> list[int]:
+        if prompt not in plains:
+            plains[prompt] = _plain(model, list(prompt.tokens), prompt.pictures)
+        return plains[prompt]
+
     if any(isinstance(run, Talk) for run in runs):
-        plains[tuple(TALK)] = _plain(model, TALK)
-        plains[tuple(OTHER_TALK)] = _plain(model, OTHER_TALK)
+        answer(Prompt(tuple(OTHER_TALK)))
     for run in runs:
         if isinstance(run, Talk):
-            prompt = _second_prompt(run, plains[tuple(TALK)])
-            if tuple(prompt) not in plains:
-                plains[tuple(prompt)] = _plain(model, prompt)
+            answer(_second_prompt(run, answer(_first_prompt(run))))
     drawn = {
         run.seed: _drawn(model, run.seed)
         for run in runs
@@ -927,6 +1016,28 @@ def test_a_lent_entry_is_what_a_copy_would_be(loop: Loop) -> None:
             for mine, theirs in pairs:
                 for x, y in zip(mine, theirs, strict=True):
                     assert len(x) == len(y) and all(map(np.array_equal, x, y)), talk
+
+
+@pytest.mark.parametrize("chunk", [4096, 64])
+def test_answers_about_pictures(chunk: int) -> None:
+    """Requests with pictures decode speculatively too, and say what they do a token at a
+    time: about one picture or two, and in a second turn that goes on from the prefix cache
+    without a picture of its own or with one."""
+    pictures = (((1,), ()), ((1,), (2,)), ((1, 2), ()))
+    guesses: tuple[Guesses, ...] = ("mixed", "the head's")
+    loops: tuple[Loop, ...] = ("overlapped", "speculative")
+    talks = [
+        Talk(loop, loop, guess, chunk=chunk, pictures=shown)
+        for shown in pictures
+        for guess in guesses
+        for loop in loops
+    ]
+    # _one_talk has checked the first turn's answer
+    for talk, (first, last) in zip(talks, _on_two_ranks(talks), strict=True):
+        assert first.tokens == last.tokens == last.expected, talk
+        assert len(first.tokens) == REPLY and first.finish == "length"
+        assert first.reused == len(_first_prompt(talk).tokens) - 2, talk
+        assert any(len(inputs) > 1 for inputs, _ in last.steps[1:]), talk
 
 
 @pytest.mark.parametrize("dying", [0, 1])

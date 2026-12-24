@@ -240,15 +240,14 @@ _MODES: tuple[DecodeMode, ...] = ("plain", "speculative", "overlapped")
 def mtp_decode_mode(
     model: Model,
     task: TextGenerationTaskParams,
-    has_media: bool,
     caches: KVCacheType,
     group: mx.distributed.Group | None,
 ) -> DecodeMode:
     """How this request decodes. Every rank of a model that supports speculative decoding
     asks, and they take the least any of them can do, so a node without the head (or with
     it turned off) only makes the request decode as before, and one without the overlap's
-    switch (mtp_overlap.py) only keeps the steps apart. Requests that want logprobs or
-    carry images decode plainly."""
+    switch (mtp_overlap.py) only keeps the steps apart. Requests that want logprobs
+    decode plainly."""
     # mtp_overlap imports this module's gate and protocol
     from exo.worker.engines.mlx.generator.mtp_overlap import overlap_ready
 
@@ -257,7 +256,7 @@ def mtp_decode_mode(
     )
     if spec_ready is None:
         return "plain"
-    ready = not task.logprobs and not has_media and spec_ready(caches)
+    ready = not task.logprobs and spec_ready(caches)
     mode = 0 if not ready else 2 if overlap_ready(model, group) else 1
     if group is None:
         return _MODES[mode]

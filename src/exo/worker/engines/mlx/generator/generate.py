@@ -1131,9 +1131,7 @@ def _generate(
             head_cache=mtp_head_cache,
             prompt_tokens_total=len(all_prompt_tokens),
         )
-    elif (
-        mode := mtp_decode_mode(model, task, vision is not None, caches, group)
-    ) != "plain":
+    elif (mode := mtp_decode_mode(model, task, caches, group)) != "plain":
         # qwen4_exp: speculative decoding with the model's own MTP head (exo#2608), and
         # with EXO_MTP_OVERLAP the next step started while the last stage checks this one
         generate_speculatively = (
