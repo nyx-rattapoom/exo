@@ -70,6 +70,7 @@ from exo.worker.engines.mlx.generator.mtp_speculative import (
 from exo.worker.engines.mlx.generator.mtp_speculative import (
     mtp_stream_generate as qwen4_exp_mtp_stream_generate,
 )
+from exo.worker.engines.mlx.generator.prompt_ahead import announced_prompt
 from exo.worker.engines.mlx.generator.remote_prefill import remote_prefill
 from exo.worker.engines.mlx.memory_peak import get_peak_memory, reset_peak_memory
 from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
@@ -523,7 +524,8 @@ def prefill(
         logger.info("Starting prefill")
 
     try:
-        with memory_limit:
+        # The last token is read on its own, after the chunks
+        with memory_limit, announced_prompt(model, prompt_tokens[:-1], chunk):
             if use_pipeline:
                 set_pipeline_queue_sends(model, queue_sends=True)
                 assert group is not None

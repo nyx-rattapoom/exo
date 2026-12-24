@@ -40,6 +40,30 @@ def test_slices_are_sized_to_the_budget() -> None:
     assert qwen4_exp.attention_rows(4096, 10**9) == 16  # at least 16 rows
 
 
+@pytest.mark.parametrize("budget", [1 << 28, 1 << 30, 1 << 31, 1 << 32, 1 << 40])
+def test_the_slice_size_leaves_the_same_rows_to_the_vector_kernel(
+    monkeypatch: pytest.MonkeyPatch, budget: int
+) -> None:
+    """MLX rounds slices of up to 8 rows differently: they are those of 1 GiB slices,
+    whatever the slice size, or it would change the answers."""
+    monkeypatch.setattr(qwen4_exp, "_ATTN_SLICE_BYTES", budget)
+    short = 0
+    for length in (2, 8, 9, 16, 17, 209, 512, 1263, 1290, 2047, 2048):
+        for kv_len in range(length, 36_864, 97):
+            slices = qwen4_exp.attention_slices(length, kv_len)
+            assert [row for a, b in slices for row in range(a, b)] == [*range(length)]
+            rows = max(16, min(length, (1 << 30) // (160 * kv_len)))
+            today = [(a, min(length, a + rows)) for a in range(0, length, rows)]
+            if budget == 1 << 30:
+                assert slices == today
+            vector = [(a, b) for a, b in today if b - a <= 8]
+            assert [(a, b) for a, b in slices if b - a <= 8] == vector
+            largest = qwen4_exp.attention_rows(length, kv_len)
+            assert max(b - a for a, b in slices) <= largest + 8
+            short += len(vector)
+    assert short > 100
+
+
 @pytest.mark.parametrize("chunks", [[70], [9, 30, 1, 30], [41, 29]])
 def test_sliced_prefill_matches_one_slice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chunks: list[int]
