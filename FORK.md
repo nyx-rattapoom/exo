@@ -336,7 +336,8 @@ in parentheses where it differs.
   right guess stands; a wrong one is undone whole and the real step runs. The drafter stays on the last stage. Eligible
   is what decodes speculatively on Qwen4 across two pipeline stages over MLX's ring; everything else (JACCL, images,
   logprobs, one node, a node without the switch) decodes as before. Kept tokens are the main model's own samples; the
-  mix of 1, 2 and 3-row steps differs, and with it the rounding, so greedy text can differ in wording.
+  mix of 1, 2 and 3-row steps differs, and with it the rounding: without `EXO_ROW_EXACT` (next entry but one) greedy text
+  can differ in wording.
   Launch line of our two-node cluster (the first four variables are the ones it had before):
 
   ```
@@ -368,6 +369,14 @@ in parentheses where it differs.
   table) against oQ4e, interleaved, both on this build with the since-reverted HC kernels on: decode tok/s -5 to +3 %,
   prefill -1.4 to -4.3 % (the trellis GEMM decodes codes inline), TTFT +1.4 to +4.4 %, MLX peak the same, quality 25/27
   on both, 0 errors in 154 requests.
+- **The same words with guess-ahead on or off, Qwen4 oQh v2** (`models/qwen4/row_exact.py`, `generator/draws.py`;
+  2026-12-24; not upstream) — on by default for trellis checkpoints; `EXO_ROW_EXACT=0` on any node turns it off (the
+  nodes agree at load). MLX multiplies a matrix by one row in one kernel and by two or three in another, and the last
+  bits differ, so with MTP a near-tie could go to the other token. A single row is now sent twice and the first result
+  kept, in the four kinds of layer that differ: the hyper-connection mixers, the GDN's `in_proj_a`/`in_proj_b`, the
+  router and `lm_head`. The draws are keyed by seed and place in the reply, so rows thrown away no longer shift the
+  random numbers of sampled replies; the text of a given seed is another one than before. Rests on MLX 0.32.5's choice
+  of kernels: run `test_qwen4_row_exact.py` and `test_trellis_kernels.py` on an M4 after every MLX update.
 
 ### Expected test failures
 

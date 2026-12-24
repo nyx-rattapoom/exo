@@ -33,6 +33,7 @@ from mlx_lm.generate import GenerationResponse, generation_stream, wired_limit
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.shared.types.text_generation import TextGenerationTaskParams
+from exo.worker.engines.mlx.generator.draws import PlaceDraw
 from exo.worker.engines.mlx.memory_peak import get_peak_memory
 from exo.worker.engines.mlx.types import KVCacheType, Model
 from exo.worker.runner.bootstrap import logger
@@ -274,9 +275,11 @@ def mtp_stream_generate(
     logits_processors: list[Callable[[mx.array, mx.array], mx.array]],
     caches: KVCacheType,
     group: mx.distributed.Group | None,
+    place_draw: PlaceDraw | None = None,
 ) -> Generator[GenerationResponse]:
     """mlx-lm's stream_generate from the prompt's last tokens (the rest is prefilled),
-    speculatively. Yields the same responses, one per token."""
+    speculatively. Yields the same responses, one per token. ``place_draw`` is called before
+    each draw with the token's place in the reply (draws.py)."""
     m = cast(MTPSpeculativeModel, cast(object, model))
     detokenizer = cast(_Detokenizer, tokenizer.detokenizer)
     eos = set(tokenizer.eos_token_ids or ())
@@ -284,7 +287,9 @@ def mtp_stream_generate(
     last_stage = m.spec_is_last_stage()
     history = mx.array(prompt)
 
-    def pick(logits: mx.array, tokens: mx.array) -> mx.array:
+    def pick(logits: mx.array, tokens: mx.array, place: int) -> mx.array:
+        if place_draw is not None:
+            place_draw(place)
         for processor in logits_processors:
             logits = processor(tokens, logits)
         return sampler(logits - mx.logsumexp(logits, keepdims=True))
@@ -346,7 +351,7 @@ def mtp_stream_generate(
             m.spec_track_head(False)
             if last_stage:
                 assert logits is not None
-                first = pick(logits[:, -1, :], history)
+                first = pick(logits[:, -1, :], history, 0)
                 drafts, probs = m.spec_draft(first, caches, first=len(prompt) - 1)
                 mx.eval(first, drafts, probs)
                 context = m.spec_offsets(caches)[0]
@@ -417,7 +422,7 @@ def mtp_stream_generate(
                             if logits_processors and i
                             else history
                         )
-                        samples.append(pick(logits[:, i, :], seen))
+                        samples.append(pick(logits[:, i, :], seen, index + i))
                     rows = mx.concatenate(samples)
                     m.spec_head_trim(caches, chained)
                     drafts, probs = m.spec_draft(rows, caches)
