@@ -529,7 +529,7 @@ def _normalize_tool_calls(msg_dict: dict[str, Any]) -> None:
     """Normalize tool_calls in a message dict.
 
     OpenAI format has tool_calls[].function.arguments as a JSON string,
-    but some chat templates (e.g., GLM) expect it as a dict.
+    but some chat templates (e.g., GLM, Qwen4) expect it as a dict.
     """
     tool_calls = msg_dict.get("tool_calls")
     if not tool_calls or not isinstance(tool_calls, list):
@@ -543,8 +543,28 @@ def _normalize_tool_calls(msg_dict: dict[str, Any]) -> None:
             continue
         args = func.get("arguments")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
         if isinstance(args, str):
-            with contextlib.suppress(json.JSONDecodeError):
-                func["arguments"] = json.loads(args)
+            func["arguments"] = _call_arguments(args)
+
+
+def _call_arguments(written: str) -> dict[str, Any]:
+    """The arguments of an earlier call as an object, which is all that many templates take.
+
+    A call can come back broken: cut off by the length limit, say. It stays in the
+    conversation, so failing on it would fail every later request. The model is shown what
+    was written instead, under a name that says what is wrong with it."""
+    if not written.strip():
+        return {}
+    try:
+        arguments = cast(object, json.loads(written))
+        # Half of a surrogate pair is valid JSON but can't be encoded in a prompt
+        json.dumps(arguments, ensure_ascii=False).encode()
+    except (ValueError, RecursionError):
+        return {"invalid_arguments": written}
+    if arguments is None:
+        return {}
+    if not isinstance(arguments, dict):
+        return {"invalid_arguments": written}
+    return cast(dict[str, Any], arguments)
 
 
 def _collect_nested_property_names(schema: dict[str, Any]) -> set[str]:

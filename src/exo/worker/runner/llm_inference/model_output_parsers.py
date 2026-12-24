@@ -24,6 +24,10 @@ from exo.worker.engines.mlx.utils_mlx import (
     detect_thinking_prompt_suffix,
 )
 from exo.worker.runner.bootstrap import logger
+from exo.worker.runner.llm_inference.tool_call_tags import (
+    tag_every_match,
+    tag_function_calls,
+)
 from exo.worker.runner.llm_inference.tool_parsers import (
     ToolParser,
     XmlToolCallArgumentStream,
@@ -269,26 +273,40 @@ def parse_tool_calls(
     # Calls streamed in part that never parsed: the client has them at their index
     orphaned_calls = 0
 
-    for response in responses:
+    start, end = tool_parser.start_parsing, tool_parser.end_parsing
+    if tool_parser.calls_are_function_tags:
+        tagged_responses = tag_function_calls(
+            responses, start, end, tool_names(tools or [])
+        )
+    else:
+        tagged_responses = tag_every_match(responses, start, end)
+
+    for tagged in tagged_responses:
+        response = tagged.response
         if response is None:
             yield None
             continue
 
-        if not in_tool_call and response.text.startswith(tool_parser.start_parsing):
+        if tagged.starts_call:
             in_tool_call = True
             if stream_arguments and tools:
                 argument_stream = XmlToolCallArgumentStream(tools)
                 streamed_call_id = None
 
+        if not tagged.ends_call and response.text.endswith(end):
+            # An end tag that is part of an argument: the rest of the call goes out once
+            # it is complete, when it is certain what belongs to the argument
+            argument_stream = None
+
         if (
             in_tool_call
             and argument_stream is not None
-            and not response.text.endswith(tool_parser.end_parsing)
+            and not tagged.ends_call
             and response.finish_reason is None
         ):
             text = response.text
             if not tool_call_text_parts:
-                text = text.removeprefix(tool_parser.start_parsing)
+                text = text.removeprefix(start)
             name, arguments = argument_stream.feed(text)
             if name is not None:
                 streamed_call_id = str(uuid4())
@@ -322,7 +340,7 @@ def parse_tool_calls(
             continue
 
         tool_call_text_parts.append(response.text)
-        if response.text.endswith(tool_parser.end_parsing):
+        if tagged.ends_call:
             # parse the actual tool calls from the tool call text
             combined = "".join(tool_call_text_parts)
             parsed = tool_parser.parse(combined.strip(), tools=tools)

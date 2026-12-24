@@ -25,6 +25,7 @@ from exo.shared.request_errors import (
 from exo.shared.types.chunks import Chunk, ErrorChunk, TokenChunk
 from exo.shared.types.common import NodeId, SessionId, SystemId
 from exo.shared.types.events import IndexedEvent, StateSnapshot
+from exo.shared.types.tasks import TextGeneration
 from exo.shared.types.worker.runners import RunnerLoading, RunnerReady
 from exo.utils.channels import channel
 from exo.worker.serving import RefusalError
@@ -298,3 +299,32 @@ async def test_a_request_whose_client_leaves_while_it_is_delivered_is_dropped_ev
             lambda: all(not tasks for tasks in cluster.in_progress().values()),
             what="dropped everywhere",
         )
+
+
+@pytest.mark.parametrize("asked", [None, 0, 7])
+async def test_every_device_gets_the_same_seed(asked: int | None) -> None:
+    """A request without a seed gets one before it is sent: chosen on each device, the
+    devices would sample different tokens for the same reply."""
+    async with serving_cluster(2, tokens=5) as cluster:
+        api = api_node(cluster)
+        params = cluster.task().task_params.model_copy(update={"seed": asked})
+        seeds: list[int | None] = []
+        for _ in range(3):
+            stream = await api._start_text(params)  # pyright: ignore[reportPrivateUsage]
+            running = [rank.supervisor.in_progress for rank in cluster.ranks]
+            await cluster.settled(lambda running=running: all(running))
+            tasks = [task for tasks in running for task in tasks.values()]
+            assert len(tasks) == 2
+            of_each_device: set[int | None] = set()
+            for task in tasks:
+                assert isinstance(task, TextGeneration)
+                of_each_device.add(task.task_params.seed)
+            assert len(of_each_device) == 1
+            seeds += of_each_device
+            await read(stream)
+            await cluster.settled(lambda running=running: not any(running))
+        if asked is None:
+            # Asking again is not the same request again
+            assert None not in seeds and len(set(seeds)) == 3
+        else:
+            assert seeds == [asked] * 3

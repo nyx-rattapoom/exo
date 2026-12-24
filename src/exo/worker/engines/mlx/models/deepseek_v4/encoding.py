@@ -203,6 +203,8 @@ def encode_arguments_to_dsml(tool_call: Dict[str, str]) -> str:
         arguments = json.loads(tool_call["arguments"])
     except Exception:
         arguments = {"arguments": tool_call["arguments"]}
+    if not isinstance(arguments, dict):
+        arguments = {"arguments": tool_call["arguments"]}
 
     for k, v in arguments.items():
         p_dsml_str = p_dsml_template.format(

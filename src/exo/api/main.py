@@ -330,6 +330,14 @@ def _image_stream_error_event(message: str) -> str:
     return f"data: {error_response.model_dump_json()}\n\n"
 
 
+def _with_seed(params: TextGenerationTaskParams) -> TextGenerationTaskParams:
+    """A request without a seed gets a random one here, before it is sent: every device
+    that runs it samples the same tokens only if they all have the same seed."""
+    if params.seed is not None:
+        return params
+    return params.model_copy(update={"seed": random.randint(0, 2**32 - 1)})
+
+
 def _ensure_seed(params: AdvancedImageParams | None) -> AdvancedImageParams:
     """Ensure advanced params has a seed set for distributed consistency."""
     if params is None:
@@ -1170,7 +1178,7 @@ class API:
                 )
 
     async def _start_text(self, task_params: TextGenerationTaskParams) -> ServeStream:
-        return await self._start(task_params.with_card_sampling_defaults())
+        return await self._start(_with_seed(task_params.with_card_sampling_defaults()))
 
     async def _token_chunk_stream(
         self, stream: ServeStream

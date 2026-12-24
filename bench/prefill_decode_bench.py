@@ -248,6 +248,8 @@ def run_one(
         "messages": [{"role": "user", "content": content}],
         "stream": False,
         "max_tokens": tg,
+        # The same text every run: how fast it is written depends on it
+        "seed": 42,
     }
 
     t0 = time.perf_counter()

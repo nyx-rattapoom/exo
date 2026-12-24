@@ -284,6 +284,8 @@ def run_one_completion(
         "model": model_id,
         "messages": [{"role": "user", "content": content}],
         "max_tokens": tg,
+        # The same text every run: how fast it is written depends on it
+        "seed": 42,
         "logprobs": False,
         "use_prefix_cache": use_prefix_cache,
     }
@@ -738,6 +740,7 @@ def main() -> int:
                                 "messages": [{"role": "user", "content": content}],
                                 "stream": False,
                                 "max_tokens": tg,
+                                "seed": 42,
                                 "logprobs": False,
                                 "use_prefix_cache": args.use_prefix_cache,
                             }

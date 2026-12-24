@@ -100,10 +100,14 @@ class TestParseToolCalls:
         texts = ["<tool_call>", "\n</function=\n", "</tool_call>"]
         results = list(parse_tool_calls(_make_responses(texts), parser, tools=None))
 
-        assert len(results) == 1
-        assert isinstance(results[0], GenerationResponse)
-        assert results[0].text == "<tool_call>\n</function=\n</tool_call>"
-        assert results[0].finish_reason == "stop"
+        given_back = [r for r in results if isinstance(r, GenerationResponse)]
+        assert len(given_back) == len(results)
+        assert (
+            "".join(r.text for r in given_back)
+            == "<tool_call>\n</function=\n</tool_call>"
+        )
+        finishes = [r.finish_reason for r in given_back]
+        assert finishes[-1] == "stop" and not any(finishes[:-1])
 
     def test_string_arguments_that_look_like_json_stay_strings(self):
         """mlx-lm's glm47 parser (GLM-4.5 and later, Flint) decodes an argument value as
@@ -532,9 +536,9 @@ class TestQwenSchemaPathMatchesStrictTyping:
         from mlx_lm.tool_parsers.qwen3_coder import parse_tool_call
 
         text = f"<tool_call>\n<function=run>\n{body}\n</function>\n</tool_call>"
-        parsed = make_mlx_parser(
-            "<tool_call>", "</tool_call>", parse_tool_call
-        ).parse(text, tools=self._tools)
+        parsed = make_mlx_parser("<tool_call>", "</tool_call>", parse_tool_call).parse(
+            text, tools=self._tools
+        )
         assert parsed is not None
         strict: dict[str, Any] = parse_tool_call(  # pyright: ignore[reportAssignmentType]
             text.removeprefix("<tool_call>").removesuffix("</tool_call>"), self._tools
@@ -597,6 +601,8 @@ class TestQwenSchemaPathMatchesStrictTyping:
 
     def test_unknown_parameter_after_a_long_gap(self):
         arguments, strict = self._both(
-            "<parameter=command>\nls\n</parameter>" + "\n" * 100 + "<parameter=zz>\nextra\n</parameter>"
+            "<parameter=command>\nls\n</parameter>"
+            + "\n" * 100
+            + "<parameter=zz>\nextra\n</parameter>"
         )
         assert arguments == strict == {"command": "ls", "zz": "extra"}

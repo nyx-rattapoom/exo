@@ -161,6 +161,21 @@ CASES: list[tuple[str, dict[str, Any], str, object]] = [
         '{"sku": "1", "count": "3"}',
         {"sku": "1", "count": 3},
     ),
+    # Whole numbers keep every digit
+    ("large integer", {"type": "integer"}, "9007199254740993", 9007199254740993),
+    ("large negative", {"type": "integer"}, "-9007199254740993", -9007199254740993),
+    ("larger than 64 bits", {"type": "integer"}, "1" * 30, int("1" * 30)),
+    (
+        "optional large integer",
+        _optional("integer"),
+        "9007199254740993",
+        9007199254740993,
+    ),
+    ("integer written as a decimal", {"type": "integer"}, "5.0", 5),
+    ("integer with an exponent", {"type": "integer"}, "1e3", 1000),
+    ("integer with zeros", {"type": "integer"}, "007", 7),
+    ("number", {"type": "number"}, "2.5", 2.5),
+    ("whole number", {"type": "number"}, "5.0", 5),
     # A schema that says nothing about the type
     ("anything", {"description": "Any value"}, "5", "5"),
     ("anything or null", {"anyOf": [{}, {"type": "null"}]}, "5", "5"),
