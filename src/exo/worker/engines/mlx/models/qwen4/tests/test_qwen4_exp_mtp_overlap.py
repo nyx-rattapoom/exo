@@ -603,6 +603,10 @@ def _rank(
     rank: int, hosts: str, directory: str, runs: Sequence[Run | Talk], answers: object
 ) -> None:
     os.environ["MLX_HOSTFILE"], os.environ["MLX_RANK"] = hosts, str(rank)
+    # With a GPU, prefill still reads its memory size from the default device's
+    # device_info(), and the CPU's has none: keep the one read before the switch
+    device_info = mx.device_info()
+    mx.device_info = lambda: device_info
     mx.set_default_device(mx.cpu)
     group = mx.distributed.init(backend="ring", strict=True)
     place = Path(directory) / str(rank)
