@@ -561,6 +561,7 @@ async def _call_api(
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
+        "seed": 42,
     }
     if reasoning_effort is not None:
         body["reasoning_effort"] = reasoning_effort

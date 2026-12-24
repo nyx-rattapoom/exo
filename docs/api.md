@@ -269,12 +269,13 @@ Executes a chat completion request using an OpenAI-compatible schema. Supports s
 * `model`: string, required - Model ID to use
 * `messages`: array, required - Conversation messages
 * `stream`: boolean (default: false) - Enable streaming responses
-* `max_tokens`: integer (optional) - Maximum tokens to generate
+* `max_completion_tokens`: integer (optional) - Maximum tokens to generate, thinking included
+* `max_tokens`: integer (optional) - The older name of `max_completion_tokens`, which wins if both are given
 * `temperature`: float (optional) - Sampling temperature
 * `top_p`: float (optional) - Nucleus sampling parameter
 * `top_k`: integer (optional) - Top-k sampling parameter
 * `stop`: string or array (optional) - Stop sequences
-* `seed`: integer (optional) - Random seed for reproducibility
+* `seed`: integer (optional) - Random seed for reproducibility. Without one, each request gets a random seed
 * `enable_thinking`: boolean (optional) - Enable thinking mode for capable models (DeepSeek V3.1, Qwen3, GLM-4.7)
 * `tools`: array (optional) - Tool definitions for function calling
 * `tool_choice`: string or object (optional) - `auto` (default), `none`, `required`, or `{"type": "function", "function": {"name": "..."}}`. The model is offered only the tools it may call and told when it must call one, but what it writes isn't constrained: a call to any other tool is left out, and if no allowed call remains, the request fails with the code `tool_use_failed`. The Claude and Responses APIs take theirs the same way

@@ -77,6 +77,20 @@ in parentheses where it differs.
     400 with code `tool_use_failed`, or, when streaming, an error event after the text already sent. A request
     with `auto`, `none` or no `tool_choice` never ends that way: a text answer is a normal answer there. Gated
     by `test_tool_choice.py` and `test_qwen4_forced_tool_call.py`.
+  - For calls in Qwen3-Coder's format, a tag counts only where a real call can start or end
+    (`runner/llm_inference/tool_call_tags.py`): `<tool_call>` needs a `<function=` after it (while thinking, one
+    of the request's functions), and `</tool_call>` needs a closing tag before it, or the end of the reply or
+    another call after it. A whole call quoted in an argument is part of the argument. Two things stay
+    undecidable: a loose `</tool_call>` in an argument right before a quoted call, and a complete call to a real
+    function recalled while thinking, which counts as a call. Gated by `test_quoted_tool_tags.py`.
+  - Whole numbers for an integer or number argument keep every digit; mlx-lm's parser rounds them above 2^53.
+  - Arguments in the history that aren't a JSON object reach the template as `{"invalid_arguments": "<what was
+    written>"}`: Qwen4's takes only an object, so one broken call failed every later request of its conversation.
+    Gated by `test_qwen4_broken_call_history.py`.
+- **A random seed per request, and `max_completion_tokens`** (`api/main.py`, `api/adapters/chat_completions.py`)
+  — upstream samples every request without a seed with 42, so asking again gave the same answer, and ignores
+  OpenAI's newer name for `max_tokens`. The API node picks the seed before it sends the request, so all devices
+  sample the same tokens. The scripts in `bench/` send `seed: 42` to stay comparable from run to run.
 - **Streamed usage in its own `choices: []` event** (`api/adapters/chat_completions.py`, `api/main.py`,
   `3c11bf39` (`14e2a298`)) — upstream has the `stream_options.include_usage` request field but not the
   event. With `stream_options.include_usage`, the finish chunk no longer carries `usage`; a trailing

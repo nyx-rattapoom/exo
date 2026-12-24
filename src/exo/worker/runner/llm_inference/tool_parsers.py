@@ -1,4 +1,5 @@
 import ast
+import contextlib
 import json
 import math
 import re
@@ -17,6 +18,9 @@ class ToolParser:
     _inner_parser: Callable[
         [str, list[dict[str, Any]] | None], list[ToolCallItem] | None
     ]
+    # Calls are Qwen3-Coder's `<function=name>...` between the tags, by which a tag that
+    # only is part of the text can be told (see tool_call_tags.py)
+    calls_are_function_tags: bool = False
 
     def parse(
         self, text: str, tools: list[dict[str, Any]] | None
@@ -237,12 +241,17 @@ def _coerce_tool_arg_with_schema(  # pyright: ignore[reportAny]
         if isinstance(value, (int, float)):
             return value
         if isinstance(value, str):
+            stripped = value.strip()
             try:
-                num = float(value.strip())
-                if math.isfinite(num):
-                    return num
+                num = float(stripped)
             except ValueError:
                 return value
+            with contextlib.suppress(ValueError):
+                whole = int(stripped)
+                if whole != num:
+                    return whole
+            if math.isfinite(num):
+                return num
         return value
 
     if schema_type == "boolean":
@@ -363,7 +372,11 @@ def _parse_xml_lenient(text: str) -> dict[str, Any] | None:
     return {"name": name, "arguments": arguments}
 
 
-_xml_function_open_regex = re.compile(r"<function=([^>\n]+)>")
+xml_function_open_regex = re.compile(r"<function=([^>\n]+)>")
+# A whole call inside another one's argument: its tags are part of the value
+quoted_call_regex = re.compile(
+    r"<tool_call>\s*<function=[^>\n]+>.*?</function>\s*</tool_call>", re.DOTALL
+)
 _xml_parameter_close_regex = re.compile(r"\n?</param[a-z]*>\s*$")
 _xml_parameter_open_regex = re.compile(r'<parameter(?:=|\s+name=)"?([^">\n]+?)"?>')
 _xml_value_boundary_regex = re.compile(r"</param[a-z]*>$")
@@ -381,11 +394,24 @@ def _parse_xml_with_schema(
     value runs until the next opening tag for one of the tool's parameters, and
     only the close tag at its very end is removed.
     """
-    function_matches = list(_xml_function_open_regex.finditer(text))
-    if len(function_matches) != 1:
+    function_open = xml_function_open_regex.search(text)
+    if function_open is None:
         return None
-    name = function_matches[0].group(1).strip()
-    body = text[function_matches[0].end() :]
+    name = function_open.group(1).strip()
+    body = text[function_open.end() :]
+    quoted_calls = [quoted.span() for quoted in quoted_call_regex.finditer(body)]
+
+    def is_quoted(tag: re.Match[str]) -> bool:
+        return any(start <= tag.start() < end for start, end in quoted_calls)
+
+    for other_function in xml_function_open_regex.finditer(body):
+        before = body[: other_function.start()].rstrip()
+        if not is_quoted(other_function) and (
+            not before.endswith("<tool_call>")
+            or before.removesuffix("<tool_call>").rstrip().endswith("</function>")
+        ):
+            # A second function, not the start of a call in the text of an argument
+            return None
     function_close = body.rfind("</function>")
     if function_close != -1:
         body = body[:function_close]
@@ -415,10 +441,13 @@ def _parse_xml_with_schema(
     opening_tags = [
         tag
         for tag in _xml_parameter_open_regex.finditer(body)
-        if tag.group(1).strip() in known_names
-        or _xml_value_boundary_regex.search(body[: tag.start()].rstrip()[-16:])
-        is not None
-        or not body[: tag.start()].strip()
+        if not is_quoted(tag)
+        and (
+            tag.group(1).strip() in known_names
+            or _xml_value_boundary_regex.search(body[: tag.start()].rstrip()[-16:])
+            is not None
+            or not body[: tag.start()].strip()
+        )
     ]
     if not any(tag.group(1).strip() in known_names for tag in opening_tags):
         return None
@@ -507,7 +536,7 @@ def _decoded_literal(value: str) -> object:
 def _convert_qwen3_coder_value(value: str, schema: Any) -> Any:  # pyright: ignore[reportAny]
     """Type a parameter value exactly as mlx-lm's qwen3_coder parser does
     (`mlx_lm/tool_parsers/qwen3_coder.py:_convert_param_value`), so a call that both
-    parsers split the same way gets the same arguments."""
+    parsers split the same way gets the same arguments (but for large whole numbers)."""
     if value.lower() == "null":
         return None
     if not isinstance(schema, dict) or not schema:
@@ -523,12 +552,18 @@ def _convert_qwen3_coder_value(value: str, schema: Any) -> Any:  # pyright: igno
     if value_type in _string_types:
         return value
     if value_type.startswith(("int", "uint", "long", "short", "unsigned")):
+        # Unlike qwen3_coder, which reads every number as a float: that rounds whole
+        # numbers above 2**53, such as the ids of chat services
+        with contextlib.suppress(ValueError):
+            return int(value)
         as_float = float(value)
         as_int = int(as_float)
         if as_float - as_int != 0:
             raise ValueError(f"Invalid integer literal {value!r}")
         return as_int
     if value_type.startswith(("num", "float")):
+        with contextlib.suppress(ValueError):
+            return int(value)
         as_float = float(value)
         as_int = int(as_float)
         return as_float if as_float - as_int != 0 else as_int
@@ -656,7 +691,7 @@ class XmlToolCallArgumentStream:
 
     def _read_function(self) -> None:
         text = self._pending.lstrip()
-        match = _xml_function_open_regex.match(text)
+        match = xml_function_open_regex.match(text)
         if match is None:
             if not (
                 "<function=".startswith(text)
@@ -854,6 +889,9 @@ def make_mlx_parser(
         start_parsing=tool_call_start,
         end_parsing=tool_call_end,
         _inner_parser=parse_tool_calls,
+        # Compared by name: mlx_lm needs MLX, which this module does without
+        calls_are_function_tags=tool_parser.__module__
+        == "mlx_lm.tool_parsers.qwen3_coder",
     )
 
 
