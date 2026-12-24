@@ -10,7 +10,8 @@ runs early and nothing is undone: the logits of every step and the caches at the
 the same bits. With every guess wrong the steps themselves are the other loop's, bit for bit.
 
 Conversations go through mlx_generate and its prefix cache: whatever the first turn did, the
-second one must be, bit for bit, what it is after a first turn on the loop without overlap.
+second one must be, bit for bit, what it is after a first turn on the loop without overlap,
+and what it is when the prefix cache keeps copies instead of lending its buffers.
 """
 
 import importlib
@@ -21,7 +22,7 @@ import socket
 import tempfile
 import time
 from collections.abc import Callable, Generator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal, cast
@@ -101,6 +102,7 @@ class Run:
 TURN, TURN_AT = 250, 200
 TALK = [*PROMPT[:TURN_AT], TURN, *PROMPT[TURN_AT:]]
 REPLY = 16  # tokens of an answer
+OTHER_TALK = [*PROMPT[TURN_AT::-1], TURN, *PROMPT[:40]]  # a chat that shares nothing
 
 
 @dataclass(frozen=True)
@@ -113,6 +115,11 @@ class Talk:
     cancelled_after: int | None = None  # the first turn, by the runner's callback
     edited: bool = False  # the second prompt replaces the last message, not follows it
     chunk: int = 4096  # prefill's step: a prompt this long is read through the pipeline
+    lent: bool | None = (
+        None  # follow-ups update their entry, in its buffers or in copies
+    )
+    unread: int | None = None  # the second prompt is first cancelled after these chunks
+    interrupted: bool = False  # another chat has a turn between the two
 
 
 @dataclass
@@ -128,6 +135,9 @@ class Report:
     early: int = 0  # steps this rank ran and undid or saw confirmed
     drafts: list[list[list[int]]] = field(default_factory=list)  # DraftGate.accepted
     reused: int = 0  # prompt tokens a second turn took from the prefix cache
+    entries: list[tuple[list[int], list[list[np.ndarray]]]] = field(
+        default_factory=list
+    )  # the prefix cache at the end: each entry's tokens and caches
     mode: str = ""
     error: str = ""
     seconds: float = 0.0
@@ -355,6 +365,10 @@ def _word_tokenizer() -> TokenizerWrapper:
     )
 
 
+def _never(_cache: object) -> bool:
+    return False
+
+
 def _second_prompt(talk: Talk, plain: list[int]) -> list[int]:
     """What the client sends next: the conversation so far, or its last message edited."""
     if talk.edited:
@@ -374,7 +388,12 @@ def _one_talk(
     tokenizer = _word_tokenizer()
     kept = prefix_cache.KVPrefixCache(group)
 
-    def turn(prompt: list[int], loop: Loop, cancelled_after: int | None) -> Report:
+    def turn(
+        prompt: list[int],
+        loop: Loop,
+        cancelled_after: int | None,
+        unread: int | None = None,
+    ) -> Report:
         report, caches = Report(), list[object]()
         plain = plains[tuple(prompt)]
         with pytest.MonkeyPatch.context() as patch:
@@ -384,6 +403,10 @@ def _one_talk(
             patch.setattr(mtp_overlap, "_ON", loop == "overlapped")
             patch.setattr(generate, "PREFILL_STEP_SIZE", talk.chunk)
             patch.setattr(prefix_cache, "_MEMORY_THRESHOLD", 2.0)
+            if talk.lent is not None:
+                patch.setattr(generate, "MIN_PREFIX_HIT_TO_UPDATE", 100)
+            if talk.lent is False:
+                patch.setattr(prefix_cache, "_can_lend", _never)
             if rank == 1 and talk.guesses != "the head's":
                 _stand_in(model, plain, talk.guesses, patch, len(prompt))
             _record(model, report, patch)
@@ -403,6 +426,27 @@ def _one_talk(
                 if count == cancelled_after:
                     raise generate.PrefillCancelled
 
+            real_take_back = kept.take_back
+
+            def take_back(intact: bool = True) -> None:
+                # The stream has been closed; after this the caches are the entry's alone
+                assert caches or unread is not None
+                if caches:
+                    report.offsets = model.spec_offsets(caches)
+                    report.caches = [_contents(c) for c in caches]
+                real_take_back(intact)
+
+            chunks_read = 0
+
+            def on_chunk() -> None:
+                nonlocal chunks_read
+                chunks_read += 1
+                seen = mx.distributed.all_gather(mx.array([chunks_read]), group=group)
+                assert seen.tolist() == [chunks_read] * 2
+                if chunks_read == unread:
+                    raise generate.PrefillCancelled
+
+            patch.setattr(kept, "take_back", take_back)
             patch.setattr(model, "spec_release", release)
             stream = generate.mlx_generate(
                 cast(ExoModel, cast(object, model)),
@@ -417,6 +461,7 @@ def _one_talk(
                 kept,
                 group,
                 on_generation_token=on_token,
+                distributed_prompt_progress_callback=on_chunk,
             )
             try:
                 for out in stream:
@@ -427,9 +472,7 @@ def _one_talk(
                         report.reused = details.cached_tokens
             except generate.PrefillCancelled:
                 report.finish = "cancelled"
-        assert caches, "the request decoded plainly"
-        report.offsets = model.spec_offsets(caches)
-        report.caches = [_contents(c) for c in caches]
+        assert caches or unread, "the request decoded plainly"
         return report
 
     first = turn(TALK, talk.first, talk.cancelled_after)
@@ -437,7 +480,18 @@ def _one_talk(
     assert first.finish == ("cancelled" if cancelled else "length")
     plain = plains[tuple(TALK)]
     assert first.tokens == plain[: (talk.cancelled_after or REPLY + 1) - 1]
-    return turn(_second_prompt(talk, plain), talk.second, None)
+    second = _second_prompt(talk, plain)
+    if talk.interrupted:
+        assert turn(OTHER_TALK, talk.first, None).finish == "length"
+    if talk.unread is not None:
+        stopped = turn(second, talk.second, None, talk.unread)
+        assert stopped.finish == "cancelled" and not stopped.tokens
+    report = turn(second, talk.second, None)
+    report.entries = [
+        (cast(list[int], prompt.tolist()), [_contents(c) for c in caches])
+        for prompt, caches in zip(kept.prompts, kept.caches, strict=True)
+    ]
+    return report
 
 
 def _rank(
@@ -452,6 +506,7 @@ def _rank(
     plains: dict[tuple[int, ...], list[int]] = {}
     if any(isinstance(run, Talk) for run in runs):
         plains[tuple(TALK)] = _plain(model, TALK)
+        plains[tuple(OTHER_TALK)] = _plain(model, OTHER_TALK)
     for run in runs:
         if isinstance(run, Talk):
             prompt = _second_prompt(run, plains[tuple(TALK)])
@@ -785,6 +840,40 @@ def test_the_next_turn_after_an_overlapped_one(second: Loop) -> None:
             assert all(map(np.array_equal, a.logits, b.logits))
             for x, y in zip(a.caches, b.caches, strict=True):
                 assert len(x) == len(y) and all(map(np.array_equal, x, y)), talk
+
+
+@pytest.mark.parametrize("loop", ["speculative", "overlapped"])
+def test_a_lent_entry_is_what_a_copy_would_be(loop: Loop) -> None:
+    """The same conversations with the prefix cache's buffers lent to the requests and with
+    copies: the same steps, bits and caches on both ranks, and the same entries left."""
+    mixed = Talk(loop, loop, "mixed", chunk=64)
+    cases = (
+        mixed,
+        replace(mixed, cancelled_after=3),
+        replace(mixed, edited=True),
+        replace(mixed, unread=1),
+        replace(mixed, unread=2),
+        replace(mixed, cancelled_after=2, unread=2, interrupted=True),
+        Talk(loop, loop, "the head's"),
+    )
+    talks = [replace(case, lent=lent) for case in cases for lent in (True, False)]
+    reports = _on_two_ranks(talks)
+    for talk, lent, copied in zip(talks[::2], reports[::2], reports[1::2], strict=True):
+        assert len(lent[0].tokens) == REPLY, talk
+        for a, b in zip(lent, copied, strict=True):
+            assert (a.tokens, a.steps, a.offsets) == (b.tokens, b.steps, b.offsets)
+            assert a.reused == b.reused == (TURN_AT if talk.edited else len(TALK) - 2)
+            assert all(map(np.array_equal, a.logits, b.logits)), talk
+            assert len(a.entries) == len(b.entries) == (2 if talk.interrupted else 1)
+            pairs = [(a.caches, b.caches)]
+            for (tokens, mine), (same_tokens, theirs) in zip(
+                a.entries, b.entries, strict=True
+            ):
+                assert tokens == same_tokens, talk
+                pairs.append((mine, theirs))
+            for mine, theirs in pairs:
+                for x, y in zip(mine, theirs, strict=True):
+                    assert len(x) == len(y) and all(map(np.array_equal, x, y)), talk
 
 
 @pytest.mark.parametrize("dying", [0, 1])

@@ -1,9 +1,10 @@
+import copy
 import gc
 import os
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, cast, final
 
 import mlx.core as mx
 import numpy as np
@@ -61,6 +62,16 @@ _MAX_BYTES = int(
         "EXO_PREFIX_CACHE_MAX_BYTES", str(psutil.virtual_memory().total // 10)
     )
 )
+
+
+# A prompt updates the entry it was restored from, instead of getting one of its own, when
+# at least this share of it came from there
+_MIN_PREFIX_HIT_RATIO_TO_UPDATE = 0.5
+
+# A follow-up borrows its entry's buffers (KVPrefixCache.get_kv_cache) only if that cuts at
+# most this many tokens off the entry: what a prompt that goes back to the entry reads again
+# if the follow-up is cancelled before it is saved
+_MOST_TOKENS_CUT_BY_A_LOAN = 4096
 
 
 # Turn-boundary checkpoints, for hybrid models whose chat template marks turns with
@@ -402,7 +413,58 @@ def has_non_kv_caches(cache: KVCacheType) -> bool:
     return any(is_non_trimmable_cache_entry(c) for c in cache)
 
 
+def continues_entry(hit_length: int, prompt_length: int, min_hit_length: int) -> bool:
+    """Whether a prompt with ``hit_length`` tokens restored from an entry is saved over that
+    entry; otherwise it gets one of its own."""
+    return (
+        hit_length >= min_hit_length
+        and hit_length >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE * prompt_length
+    )
+
+
+def _can_lend(cache: KVCacheType) -> bool:
+    """Whether an entry can share its buffers with the request that writes on in them: its
+    attention caches only append after their length, so the entry's rows stay as they are.
+    Recurrent states are replaced at every step and small: the entry has its own. Any other
+    kind of cache is copied whole."""
+    return any(isinstance(c, KVCache) for c in cache) and all(
+        isinstance(c, (KVCache, ArraysCache)) for c in cache
+    )
+
+
+def _moved(cache: KVCache, length: int) -> KVCache:
+    """``cache`` cut to ``length`` tokens as a new object. The old one is left empty: what
+    still refers to it (the MTP head's tracker, a generator closed late) neither reaches the
+    buffers nor keeps them alive."""
+    moved = copy.copy(cache)
+    moved.offset = length
+    fields = cast(dict[str, object], vars(cache))
+    for name, value in list(fields.items()):
+        if isinstance(value, mx.array):
+            setattr(cache, name, None)
+    cache.offset = 0
+    return moved
+
+
+@final
+@dataclass(frozen=True)
+class _Loan:
+    """An entry whose KV caches are the very objects a running request writes on in."""
+
+    caches: list[object]  # the entry's list in KVPrefixCache.caches
+    lengths: list[int | None]  # each KV cache's length in the entry
+
+
 class KVPrefixCache:
+    """The caches of earlier prompts.
+
+    A copied KV cache shares its buffers only until either side writes, and then exists
+    twice: 1.9 GB more on one node for a Qwen4 35B at 128K. A request that runs alone
+    therefore borrows (``get_kv_cache(borrow_from=...)``, ``lend=True`` when it is saved):
+    the entry and the request hold the same KV caches, the entry with its own length, which
+    the request only writes after. At every moment the entry is a valid one of the tokens in
+    its prompt, whatever becomes of the request, and ``take_back`` ends the loan."""
+
     def __init__(self, group: mx.distributed.Group | None):
         self.prompts: list[mx.array] = []  # mx array of tokens (ints)
         self.caches: list[KVCacheType] = []
@@ -415,6 +477,7 @@ class KVPrefixCache:
         self._replies: list[list[int] | None] = []
         self._access_counter: int = 0
         self._group = group
+        self._loan: _Loan | None = None
 
     def clear(self):
         """Clear all cached prompts and caches."""
@@ -426,6 +489,55 @@ class KVPrefixCache:
         self._entry_bytes.clear()
         self.prefill_tps.clear()
         self._replies.clear()
+        self._loan = None
+
+    def _remove(self, index: int) -> None:
+        self.prompts.pop(index)
+        self.caches.pop(index)
+        self._snapshots.pop(index)
+        self._media_regions.pop(index)
+        self._last_used.pop(index)
+        self._entry_bytes.pop(index)
+        self.prefill_tps.pop(index)
+        self._replies.pop(index)
+
+    def _stored_caches(self, cache: KVCacheType, lend: bool) -> KVCacheType:
+        """``cache`` as an entry holds it: a copy, or lent to the request that goes on in
+        it (one request at a time)."""
+        if not lend or self._loan is not None or not _can_lend(cache):
+            return deepcopy(cache)
+        entry = [c if isinstance(c, KVCache) else deepcopy(c) for c in cache]
+        self._loan = _Loan(
+            caches=cast(list[object], entry),
+            lengths=[c.offset if isinstance(c, KVCache) else None for c in entry],
+        )
+        return entry
+
+    def take_back(self, intact: bool = True) -> None:
+        """The request that borrowed an entry's buffers has ended, however it did, and no
+        longer writes: cut them back to the entry's length. An entry whose request failed
+        (not ``intact``) is dropped, as its arrays may depend on what failed. Nothing to do
+        without a loan, or if the entry was evicted or replaced meanwhile."""
+        loan, self._loan = self._loan, None
+        index = next(
+            (i for i, c in enumerate(self.caches) if loan and c is loan.caches), None
+        )
+        if loan is None or index is None:
+            return
+        if not intact:
+            self._remove(index)
+            logger.info("KV cache entry dropped: the request that used it failed")
+            return
+        for i, length in enumerate(loan.lengths):
+            if length is not None:
+                loan.caches[i] = _moved(cast(KVCache, loan.caches[i]), length)
+        # The last step's arrays can be lazy, and would keep what they come from alive. All
+        # of a cache's: ``state`` leaves out the indexer's keys that Qwen4's has.
+        mx.eval([vars(c) for c in self.caches[index]])
+        # The buffers may have grown for the reply
+        self._entry_bytes[index] = _entry_nbytes(
+            self.caches[index], self._snapshots[index]
+        )
 
     def add_kv_cache(
         self,
@@ -434,14 +546,16 @@ class KVPrefixCache:
         ssm_snapshots: list[CacheSnapshot] | None = None,
         media_regions: list["MediaRegion"] | None = None,
         prefill_tps: float = 0.0,
+        lend: bool = False,
     ):
-        """Add a new cache entry. Evicts LRU entries if memory is high or the cache is full."""
+        """Add a new cache entry. Evicts LRU entries if memory is high or the cache is full.
+        With ``lend`` the caller goes on writing in ``cache`` and ends with take_back."""
         if ssm_snapshots:
             ssm_snapshots = _stored(retain_snapshots(ssm_snapshots)) or None
         entry_bytes = _entry_nbytes(cache, ssm_snapshots)
         self._evict_if_needed(entry_bytes)
         self.prompts.append(prompt_tokens)
-        self.caches.append(deepcopy(cache))
+        self.caches.append(self._stored_caches(cache, lend))
         self._snapshots.append(ssm_snapshots)
         self._media_regions.append(media_regions or [])
         self.prefill_tps.append(prefill_tps)
@@ -460,10 +574,12 @@ class KVPrefixCache:
         restore_pos: int,
         media_regions: list["MediaRegion"] | None = None,
         prefill_tps: float = 0.0,
+        lend: bool = False,
     ):
         """Update an existing cache entry in-place. A prompt restored at the entry's
         pinned root is a new conversation sharing only the system prompt: it gets an
-        entry of its own (with the root) instead of replacing that one."""
+        entry of its own (with the root) instead of replacing that one. ``lend`` as in
+        add_kv_cache."""
         old_snapshots = self._snapshots[index]
         if self.is_root_restore(index, restore_pos):
             if not any(s.kind == "root" for s in snapshots or []):
@@ -473,9 +589,11 @@ class KVPrefixCache:
                     if s.kind == "root" and s.token_count == restore_pos
                 ] + (snapshots or [])
             self.add_kv_cache(
-                prompt_tokens, cache, snapshots, media_regions, prefill_tps
+                prompt_tokens, cache, snapshots, media_regions, prefill_tps, lend
             )
             return
+        if self._loan is not None and self._loan.caches is self.caches[index]:
+            self._loan = None  # borrowed until now, and replaced here
         merged: list[CacheSnapshot] = []
         if old_snapshots:
             merged = [s for s in old_snapshots if s.token_count <= restore_pos]
@@ -484,7 +602,7 @@ class KVPrefixCache:
         merged = _stored(retain_snapshots(merged))
 
         self.prompts[index] = prompt_tokens
-        self.caches[index] = deepcopy(cache)
+        self.caches[index] = self._stored_caches(cache, lend)
         self._snapshots[index] = merged or None
         self._media_regions[index] = media_regions or []
         self.prefill_tps[index] = prefill_tps
@@ -568,6 +686,7 @@ class KVPrefixCache:
         model: Model,
         prompt_tokens: mx.array,
         media_regions: list["MediaRegion"] | None = None,
+        borrow_from: int | None = None,
     ) -> tuple[KVCacheType, mx.array, int | None, bool]:
         """Get KV cache for prompt, returning remaining tokens to prefill.
 
@@ -585,6 +704,11 @@ class KVPrefixCache:
         Media region validation: if the token-level prefix match extends into
         a cached media region whose content_hash differs from the query's, the
         match is truncated to the start of that region.
+
+        With ``borrow_from``, the fewest restored tokens the caller updates an entry from
+        (continues_entry), a prompt that will update its entry gets that entry's own KV
+        caches instead of a copy, and the entry is cut to what was restored. The caller
+        ends with take_back.
         """
         max_length = len(prompt_tokens)
         query_regions = media_regions or []
@@ -628,7 +752,20 @@ class KVPrefixCache:
         if restore_snap is None and has_ssm:
             return make_kv_cache(model), prompt_tokens, None, False
 
-        prompt_cache = deepcopy(self.caches[best_index])
+        borrows = (
+            borrow_from is not None
+            and self._loan is None
+            and _can_lend(self.caches[best_index])
+            and continues_entry(restore_pos, max_length, borrow_from)
+            and not self.is_root_restore(best_index, restore_pos)
+            and len(self.prompts[best_index]) - restore_pos
+            <= _MOST_TOKENS_CUT_BY_A_LOAN
+        )
+        prompt_cache = (
+            list(self.caches[best_index])
+            if borrows
+            else deepcopy(self.caches[best_index])
+        )
         tokens_to_trim = cached_length - restore_pos
         if tokens_to_trim > 0:
             trim_cache(prompt_cache, tokens_to_trim, restore_snap)
@@ -659,8 +796,24 @@ class KVPrefixCache:
                     "prompt tokens)"
                 )
         remaining = prompt_tokens[restore_pos:]
+        if borrows:
+            self._cut_and_lend(best_index, restore_pos, prompt_cache)
 
         return prompt_cache, remaining, best_index, is_exact
+
+    def _cut_and_lend(self, index: int, length: int, cache: KVCacheType) -> None:
+        """Make entry ``index`` one of its first ``length`` tokens, which ``cache`` holds,
+        and lend it to the request that goes on in ``cache``."""
+        self.prompts[index] = self.prompts[index][:length]
+        self.caches[index] = self._stored_caches(cache, lend=True)
+        self._snapshots[index] = [
+            s for s in self._snapshots[index] or [] if s.token_count <= length
+        ] or None
+        self._media_regions[index] = [
+            r for r in self._media_regions[index] if r.start_pos < length
+        ]
+        self._replies[index] = None
+        self._entry_bytes[index] = _entry_nbytes(cache, self._snapshots[index])
 
     @staticmethod
     def _validate_media_match(
@@ -709,14 +862,7 @@ class KVPrefixCache:
         ):
             lru_index = self._last_used.index(min(self._last_used))
             evicted_tokens = len(self.prompts[lru_index])
-            self.prompts.pop(lru_index)
-            self.caches.pop(lru_index)
-            self._snapshots.pop(lru_index)
-            self._media_regions.pop(lru_index)
-            self._last_used.pop(lru_index)
-            self._entry_bytes.pop(lru_index)
-            self.prefill_tps.pop(lru_index)
-            self._replies.pop(lru_index)
+            self._remove(lru_index)
 
             evicted_any = True
             logger.info(f"KV cache evicted LRU entry ({evicted_tokens} tokens)")
