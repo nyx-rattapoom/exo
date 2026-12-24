@@ -355,6 +355,13 @@ def test_a_request_cancelled_through_the_engine(
     assert answer == copied.tokens
 
 
+def _memory_in_use() -> int:
+    """The GPU lets go of what an operation read only once its command buffer completes,
+    which can be after the result is there."""
+    mx.synchronize()
+    return mx.get_active_memory()
+
+
 def _written(tokens: int) -> list[KVCache | ArraysCache]:
     kv, state = KVCache(), ArraysCache(size=1)
     kv.update_and_fetch(mx.ones((1, 1, tokens, 64)), mx.ones((1, 1, tokens, 64)))
@@ -390,10 +397,10 @@ def test_writing_on_makes_no_second_copy(lend: bool) -> None:
     kept = KVPrefixCache(None)
     live: KVCacheType = _written(tokens - 2)
     one = sum(int(c.nbytes) for c in live)
-    before = mx.get_active_memory()
+    before = _memory_in_use()
     kept.add_kv_cache(prompt[:tokens], live, [_tail(live, tokens - 2)], lend=lend)
     _write(live, 1)
-    extra = [mx.get_active_memory() - before]
+    extra = [_memory_in_use() - before]
     kept.take_back()
     del live
 
@@ -401,9 +408,9 @@ def test_writing_on_makes_no_second_copy(lend: bool) -> None:
         _NO_MODEL, prompt, borrow_from=1000 if lend else None
     )
     assert index == 0
-    before = mx.get_active_memory() if lend else before
+    before = _memory_in_use() if lend else before
     _write(live, 100)
-    extra.append(mx.get_active_memory() - before)
+    extra.append(_memory_in_use() - before)
     kept.take_back()
     for grown in extra:
         assert grown < 0.1 * one if lend else grown > 0.9 * one
@@ -495,9 +502,9 @@ def test_a_returned_entry_holds_nothing_unevaluated() -> None:
     kept.add_kv_cache(mx.arange(4096), [live], lend=True)
     write(4)  # grows every buffer, and nobody reads them
     kept.take_back()
-    held = mx.get_active_memory()
+    held = _memory_in_use()
     mx.eval([vars(c) for c in kept.caches[0]])
-    assert mx.get_active_memory() == held
+    assert _memory_in_use() == held
 
 
 def test_an_entry_evicted_while_lent_stays_away() -> None:
