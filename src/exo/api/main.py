@@ -72,6 +72,7 @@ from exo.api.serving_client import (
     ServingClient,
     UnroutableError,
 )
+from exo.api.tool_choice import TextChunk, enforce_tool_choice
 from exo.api.types import (
     AddCustomModelParams,
     AdvancedImageParams,
@@ -1196,7 +1197,18 @@ class API:
         | PrefillProgressChunk,
         None,
     ]:
-        """Yield a request's chunks until it completes."""
+        """Yield a request's chunks until it completes, held to its tool_choice."""
+        params = stream.task.task_params
+        assert isinstance(params, TextGenerationTaskParams)
+        async with contextlib.aclosing(
+            enforce_tool_choice(self._unchecked_text_chunk_stream(stream), params)
+        ) as chunks:
+            async for chunk in chunks:
+                yield chunk
+
+    async def _unchecked_text_chunk_stream(
+        self, stream: ServeStream
+    ) -> AsyncGenerator[TextChunk, None]:
         async with contextlib.aclosing(stream.chunks()) as chunks:
             async for chunk in chunks:
                 if isinstance(chunk, ImageChunk):

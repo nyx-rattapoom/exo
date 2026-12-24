@@ -46,6 +46,7 @@ from exo.shared.types.worker.shards import PipelineShardMetadata
 from exo.worker.engines.mlx import cache as prefix_cache
 from exo.worker.engines.mlx.auto_parallel import pipeline_auto_parallel
 from exo.worker.engines.mlx.generator import generate, mtp_overlap, mtp_speculative
+from exo.worker.engines.mlx.generator.forced_tool_call import StartsWith
 from exo.worker.engines.mlx.models.qwen4.qwen4_exp import (
     Model,
     QSAKVCache,
@@ -89,6 +90,7 @@ class Run:
     eos: tuple[int, ...] = ()
     sampled: bool = False
     processed: bool = False  # with a logits processor that reads the tokens so far
+    opening: tuple[int, ...] = ()  # what the reply is made to start with
     die: tuple[int, int] | None = None  # (rank, forward): that process ends there
     switched_on: tuple[bool, bool] = (True, True)
     # What the ranks' environment says of EXO_MTP_OVERLAP, instead of switched_on
@@ -316,7 +318,10 @@ def _one_run(
             PROMPT[-2:],
             run.count,
             cast(Callable[[mx.array], mx.array], _sampled if run.sampled else _greedy),
-            [_no_repeats] if run.processed else [],
+            [
+                *([_no_repeats] if run.processed else []),
+                *([StartsWith(run.opening)] if run.opening else []),
+            ],
             caches,
             group,
         )
@@ -654,6 +659,29 @@ def test_the_real_drafter_and_logits_processors(
         assert overlapped[0].tokens == overlapped[1].tokens == speculative[0].tokens
         assert overlapped[0].early
         _assert_replays(model, *overlapped)
+
+
+def test_a_forced_opening_is_written_whatever_is_guessed(
+    whole: tuple[Model, list[int]],
+) -> None:
+    """tool_choice's opening of a call (forced_tool_call.py): the drafts in its place are
+    wrong or right, and both loops write it, then what the model says after it."""
+    model, plain = whole
+    # The first is where the stand-in drafter is right about two tokens, then wrong
+    openings = ((*plain[:2], 7, 8), (9, 9, 7, 8, 9))
+    guesses: tuple[Guesses, ...] = ("right", "wrong", "the head's")
+    loops: tuple[Loop, ...] = ("overlapped", "speculative")
+    runs = [
+        Run(loop=loop, guesses=g, opening=opening)
+        for opening in openings
+        for g in guesses
+        for loop in loops
+    ]
+    for run, (first, last) in zip(runs, _on_two_ranks(runs), strict=True):
+        after = _plain(model, [*PROMPT, *run.opening])
+        expected = [*run.opening, *after][:COUNT]
+        assert first.tokens == last.tokens == expected, run
+        _assert_replays(model, first, last)
 
 
 def test_only_a_switch_on_both_ranks_overlaps() -> None:

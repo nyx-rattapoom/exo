@@ -4821,6 +4821,9 @@
         "model": {
           "type": "string"
         },
+        "parallel_tool_calls": {
+          "type": "boolean"
+        },
         "prefill_endpoint": {
           "anyOf": [
             {
@@ -4908,6 +4911,9 @@
         "stream": {
           "type": "boolean"
         },
+        "stream_tool_calls": {
+          "type": "boolean"
+        },
         "temperature": {
           "anyOf": [
             {
@@ -4917,6 +4923,14 @@
               "type": "null"
             }
           ]
+        },
+        "tool_choice": {
+          "enum": [
+            "none",
+            "auto",
+            "required"
+          ],
+          "type": "string"
         },
         "tools": {
           "anyOf": [

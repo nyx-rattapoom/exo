@@ -169,6 +169,7 @@ def map_responses_to_chunks(
                 model=model_id,
                 usage=response.usage,
                 stats=response.stats,
+                finish_reason=response.finish_reason,
             )
         case ToolCallDeltaResponse():
             return ToolCallDeltaChunk(
@@ -233,6 +234,20 @@ def parse_thinking_models(
 
         yield from drain_pending(is_thinking)
         yield response.model_copy(update={"is_thinking": is_thinking})
+
+
+def _without_finish(response: GenerationResponse, text: str) -> GenerationResponse:
+    """`text` in place of a last response's own; the ToolCallResponse that follows it
+    carries the finish, usage and stats"""
+    return response.model_copy(
+        update={
+            "text": text,
+            "token": 0,
+            "finish_reason": None,
+            "usage": None,
+            "stats": None,
+        }
+    )
 
 
 def parse_tool_calls(
@@ -341,15 +356,7 @@ def parse_tool_calls(
                 # Earlier calls in this turn parsed: without this they would be dropped when
                 # the stream ends. The text goes out without the finish, and the
                 # ToolCallResponse below carries the finish, usage and stats.
-                yield response.model_copy(
-                    update={
-                        "text": combined,
-                        "token": 0,
-                        "finish_reason": None,
-                        "usage": None,
-                        "stats": None,
-                    }
-                )
+                yield _without_finish(response, combined)
             else:
                 accumulated_tool_calls.extend(parsed)
             if (accumulated_tool_calls or orphaned_calls) and is_terminal:
@@ -362,18 +369,30 @@ def parse_tool_calls(
             continue
 
         if response.finish_reason is not None:
-            if streamed_call_id is not None:
-                # The client has the call in part: it stays as it is, cut off
-                logger.info(f"streamed tool call {streamed_call_id} interrupted")
-                yield response.model_copy(update={"text": "", "token": 0})
+            # The reply ended inside a call. What a streaming client has of the call stays
+            # as it is; otherwise nobody has seen it, and its text goes out only if the
+            # model itself ended there: cut off by max_tokens it is no answer, and the
+            # finish reason tells the client.
+            cut_off = response.finish_reason == "length"
+            logger.info(f"tool call interrupted by {response.finish_reason}")
+            unread = (
+                ""
+                if cut_off or streamed_call_id is not None
+                else "".join(tool_call_text_parts)
+            )
+            if not accumulated_tool_calls:
+                yield response.model_copy(update={"text": unread, "token": 0})
                 continue
-            logger.info(
-                "tool call parsing interrupted, yield partial tool call as text"
+            # The calls before it are whole
+            if unread:
+                yield _without_finish(response, unread)
+            yield ToolCallResponse(
+                tool_calls=accumulated_tool_calls,
+                usage=response.usage,
+                stats=response.stats,
+                finish_reason="length" if cut_off else "tool_calls",
             )
-            response = response.model_copy(
-                update={"text": "".join(tool_call_text_parts), "token": 0}
-            )
-            yield response
+            accumulated_tool_calls.clear()
 
     if not accumulated_tool_calls:
         logger.warning("Tool calls should have all been emitted but were not")

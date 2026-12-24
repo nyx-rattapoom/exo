@@ -7,6 +7,7 @@ from typing import Any
 
 from exo.api.adapters.chat_completions import fetch_image_url
 from exo.api.collected_response import GenerationFailedError, request_error
+from exo.api.tool_choice import with_tool_choice
 from exo.api.types import FinishReason, Usage
 from exo.api.types.claude_api import (
     ClaudeContentBlock,
@@ -144,16 +145,17 @@ async def claude_request_to_text_generation(
         text_parts: list[str] = []
         thinking_parts: list[str] = []
         tool_calls: list[dict[str, Any]] = []
-        tool_results: list[ClaudeToolResultBlock] = []
-        has_images = False
+        # Each result with its text and, if it has pictures, its parts for the template
+        tool_results: list[tuple[ClaudeToolResultBlock, ChatTemplateValue]] = []
+        message_images: list[Base64Image] = []
+        result_images: list[Base64Image] = []
 
         for block in msg.content:
             if isinstance(block, ClaudeTextBlock):
                 text_parts.append(block.text)
             elif isinstance(block, ClaudeImageBlock):
                 if (img := await handle_image_block(block)) is not None:
-                    has_images = True
-                    images.append(img)
+                    message_images.append(img)
             elif isinstance(block, ClaudeThinkingBlock):
                 thinking_parts.append(block.thinking)
             elif isinstance(block, ClaudeToolUseBlock):
@@ -168,15 +170,17 @@ async def claude_request_to_text_generation(
                     }
                 )
             else:
-                tool_results.append(block)
-                if isinstance(block.content, list):
-                    for sub in block.content:
-                        if (
-                            isinstance(sub, ClaudeImageBlock)
-                            and (img := await handle_image_block(sub)) is not None
-                        ):
-                            has_images = True
-                            images.append(img)
+                parts: list[ChatTemplateValue] = []
+                for sub in block.content if isinstance(block.content, list) else []:
+                    if isinstance(sub, ClaudeTextBlock):
+                        parts.append({"type": "text", "text": sub.text})
+                    elif (img := await handle_image_block(sub)) is not None:
+                        parts.append({"type": "image"})
+                        result_images.append(img)
+                has_picture = {"type": "image"} in parts
+                tool_results.append(
+                    (block, parts if has_picture else _extract_tool_result_text(block))
+                )
 
         content = "".join(text_parts)
         reasoning_content = "".join(thinking_parts) if thinking_parts else None
@@ -198,15 +202,19 @@ async def claude_request_to_text_generation(
                 chat_msg["reasoning_content"] = reasoning_content
             chat_template_messages.append(chat_msg)
         elif tool_results:
-            for tr in tool_results:
+            if message_images:
+                logger.warning("Images beside a tool_result, not in it, are left out")
+            images.extend(result_images)
+            for tool_result, result_content in tool_results:
                 chat_template_messages.append(
                     {
                         "role": "tool",
-                        "tool_call_id": tr.tool_use_id,
-                        "content": _extract_tool_result_text(tr),
+                        "tool_call_id": tool_result.tool_use_id,
+                        "content": result_content,
                     }
                 )
-        elif has_images:
+        elif message_images:
+            images.extend(message_images)
             multimodal_content: list[dict[str, Any]] = []
             for block in msg.content:
                 if isinstance(block, ClaudeTextBlock):
@@ -242,7 +250,7 @@ async def claude_request_to_text_generation(
     if request.thinking is not None:
         enable_thinking = request.thinking.type in ("enabled", "adaptive")
 
-    return TextGenerationTaskParams(
+    params = TextGenerationTaskParams(
         model=request.model,
         input=input_messages
         if input_messages
@@ -260,6 +268,12 @@ async def claude_request_to_text_generation(
         if chat_template_messages
         else None,
         images=images,
+    )
+    choice = request.tool_choice
+    return with_tool_choice(
+        params,
+        None if choice is None else choice.model_dump(exclude_none=True),
+        None if choice is None else not choice.disable_parallel_tool_use,
     )
 
 
@@ -299,7 +313,7 @@ async def collect_claude_response(
                         input=json.loads(tool.arguments),  # pyright: ignore[reportAny]
                     )
                 )
-            stop_reason = "tool_use"
+            stop_reason = finish_reason_to_claude_stop_reason(chunk.finish_reason)
             continue
 
         if chunk.is_thinking:
@@ -396,7 +410,7 @@ async def generate_claude_stream(
         last_usage = chunk.usage or last_usage
 
         if isinstance(chunk, ToolCallChunk):
-            stop_reason = "tool_use"
+            stop_reason = finish_reason_to_claude_stop_reason(chunk.finish_reason)
 
             # Emit tool_use content blocks
             for tool in chunk.tool_calls:

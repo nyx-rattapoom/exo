@@ -324,6 +324,8 @@ class ResponsesRequest(BaseModel, frozen=True):
     top_p: float | None = None
     stream: bool = False
     tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
+    parallel_tool_calls: bool | None = None
     metadata: dict[str, str] | None = None
     reasoning: Reasoning | None = None
 

@@ -64,6 +64,19 @@ in parentheses where it differs.
   `finish_reason` for truncated/unparseable calls, which was the core of `f609a765`. One case was still
   lost there: a parsed call followed by an unparseable terminal call dropped the parsed one. `f609a765`'s
   full 10-case test file passes on this code; the edge case fails on plain upstream.
+- **Tool calls as the request asks for them** (`api/tool_choice.py`, `runner/llm_inference/tool_parsers.py`,
+  `runner/llm_inference/model_output_parsers.py`, `engines/mlx/vision.py`) — upstream ignores `tool_choice`,
+  returns optional (`anyOf`/nullable) Qwen arguments as text, and drops pictures inside a tool's result.
+  - Arguments take the type their schema leaves as the only reading; where text is allowed they stay text.
+  - An answer cut off by the length limit inside a call keeps the finished calls before it, ends with
+    `finish_reason: "length"`, and shows no raw tool text.
+  - `tool_choice` `none` leaves the tools out of the prompt. `required`, or a named function, tells the model it
+    must call (a named one is the only tool offered). Qwen4 with thinking off also starts its reply with the
+    call's opening (`generator/forced_tool_call.py`): told only, it obeyed 2 times in 9. This is not
+    constrained decoding, so the model can still fail to give a valid call. **Then the request fails**: HTTP
+    400 with code `tool_use_failed`, or, when streaming, an error event after the text already sent. A request
+    with `auto`, `none` or no `tool_choice` never ends that way: a text answer is a normal answer there. Gated
+    by `test_tool_choice.py` and `test_qwen4_forced_tool_call.py`.
 - **Streamed usage in its own `choices: []` event** (`api/adapters/chat_completions.py`, `api/main.py`,
   `3c11bf39` (`14e2a298`)) — upstream has the `stream_options.include_usage` request field but not the
   event. With `stream_options.include_usage`, the finish chunk no longer carries `usage`; a trailing
@@ -330,7 +343,8 @@ in parentheses where it differs.
 
 `test_app_state_fixture.py` fails on this branch: our `ModelCard` carries `mtp`, `weightsRepo` and
 `ngramTable`, which upstream's app-state fixture does not have. The wire-schema snapshot does carry them
-(`WIRE_VERSION` 8).
+(`WIRE_VERSION` 9; 9 added `tool_choice` and `parallel_tool_calls` to the request, so both Macs must be
+updated together).
 `test_event_ordering.py` can time out under full-suite load; it passes on its own.
 
 ## Upstream PRs merged before they land on `main`

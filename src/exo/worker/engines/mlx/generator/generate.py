@@ -61,6 +61,7 @@ from exo.worker.engines.mlx.constants import (
     KV_GROUP_SIZE,
     MAX_TOKENS,
 )
+from exo.worker.engines.mlx.generator.forced_tool_call import forced_tool_call
 from exo.worker.engines.mlx.generator.mtp_overlap import (
     mtp_overlap_stream_generate,
 )
@@ -930,6 +931,9 @@ def mlx_generate(
         # Only sample length eos tokens
         eos_ids = eos_ids_from_tokenizer(tokenizer)
         logits_processors = [ban_token_ids(eos_ids)] + logits_processors
+    opening = forced_tool_call(model, tokenizer, task, prompt)
+    if opening is not None:
+        logits_processors = [*logits_processors, opening]
 
     sampler = make_sampler(
         temp=task.temperature if task.temperature is not None else 0.7,

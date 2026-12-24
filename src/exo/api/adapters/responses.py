@@ -10,6 +10,7 @@ from exo.api.adapters.chat_completions import (
     fetch_image_url,
 )
 from exo.api.collected_response import GenerationFailedError
+from exo.api.tool_choice import with_tool_choice
 from exo.api.types import Usage
 from exo.api.types.openai_responses import (
     ApplyPatchCallInputItem,
@@ -377,7 +378,7 @@ async def responses_request_to_text_generation(
                     }
                 )
 
-    return TextGenerationTaskParams(
+    params = TextGenerationTaskParams(
         model=request.model,
         input=input_value,
         instructions=InputMessageContent(request.instructions)
@@ -396,6 +397,7 @@ async def responses_request_to_text_generation(
         enable_thinking=resolved_thinking,
         images=images,
     )
+    return with_tool_choice(params, request.tool_choice, request.parallel_tool_calls)
 
 
 async def collect_responses_response(

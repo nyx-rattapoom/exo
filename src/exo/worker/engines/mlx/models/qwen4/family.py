@@ -30,6 +30,7 @@ FAMILY = ModelFamily(
             # batch: requests run one at a time.
             batched_generation=False,
             submit_forward_in_parts=True,
+            tool_call_opening="<tool_call>\n<function",
         ),
     ),
     # mlx-lm has no qwen4_moe: the model is in this folder's qwen4_exp.py

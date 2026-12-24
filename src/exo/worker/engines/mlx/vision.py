@@ -17,6 +17,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import transformers
+from jinja2 import TemplateError
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_vlm.prompt_utils import get_message_json
 from mlx_vlm.utils import load_image_processor
@@ -34,6 +35,7 @@ from exo.worker.engines.mlx.types import Model
 from exo.worker.engines.mlx.utils_mlx import (
     fix_unmatched_think_end_tokens,
     render_chat_template,
+    tool_result_text,
 )
 from exo.worker.runner.bootstrap import logger
 
@@ -177,7 +179,9 @@ def _format_vlm_messages(
     for msg in messages:
         role: str = str(msg.get("role", "user"))  # type: ignore
         content: Any = msg.get("content")
-        if not isinstance(content, list):
+        # mlx-vlm leaves the pictures out of any message that isn't the user's: a tool's
+        # result keeps its parts, for the template
+        if not isinstance(content, list) or role == "tool":
             formatted.append(msg)
             continue
         parts: list[dict[str, Any]] = content  # type: ignore
@@ -188,6 +192,63 @@ def _format_vlm_messages(
         )
         formatted.append(result)
     return formatted
+
+
+def _tool_images_from_user(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The messages with the pictures of each run of tool results in a user message after
+    it, in the same order, for a template that takes only text from a tool"""
+    moved: list[dict[str, Any]] = []
+    pictures: list[dict[str, Any]] = []
+    for msg in messages:
+        if msg.get("role") != "tool":
+            if pictures:
+                moved.append({"role": "user", "content": pictures})
+                pictures = []
+            moved.append(msg)
+            continue
+        content = cast(object, msg.get("content"))
+        if isinstance(content, list):
+            parts = cast(list[dict[str, Any]], content)
+            pictures = pictures + [p for p in parts if p.get("type") == "image"]
+            msg = {**msg, "content": tool_result_text(parts)}
+        moved.append(msg)
+    if pictures:
+        moved.append({"role": "user", "content": pictures})
+    return moved
+
+
+def vision_prompt(
+    tokenizer: TokenizerWrapper,
+    chat_template_messages: list[dict[str, Any]],
+    model_type: str,
+    n_tokens_per_image: list[int],
+    image_token: str,
+    task_params: TextGenerationTaskParams,
+) -> str:
+    """The prompt, with each picture's tokens where its message has it. A template that
+    can't show the pictures in a tool's result gets them from the user right after it."""
+
+    def build(messages: list[dict[str, Any]]) -> str:
+        return build_vision_prompt(
+            tokenizer,
+            _format_vlm_messages(messages, model_type),
+            n_tokens_per_image,
+            image_token,
+            task_params,
+        )
+
+    if not any(
+        msg.get("role") == "tool" and isinstance(msg.get("content"), list)
+        for msg in chat_template_messages
+    ):
+        return build(chat_template_messages)
+    try:
+        prompt = build(chat_template_messages)
+        if prompt.count(image_token) == sum(n_tokens_per_image):
+            return prompt
+    except TemplateError as error:
+        logger.info(f"The chat template takes no pictures from a tool: {error}")
+    return build(_tool_images_from_user(chat_template_messages))
 
 
 def build_vision_prompt(
@@ -843,14 +904,10 @@ class VisionProcessor:
 
         # mlx-vlm formats the prompt of an aliased model as its alias's
         model_type = self.vision_config.model_type
-        formatted_messages = _format_vlm_messages(
+        prompt = vision_prompt(
+            tokenizer,
             chat_template_messages,
             _MLX_VLM_MODEL_TYPE_ALIASES.get(model_type, model_type),
-        )
-
-        prompt = build_vision_prompt(
-            tokenizer,
-            formatted_messages,
             n_tokens_per_image,
             image_token,
             task_params,

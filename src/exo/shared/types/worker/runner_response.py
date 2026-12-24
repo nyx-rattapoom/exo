@@ -57,9 +57,13 @@ class PartialImageResponse(BaseRunnerResponse):
 
 
 class ToolCallResponse(BaseRunnerResponse):
+    """A reply's whole tool calls, which end it. "length": the reply was cut off in
+    another call after these."""
+
     tool_calls: list[ToolCallItem]
     usage: Usage | None
     stats: GenerationStats | None = None
+    finish_reason: Literal["tool_calls", "length"] = "tool_calls"
 
 
 class ToolCallDeltaResponse(BaseRunnerResponse):

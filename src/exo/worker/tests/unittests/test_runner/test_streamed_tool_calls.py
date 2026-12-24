@@ -399,15 +399,71 @@ async def test_a_streamed_call_cut_off_by_max_tokens_is_left_cut_off():
     assert len(calls[0]["arguments"]) > len(PAGE) // 4
     assert content == ""
     assert finish == "length"
-    # Without streaming nothing was sent of the call, so it goes out as text as before
-    collected = [
-        r
-        for r in parse_tool_calls(
-            _responses(cut), QWEN_PARSER, TOOLS, stream_arguments=False
+
+
+def _collected(tokens: list[str], finish_reason: FinishReason) -> list[ParsedResponse]:
+    """A reply as it is parsed for a client that doesn't stream"""
+
+    def responses() -> Generator[GenerationResponse | None]:
+        for i, text in enumerate(tokens):
+            yield GenerationResponse(text=text, token=i, usage=None)
+        yield GenerationResponse(
+            text="", token=len(tokens), finish_reason=finish_reason, usage=None
         )
-        if isinstance(r, GenerationResponse)
+
+    return [
+        response
+        for response in parse_tool_calls(responses(), QWEN_PARSER, TOOLS)
+        if response is not None
     ]
-    assert "".join(r.text for r in collected).startswith("<tool_call>")
+
+
+async def test_a_whole_call_before_one_cut_off_by_max_tokens_is_kept():
+    tokens = _tokens("Sure.\n" + BASH_CALL + "\n" + _write_call("a.html", PAGE), 5)
+    cut = tokens[: len(tokens) // 2]
+
+    calls, content, finish = await _client_view(cut, "length")
+
+    # The first is complete, the second as far as it got
+    assert json.loads(calls[0]["arguments"]) == {"command": "ls -la"}
+    assert calls[1]["name"] == "write"
+    assert content == "Sure.\n\n"
+    assert finish == "length"
+
+    *text, last = _collected(cut, "length")
+    assert isinstance(last, ToolCallResponse)
+    assert last.finish_reason == "length"
+    assert [json.loads(c.arguments) for c in last.tool_calls] == [{"command": "ls -la"}]
+    assert "".join(r.text for r in text if isinstance(r, GenerationResponse)) == (
+        "Sure.\n\n"
+    )
+
+
+def test_the_only_call_cut_off_by_max_tokens_is_not_shown_as_text():
+    tokens = _tokens("Sure.\n" + _write_call("index.html", PAGE), 5)
+
+    *text, last = _collected(tokens[: len(tokens) // 2], "length")
+
+    assert "".join(r.text for r in text if isinstance(r, GenerationResponse)) == (
+        "Sure.\n"
+    )
+    assert isinstance(last, GenerationResponse)
+    assert (last.text, last.finish_reason) == ("", "length")
+
+
+def test_a_whole_call_before_one_the_model_left_open_is_kept():
+    """The model ended its turn inside a call: that text goes out, as for any call that
+    doesn't parse, and the calls before it are still made"""
+    open_call = "<tool_call>\n<function=write>\n"
+
+    *text, last = _collected(_tokens(BASH_CALL + open_call, 5), "stop")
+
+    assert isinstance(last, ToolCallResponse)
+    assert [c.name for c in last.tool_calls] == ["bash"]
+    assert last.finish_reason == "tool_calls"
+    assert "".join(r.text for r in text if isinstance(r, GenerationResponse)) == (
+        open_call
+    )
 
 
 WRITE_SCHEMA: dict[str, Any] = TOOLS[0]["function"]["parameters"]
@@ -521,10 +577,9 @@ async def test_other_streaming_apis_still_get_a_call_that_does_not_parse_as_text
         assert "<html>unfinished page</html>" in text
 
 
-async def test_other_streaming_apis_still_get_a_call_cut_off_by_max_tokens_as_text():
-    tokens = _tokens(_write_call("index.html", PAGE), 5)
+async def test_other_streaming_apis_do_not_show_a_call_cut_off_by_max_tokens():
+    tokens = _tokens("Sure.\n" + _write_call("index.html", PAGE), 5)
     cut = tokens[: len(tokens) // 2]
 
     for read in (_claude_stream_text, _responses_stream_text):
-        text = await read(cut, "length")
-        assert text == "".join(cut)
+        assert await read(cut, "length") == "Sure.\n"

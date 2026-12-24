@@ -101,6 +101,14 @@ class ClaudeThinkingConfig(BaseModel, frozen=True):
     budget_tokens: int | None = None
 
 
+class ClaudeToolChoice(BaseModel, frozen=True):
+    """Which tools the model may or must call: "any" is one of them, "tool" the named one"""
+
+    type: Literal["auto", "any", "tool", "none"]
+    name: str | None = None
+    disable_parallel_tool_use: bool = False
+
+
 class ClaudeMessagesRequest(BaseModel):
     """Request body for Claude Messages API."""
 
@@ -114,6 +122,7 @@ class ClaudeMessagesRequest(BaseModel):
     top_p: float | None = None
     top_k: int | None = None
     tools: list[ClaudeToolDefinition] | None = None
+    tool_choice: ClaudeToolChoice | None = None
     metadata: dict[str, str] | None = None
     thinking: ClaudeThinkingConfig | None = None
 
