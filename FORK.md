@@ -10,15 +10,15 @@ run on a two-node Apple M4 cluster as a pipeline-parallel inference server. It i
 | Upstream commits not yet merged | 0 as of 2026-11-26 (`git rev-list --count internal-use..upstream/main`) |
 | Upstream PRs merged ahead of `main` | exo#2611 (tool-call heartbeat, head `22144ec0`), exo#2504 (malformed Qwen tool-call recovery, head `d146317d`), exo#2503 (a client cancel keeps the instance, head `b0f22504`), exo#2523 (MLX memory limit under the GPU working set, head `eb4d8c30`), exo#2609 / exo#2610 / exo#2608 (Qwen3.8-Flash-Next vision, sliced prefill, MTP + sparse decode attention; heads `8a3dff3c` / `4df6a34a` / `06d84177`); see below |
 | mlx-lm | [`nyx-rattapoom/mlx-lm`](https://github.com/nyx-rattapoom/mlx-lm) **branch `internal-use`**, `uv.lock` at `6b431f1fa88047a0fb117889e1121f47db12be48`: upstream's own pin `ml-explore/mlx-lm` `6b572ab1` plus three patches |
-| mlx (darwin) | **stock PyPI `mlx==0.32.5`** + `mlx-metal==0.32.5`, one release ahead of upstream (upstream: builds `ml-explore/mlx` `v0.32.4` @ `36969c09` from source; not taken, see below) |
-| mlx (linux) | upstream's packages, bumped with darwin: `mlx-cpu`, `mlx-cuda-1{2,3}==0.32.5` (upstream: 0.32.4) |
+| mlx (darwin) | **stock PyPI `mlx==0.33.0`** + `mlx-metal==0.33.0` (macOS 15 wheels), two releases ahead of upstream (upstream: builds `ml-explore/mlx` `v0.32.4` @ `36969c09` from source; not taken, see below) |
+| mlx (linux) | upstream's packages, bumped with darwin: `mlx-cpu`, `mlx-cuda-1{2,3}==0.33.0` (upstream: 0.32.4) |
 | mlx-vlm | PyPI, **`>=0.7.4` on darwin** (locked 0.7.4), upstream's `>=0.3.11` elsewhere (locked 0.4.4) |
 
 Upstream exo pins stock `ml-explore/mlx-lm` `6b572ab1` and, on darwin, builds `mlx` from source.
 This branch replaces both: `mlx-lm` with our fork, which is that same rev merged with three patches
 (force_fused SDPA for head_dim 192/256, f32 GDN gate/beta, two batch-cache fixes; see its
 [`FORK.md`](https://github.com/nyx-rattapoom/mlx-lm/blob/internal-use/FORK.md)), and `mlx` with the
-PyPI wheel, one release newer (0.32.5 vs upstream's 0.32.4; see the dependencies entry below). Everything else here is a fix or feature upstream does not have.
+PyPI wheel, two releases newer (0.33.0 vs upstream's 0.32.4; see the dependencies entry below). Everything else here is a fix or feature upstream does not have.
 
 ## The mlx-lm pin is load-bearing
 
@@ -54,8 +54,11 @@ in parentheses where it differs.
 - **Dependencies** (`pyproject.toml`, `uv.lock`, `python/parts.nix`; `0012375c`, `0a3bac20`, `1611a885`,
   repinned in `8f57e725`) — mlx-lm from our fork, darwin mlx from PyPI. `parts.nix` skips the source
   build for a wheel and merges `mlx-metal`'s dylibs into `mlx`. Upstream builds mlx `v0.32.4` from source;
-  we take PyPI `0.32.5` (bumped 2026-12-01 for mlx#4737, the ring backend `SocketThread` data race behind
-  `EFAULT`/deadlocks in multi-node pipelines; the lock change is the four pins plus `mlx-metal`); the wheel keeps the C++ build out of the closure and is what every number
+  we take PyPI `0.33.0` (bumped 2026-12-24 from `0.32.5`, itself taken 2026-12-01 for mlx#4737, the ring backend `SocketThread` data race behind
+  `EFAULT`/deadlocks in multi-node pipelines; the lock change is the four pins plus `mlx-metal`). 0.33.0 needs two more
+  things: a uv `override-dependencies` entry, because mflux 0.17.5 declares `mlx<0.33.0`, and a `darwinSdkVersion` of 15.0 for
+  the Python set in `parts.nix`, because 0.33.0 has no macOS 14 wheels and the nixpkgs default (14.4) then finds none; so a Mac
+  needs macOS 15. The wheel keeps the C++ build out of the closure and is what every number
   here was measured on. Measured 2026-08-30 (wheel vs the then rltakashige source build): decode tie,
   32k prefill +1.8 %, 128k fits. `0a3bac20`/`1611a885` (`645a9f04`/`504c672e`) still say "EXPERIMENT
   BRANCH ONLY — never merge"; the messages are stale, the code is production.
@@ -317,7 +320,7 @@ in parentheses where it differs.
   452 to 461 tok/s on code and from 448 to 461 on prose with the rows read ahead alone (two runs each), and to 460 and 453
   with the slices alone (one run each). Gated by `test_qwen4_ngram_prefetch.py` and `test_qwen4_exp_sliced_prefill.py`.
 - **Exact sparse prefill attention for Qwen4** (`models/qwen4/qsa_exact.py`, `models/qwen4/qwen4_exp.py` `Attention._prefill`,
-  `QSAIndexer.select_tiles`; 2026-12-24; the kernel's operations are those of MLX 0.32.5's `steel_attention`; not upstream) —
+  `QSAIndexer.select_tiles`; 2026-12-24; the kernel's operations are those of `steel_attention` in MLX 0.32.5 and 0.33.0, whose source is the same; not upstream) —
   from 4,096 keys until prefill gathers (`EXO_QSA_SPARSE_PREFILL_FROM`, 36864), a chunk attends
   only to the keys the indexer selects, read where they lie in the cache, instead of scoring every key and masking most of
   them. The Metal kernel repeats the dense kernel's arithmetic in its order and leaves out only the tiles in which nothing is
@@ -350,7 +353,7 @@ in parentheses where it differs.
   `SparseMoeBlock`; 2026-12-08; after oMLX `patches/qwen35_moe_router.py`; not upstream) — for rows of up to 8 (decode
   and MTP verify) on a Metal GPU stream, one `mx.fast.metal_kernel` launch per row, on that stream, does the top-k,
   gather and renormalisation that follow the router softmax (mlx-lm's `Qwen3NextSparseMoeBlock`, so Qwen3.6/Ornith and
-  its MTP head, and Qwen4). It keeps the composed ops' experts, order and score bits: MLX 0.32's GPU `argpartition` is
+  its MTP head, and Qwen4). It keeps the composed ops' experts, order and score bits: MLX's GPU `argpartition` (0.32 and 0.33.0) is
   its stable merge sort, and the sum runs in the output order in the input dtype; Qwen4 keeps float32 routing. oMLX ties
   to the higher index and renormalises in float32, so its scores can differ by an ulp. A forward on a CPU stream (MLX's
   CPU partition can order the experts differently), a rank-one `[experts]` input (MLX sums it with its all-reduce, in

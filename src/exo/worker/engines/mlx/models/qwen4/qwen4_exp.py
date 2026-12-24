@@ -1419,7 +1419,7 @@ _ATTN_SLICE_BYTES = int(os.environ.get("EXO_ATTN_SLICE_BYTES", str(1 << 31)))
 # Bytes per (query, key) pair: bf16 scores and the float32 softmax over 24 heads, the
 # indexer's float32 block scores, and the boolean masks.
 _BYTES_PER_QUERY_KEY = 160
-# MLX 0.32.5 attends with its vector kernels for up to this many query rows, and those keep
+# MLX (0.33.0) attends with its vector kernels for up to this many query rows, and those keep
 # partial sums in the queries' 16 bits; more rows get the matrix kernel, with 32-bit sums.
 _VECTOR_KERNEL_ROWS = 8
 # The slices whose last few rows get the vector kernel, whatever EXO_ATTN_SLICE_BYTES is

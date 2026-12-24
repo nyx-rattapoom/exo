@@ -49,7 +49,7 @@ dev = [
 build = ["nanobind"]
 mlx-none = ["anyio"]
 mlx = [
-  "mlx==0.32.5",
+  "mlx==0.33.0",
   "mlx-lm",
   "mlx-vlm>=0.7.4; sys_platform == 'darwin'",
   "mlx-vlm>=0.3.11; sys_platform != 'darwin'",
@@ -61,15 +61,15 @@ mlx = [
   "torchvision==0.25.0; sys_platform == 'darwin'",
   "torchvision==0.25.0; sys_platform == 'linux'",
 ]
-mlx-cpu = ["exo[mlx]", "mlx-cpu==0.32.5; sys_platform == 'linux'"]
+mlx-cpu = ["exo[mlx]", "mlx-cpu==0.33.0; sys_platform == 'linux'"]
 mlx-cuda12 = [
   "exo[mlx]",
-  "mlx-cuda-12==0.32.5; sys_platform == 'linux'",
+  "mlx-cuda-12==0.33.0; sys_platform == 'linux'",
   "nvidia-ml-py>=13.595.45",
 ]
 mlx-cuda13 = [
   "exo[mlx]",
-  "mlx-cuda-13==0.32.5; sys_platform == 'linux'",
+  "mlx-cuda-13==0.33.0; sys_platform == 'linux'",
   "nvidia-ml-py>=13.595.45",
 ]
 
@@ -175,7 +175,11 @@ root = "tools/src"
 required-version = ">=0.8.6"
 prerelease = "allow"
 environments = ["sys_platform == 'darwin'", "sys_platform == 'linux'"]
-override-dependencies = ["opencv-python; python_version < '0'"]
+override-dependencies = [
+  "opencv-python; python_version < '0'",
+  # mflux declares mlx<0.33.0
+  "mlx==0.33.0",
+]
 conflicts = [
   [
     { extra = "mlx-cuda13" },

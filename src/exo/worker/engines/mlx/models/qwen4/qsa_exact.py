@@ -17,12 +17,12 @@ and gives the same output bit for bit:
   of one key head, because every position picks its own keys. A row of the product does not
   depend on the rows beside it.
 
-The operations are those of MLX 0.32.5 (Copyright Apple Inc., MIT), and the bits are those of
-that kernel only. ``serves`` therefore says no wherever MLX would attend with another one: a
-GPU with the neural accelerators (M5 and later), an Ultra (tiles of 32 keys), or mlx-lm
-without ``force_fused``. MLX also attends slices of up to 8 rows with other kernels; the
-caller leaves those to it. ``test_qwen4_exp_exact_prefill.py`` compares the bits on a Metal
-GPU: run it after every MLX update.
+The operations are those of MLX 0.32.5 and 0.33.0, whose kernel source is the same (Copyright
+Apple Inc., MIT), and the bits are those of that kernel only. ``serves`` therefore says no
+wherever MLX would attend with another one: a GPU with the neural accelerators (M5 and later),
+an Ultra (tiles of 32 keys), or mlx-lm without ``force_fused``. MLX also attends slices of up
+to 8 rows with other kernels; the caller leaves those to it. ``test_qwen4_exp_exact_prefill.py``
+compares the bits on a Metal GPU: run it after every MLX update.
 """
 
 import functools
