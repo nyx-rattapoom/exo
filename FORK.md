@@ -375,8 +375,14 @@ in parentheses where it differs.
   bits differ, so with MTP a near-tie could go to the other token. A single row is now sent twice and the first result
   kept, in the four kinds of layer that differ: the hyper-connection mixers, the GDN's `in_proj_a`/`in_proj_b`, the
   router and `lm_head`. The draws are keyed by seed and place in the reply, so rows thrown away no longer shift the
-  random numbers of sampled replies; the text of a given seed is another one than before. Rests on MLX 0.32.5's choice
-  of kernels: run `test_qwen4_row_exact.py` and `test_trellis_kernels.py` on an M4 after every MLX update.
+  random numbers of sampled replies; the text of a given seed is another one than before. Measured on the two M4 Macs
+  on 2026-12-25: 29 requests at temperature 0 and 14 at temperature 1 with fixed seeds, up to a 32K chat with two
+  follow-ups from the prefix cache, give the same text without MTP, with it and with `EXO_MTP_OVERLAP=1`; before, MTP
+  changed both 512-token replies compared, and could change its own from run to run. Writing (tok/s, before → after,
+  mean of two runs, overlap on): 4K code 45.9 → 45.7, 4K prose 34.7 → 34.3, 32K code 40.9 → 41.2, all within the spread
+  between runs; without MTP 4K 25.8 → 24.9 and 32K 25.3 → 24.5 (-3.4%), as every step there has a single row. Rests on
+  MLX 0.32.5's choice of kernels: run `test_qwen4_row_exact.py` and `test_trellis_kernels.py` on an M4 after every MLX
+  update.
 
 ### Expected test failures
 
