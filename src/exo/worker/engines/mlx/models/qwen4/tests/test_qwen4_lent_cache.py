@@ -7,6 +7,7 @@ its entry's length is overwritten with NaN between requests: a later request tha
 anything of an unfinished one would show it."""
 
 import math
+import time
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from typing import Literal, cast
@@ -16,12 +17,18 @@ import numpy as np
 import pytest
 from mlx_lm.models.cache import ArraysCache, KVCache
 
-from exo.shared.types.common import ModelId
+from exo.shared.types.chunks import TokenChunk
+from exo.shared.types.common import CommandId, ModelId
+from exo.shared.types.events import RunnerEvent
+from exo.shared.types.tasks import TaskId, TextGeneration
 from exo.shared.types.text_generation import (
     InputMessage,
     InputMessageContent,
     TextGenerationTaskParams,
 )
+from exo.shared.types.worker.instances import InstanceId
+from exo.shared.types.worker.runner_response import FinishedResponse
+from exo.utils.channels import mp_channel
 from exo.worker.engines.mlx import cache as prefix_cache
 from exo.worker.engines.mlx.cache import KVPrefixCache
 from exo.worker.engines.mlx.generator import generate, mtp_speculative
@@ -39,7 +46,9 @@ from exo.worker.engines.mlx.models.qwen4.tests.test_qwen4_exp_mtp_overlap import
 )
 from exo.worker.engines.mlx.types import KVCacheType
 from exo.worker.engines.mlx.types import Model as ExoModel
-from exo.worker.engines.mlx.vision import MediaRegion
+from exo.worker.engines.mlx.vision import MediaRegion, VisionProcessor, VisionResult
+from exo.worker.runner.llm_inference import batch_generator
+from exo.worker.runner.llm_inference.batch_generator import SequentialGenerator
 
 Decoding = Literal["plain", "speculative"]
 _WORDS = [int(t) for t in np.random.default_rng(11).integers(0, 240, size=2000)]
@@ -49,6 +58,7 @@ NEXT = [*FIRST, *_WORDS[700:712], TURN, *_WORDS[720:790], TURN, *_WORDS[1:4]]
 EDITED = [*FIRST[:-3], *_WORDS[800:840], TURN, *_WORDS[1:4]]
 NEW_CHAT = [*SYSTEM, TURN, *_WORDS[900:960], TURN, *_WORDS[1:4]]
 REPLY = 12
+PICTURE = slice(570, 585)  # in the first message
 
 
 class _BrokenError(Exception):
@@ -62,6 +72,7 @@ class _Request:
     cancelled_after: int | None = None  # and after these tokens of the reply
     broken_after: int | None = None  # an error at this token
     closed_after: int | None = None  # the caller drops the generator after these
+    picture: int | None = None  # which one is at PICTURE of the prompt
 
 
 @dataclass(frozen=True)
@@ -115,6 +126,14 @@ def _poison(kept: KVPrefixCache) -> None:
             cache.pooled[:, end // 4 :] = math.nan
 
 
+def _vision(prompt: list[int], picture: int) -> VisionResult:
+    """What prepare_vision makes of a request with this picture: random embeddings."""
+    rng = np.random.default_rng(picture)
+    embeddings = rng.normal(size=(1, len(prompt), 64)).astype(np.float32)
+    region = MediaRegion(f"picture {picture}", PICTURE.start, PICTURE.stop)
+    return VisionResult("", mx.array(prompt), mx.array(embeddings), [region], 0)
+
+
 def _ask(
     model: Model, kept: KVPrefixCache, request: _Request, decoding: Decoding
 ) -> _Answer:
@@ -136,6 +155,15 @@ def _ask(
         if len(tokens) + 1 == request.broken_after:
             raise _BrokenError
 
+    vision = (
+        None if request.picture is None else _vision(request.prompt, request.picture)
+    )
+
+    def prepare_vision(**_request: object) -> VisionResult | None:
+        return vision
+
+    prepared = pytest.MonkeyPatch()
+    prepared.setattr(generate, "prepare_vision", prepare_vision)
     stream = generate.mlx_generate(
         cast(ExoModel, cast(object, model)),
         tokenizer,
@@ -152,6 +180,7 @@ def _ask(
         None,
         on_generation_token=on_token,
         distributed_prompt_progress_callback=on_chunk,
+        vision_processor=cast(VisionProcessor, object()) if vision else None,
     )
     try:
         for out in stream:
@@ -163,6 +192,8 @@ def _ask(
                 stream.close()
     except (generate.PrefillCancelled, _BrokenError):
         pass
+    finally:
+        prepared.undo()
     assert kept._loan is None
     return _Answer(tokens, scores, reused)
 
@@ -206,6 +237,14 @@ SESSIONS: dict[str, list[_Request]] = {
         _Request(NEXT, cancelled_after=4),
         _Request(NEXT),
     ],
+    "picture": [
+        _Request(FIRST, picture=1),
+        _Request(NEXT, picture=1, cancelled_after=3),
+        _Request(NEXT, picture=1),
+        _Request(FIRST, picture=2),
+        _Request(FIRST),
+        _Request(NEXT, picture=2),
+    ],
     "generator closed": [_Request(FIRST, closed_after=3), _Request(NEXT)],
 }
 
@@ -245,6 +284,75 @@ def test_an_error_drops_only_the_entry_in_use(model: Model, decoding: Decoding) 
     assert _prompts(kept) == [NEW_CHAT]
     answer = _ask(model, kept, _Request(NEXT), decoding)
     assert answer.reused == len(SYSTEM) and len(answer.tokens) == REPLY
+
+
+@pytest.mark.parametrize("steps", [0, 5])
+def test_a_request_cancelled_through_the_engine(
+    model: Model, monkeypatch: pytest.MonkeyPatch, steps: int
+) -> None:
+    """As the runner cancels: while the follow-up is read, or written after some tokens.
+    The same follow-up then gets the answer it gets from a cache that made copies."""
+    tokenizer = _word_tokenizer()
+
+    def render(
+        _tokenizer: object, params: TextGenerationTaskParams, _model: object
+    ) -> str:
+        content = params.input[0].content
+        return tokenizer.decode({"first": FIRST, "next": NEXT}[str(content)])
+
+    monkeypatch.setattr(batch_generator, "_render_prompt", render)
+    kept = KVPrefixCache(None)
+    cancel_sender, cancel_receiver = mp_channel[TaskId]()
+    event_sender, _events = mp_channel[RunnerEvent]()
+    engine = SequentialGenerator(
+        model=cast(ExoModel, cast(object, model)),
+        tokenizer=tokenizer,
+        group=None,
+        kv_prefix_cache=kept,
+        tool_parser=None,
+        model_id=ModelId("tiny"),
+        device_rank=0,
+        cancel_receiver=cancel_receiver,
+        event_sender=event_sender,
+        check_for_cancel_every=1,
+    )
+
+    def run(text: str, cancel_after: int | None = None) -> list[int]:
+        task = TextGeneration(
+            instance_id=InstanceId("instance"),
+            command_id=CommandId(),
+            task_params=TextGenerationTaskParams(
+                model=ModelId("tiny"),
+                input=[InputMessage(role="user", content=InputMessageContent(text))],
+                max_output_tokens=REPLY,
+                temperature=0.0,
+                bench=True,
+                use_prefix_cache=True,
+            ),
+        )
+        engine.submit(task)
+        tokens: list[int] = []
+        for step in range(100):
+            if step == cancel_after:
+                cancel_sender.send(task.task_id)
+                time.sleep(0.2)  # through the queue's feeder thread
+            for _, result in engine.step():
+                if isinstance(result, TokenChunk):
+                    tokens.append(result.token_id)
+                if isinstance(result, FinishedResponse):
+                    return tokens
+        raise AssertionError("the request did not end")
+
+    assert len(run("first")) == REPLY
+    cancelled = run("next", cancel_after=steps)
+    assert len(cancelled) < REPLY and (steps == 0) == (not cancelled)
+    assert kept._loan is None
+    _poison(kept)
+    answer = run("next")
+    requests = [_Request(FIRST), _Request(NEXT)]
+    (_, copied), _ = _session(model, requests, "speculative", lent=False)
+    assert answer[: len(cancelled)] == cancelled and len(answer) == REPLY
+    assert answer == copied.tokens
 
 
 def _written(tokens: int) -> list[KVCache | ArraysCache]:
