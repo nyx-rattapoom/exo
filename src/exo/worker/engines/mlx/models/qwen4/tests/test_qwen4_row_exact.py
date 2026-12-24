@@ -1,9 +1,10 @@
 # pyright: reportAny=false, reportUnknownMemberType=false, reportPrivateUsage=false
 """Decode steps of one, two and three tokens give a token the same bits (row_exact.py).
 
-The CPU computes every row alone, so there the difference between MLX's Metal kernels is
-planted: a single row through one of the four kinds of layer comes out a little off. The
-tests on a GPU check MLX's kernels themselves; run them on an M4 after every MLX update.
+On a CPU that computes every row alone the difference between MLX's Metal kernels is
+planted: a single row through one of the four kinds of layer comes out a little off. Not
+every CPU library does that; where it doesn't, only the shapes the layers get are checked.
+The tests on a GPU check MLX's kernels themselves; run them on an M4 after every MLX update.
 """
 
 from collections.abc import Callable, Generator, Sequence
@@ -157,11 +158,52 @@ def _reply_scores(model: Model, steps: Sequence[int]) -> mx.array:
     return mx.concatenate(out, axis=1)
 
 
+def _rows_are_computed_alone() -> bool:
+    """Whether this CPU gives a row the same bits in a product of one, two or three rows."""
+    mx.random.seed(6)
+    for inputs, outputs in ((32, 64), (64, 32), (64, 256), (128, 64)):
+        weight = mx.random.normal((inputs, outputs))
+        x = mx.random.normal((3, inputs))
+        alone = mx.concatenate([x[i : i + 1] @ weight for i in range(3)])
+        for rows in (2, 3):
+            if not mx.array_equal(x[:rows] @ weight, alone[:rows]).item():
+                return False
+    return True
+
+
+@pytest.mark.usefixtures("on_the_cpu")
+@pytest.mark.parametrize("on", [True, False])
+def test_no_single_row_reaches_the_four_kinds_of_layer(
+    on: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = _attached_tiny_model(tmp_path)
+    kinds = _four_kinds(model)
+    real = cast(Callable[[nn.Linear, mx.array], mx.array], nn.Linear.__call__)
+    rows: dict[int, set[int]] = {}
+
+    def noted(self: nn.Linear, x: mx.array) -> mx.array:
+        if id(self) in kinds:
+            rows.setdefault(id(self), set()).add(x.size // x.shape[-1])
+        return real(self, x)
+
+    monkeypatch.setenv(ROW_EXACT_ENV, "1" if on else "0")
+    _pretend_coded(monkeypatch)
+    assert use_exact_rows(model, None) is on
+    cache = model.make_cache()
+    mx.eval(model(mx.array([PROMPT]), cache))
+    monkeypatch.setattr(nn.Linear, "__call__", noted)
+    mx.eval(model(mx.array([REPLY[:1]]), cache))
+    assert rows.keys() == kinds
+    assert all(seen == {2 if on else 1} for seen in rows.values())
+
+
 @pytest.mark.usefixtures("on_the_cpu")
 @pytest.mark.parametrize("on", [True, False])
 def test_the_scores_do_not_depend_on_the_steps(
     on: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if not _rows_are_computed_alone():
+        pytest.skip("this CPU library gives a row other bits in a longer step")
     model = _attached_tiny_model(tmp_path)
     kinds = _four_kinds(model)
     real = cast(Callable[[nn.Linear, mx.array], mx.array], nn.Linear.__call__)
