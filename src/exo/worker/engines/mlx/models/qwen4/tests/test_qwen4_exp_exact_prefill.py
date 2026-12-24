@@ -9,6 +9,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx_lm.models.base import scaled_dot_product_attention
 
 from exo.worker.engines.mlx.models.qwen4 import qsa_exact, qwen4_exp
 from exo.worker.engines.mlx.models.qwen4.tests.test_qwen4_exp import (
@@ -273,10 +274,13 @@ def test_the_kernel_reads_no_key_past_the_last(start: int, rows: int) -> None:
 
     scale = 1 / 16
     exact = qsa_exact.attend_exact(queries, keys, values, tiles, start, scale)
-    dense = mx.fast.scaled_dot_product_attention(
+    # mlx-lm's wrapper, as the dense path calls it: it forces the fused kernel, whose bits
+    # the exact kernel copies (MLX itself takes the unfused path at head_dim 256).
+    dense = scaled_dot_product_attention(
         queries,
         keys,
         values,
+        cache=None,
         scale=scale,
         mask=_tiles_mask(tiles, start, kv_len)[None, None],
     )
