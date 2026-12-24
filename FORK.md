@@ -83,7 +83,7 @@ in parentheses where it differs.
     another call after it. A whole call quoted in an argument is part of the argument. Two things stay
     undecidable: a loose `</tool_call>` in an argument right before a quoted call, and a complete call to a real
     function recalled while thinking, which counts as a call. Gated by `test_quoted_tool_tags.py`.
-  - Whole numbers for an integer argument keep every digit; mlx-lm's parser rounds them above 2^53.
+  - Whole numbers for an integer or number argument keep every digit; mlx-lm's parser rounds them above 2^53.
   - Arguments in the history that aren't a JSON object reach the template as `{"invalid_arguments": "<what was
     written>"}`: Qwen4's takes only an object, so one broken call failed every later request of its conversation.
     Gated by `test_qwen4_broken_call_history.py`.

@@ -241,12 +241,17 @@ def _coerce_tool_arg_with_schema(  # pyright: ignore[reportAny]
         if isinstance(value, (int, float)):
             return value
         if isinstance(value, str):
+            stripped = value.strip()
             try:
-                num = float(value.strip())
-                if math.isfinite(num):
-                    return num
+                num = float(stripped)
             except ValueError:
                 return value
+            with contextlib.suppress(ValueError):
+                whole = int(stripped)
+                if whole != num:
+                    return whole
+            if math.isfinite(num):
+                return num
         return value
 
     if schema_type == "boolean":
@@ -557,6 +562,8 @@ def _convert_qwen3_coder_value(value: str, schema: Any) -> Any:  # pyright: igno
             raise ValueError(f"Invalid integer literal {value!r}")
         return as_int
     if value_type.startswith(("num", "float")):
+        with contextlib.suppress(ValueError):
+            return int(value)
         as_float = float(value)
         as_int = int(as_float)
         return as_float if as_float - as_int != 0 else as_int

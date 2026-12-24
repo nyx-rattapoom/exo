@@ -176,6 +176,18 @@ CASES: list[tuple[str, dict[str, Any], str, object]] = [
     ("integer with zeros", {"type": "integer"}, "007", 7),
     ("number", {"type": "number"}, "2.5", 2.5),
     ("whole number", {"type": "number"}, "5.0", 5),
+    ("number, whole", {"type": "number"}, "5", 5),
+    ("number with an exponent", {"type": "number"}, "1e3", 1000),
+    ("number at 2^53", {"type": "number"}, "9007199254740992", 9007199254740992),
+    ("large number", {"type": "number"}, "9007199254740993", 9007199254740993),
+    ("large negative number", {"type": "number"}, "-9007199254740993", -9007199254740993),
+    ("number larger than 64 bits", {"type": "number"}, "1" * 30, int("1" * 30)),
+    (
+        "large number written as a decimal",
+        {"type": "number"},
+        "9007199254740993.0",
+        9007199254740992,
+    ),
     # A schema that says nothing about the type
     ("anything", {"description": "Any value"}, "5", "5"),
     ("anything or null", {"anyOf": [{}, {"type": "null"}]}, "5", "5"),
@@ -243,3 +255,28 @@ def test_a_json_calls_arguments_follow_the_same_rule(
 
     assert parsed is not None
     assert json.loads(parsed[0].arguments) == {"a": expected}
+
+
+@pytest.mark.parametrize(
+    ("written", "expected"),
+    [
+        ("5", 5.0),
+        ("2.5", 2.5),
+        ("9007199254740992", 9007199254740992.0),
+        ("9007199254740993", 9007199254740993),
+        ("-9007199254740993", -9007199254740993),
+        ("1" * 30, int("1" * 30)),
+        ("1e999", "1e999"),
+    ],
+)
+def test_a_json_calls_quoted_number_keeps_every_digit(written: str, expected: object):
+    call = json.dumps({"name": "f", "arguments": {"a": written}})
+
+    parsed = make_json_parser().parse(
+        f"<tool_call>{call}</tool_call>", _tools({"type": "number"})
+    )
+
+    assert parsed is not None
+    argument = json.loads(parsed[0].arguments)["a"]
+    assert argument == expected
+    assert type(argument) is type(expected)
