@@ -29,6 +29,7 @@ from typing import Literal, cast
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx_lm.generate import generate_step
 from mlx_lm.models.cache import ArraysCache
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 from tokenizers import Tokenizer
@@ -46,6 +47,7 @@ from exo.shared.types.worker.shards import PipelineShardMetadata
 from exo.worker.engines.mlx import cache as prefix_cache
 from exo.worker.engines.mlx.auto_parallel import pipeline_auto_parallel
 from exo.worker.engines.mlx.generator import generate, mtp_overlap, mtp_speculative
+from exo.worker.engines.mlx.generator.draws import draws_by_place, in_order
 from exo.worker.engines.mlx.generator.forced_tool_call import StartsWith
 from exo.worker.engines.mlx.models.qwen4.qwen4_exp import (
     Model,
@@ -89,6 +91,7 @@ class Run:
     stop_after: int | None = None  # the caller closes the generator after these tokens
     eos: tuple[int, ...] = ()
     sampled: bool = False
+    seed: int | None = None  # random numbers by seed and place (generator/draws.py)
     processed: bool = False  # with a logits processor that reads the tokens so far
     opening: tuple[int, ...] = ()  # what the reply is made to start with
     die: tuple[int, int] | None = None  # (rank, forward): that process ends there
@@ -163,6 +166,21 @@ def _plain(model: Model, prompt: list[int] = PROMPT) -> list[int]:
     while len(out) < COUNT + 16:
         out.append(int(_greedy(model(mx.array([[out[-1]]]), cache)[:, -1]).item()))
     return out
+
+
+def _drawn(model: Model, seed: int) -> list[int]:
+    """What plain decoding draws, with random numbers by seed and place."""
+    cache = model.make_cache()
+    mx.eval(model(mx.array([PROMPT[:-2]]), cache))
+    steps = generate_step(
+        mx.array(PROMPT[-2:]),
+        model,
+        max_tokens=COUNT + 16,
+        sampler=in_order(_sampled, draws_by_place(seed)),
+        prompt_cache=cache,
+        prefill_step_size=1,
+    )
+    return [int(token) for token, _ in steps]
 
 
 def _contents(cache: object) -> list[np.ndarray]:
@@ -324,6 +342,7 @@ def _one_run(
             ],
             caches,
             group,
+            None if run.seed is None else draws_by_place(run.seed),
         )
         for out in stream:
             report.tokens.append(out.token)
@@ -457,6 +476,11 @@ def _rank(
             prompt = _second_prompt(run, plains[tuple(TALK)])
             if tuple(prompt) not in plains:
                 plains[tuple(prompt)] = _plain(model, prompt)
+    drawn = {
+        run.seed: _drawn(model, run.seed)
+        for run in runs
+        if isinstance(run, Run) and run.seed is not None
+    }
     shard = SimpleNamespace(
         start_layer=SPLIT * rank,
         end_layer=SPLIT * (rank + 1),
@@ -476,7 +500,13 @@ def _rank(
             report = (
                 _one_talk(model, plains, run, rank, group)
                 if isinstance(run, Talk)
-                else _one_run(model, plain, run, rank, group)
+                else _one_run(
+                    model,
+                    plain if run.seed is None else drawn[run.seed],
+                    run,
+                    rank,
+                    group,
+                )
             )
         except Exception as error:  # reported to the test, which fails on it
             report = Report(error=f"{type(error).__name__}: {error}")
@@ -612,6 +642,29 @@ def test_with_every_guess_wrong_the_steps_are_the_other_loops(rows: int) -> None
             for a, b in zip(mine.caches, theirs.caches, strict=True):
                 assert all(map(np.array_equal, a, b))
         assert overlapped[0].early > 5
+
+
+def test_sampled_tokens_do_not_depend_on_the_guesses(
+    whole: tuple[Model, list[int]],
+) -> None:
+    """With random numbers by place, both loops draw the tokens that decoding without
+    guess-ahead draws, whatever was guessed and thrown away."""
+    model, greedy = whole
+    plain = _drawn(model, 3)[:COUNT]
+    assert plain != _drawn(model, 4)[:COUNT] and plain != greedy[:COUNT]
+    guesses: tuple[Guesses, ...] = ("mixed", "the head's")
+    loops: tuple[Loop, ...] = ("overlapped", "speculative")
+    runs = [
+        Run(loop=loop, guesses=g, sampled=True, seed=3)
+        for g in guesses
+        for loop in loops
+    ]
+    kept = dropped = 0
+    for run, (first, last) in zip(runs, _on_two_ranks(runs), strict=True):
+        assert first.tokens == last.tokens == plain, run
+        kept += sum(stood for _, stood in last.steps[1:])
+        dropped += sum(len(rows) - 1 - stood for rows, stood in last.steps[1:])
+    assert kept > 10 and dropped > 10
 
 
 def test_a_request_can_end_anywhere(whole: tuple[Model, list[int]]) -> None:

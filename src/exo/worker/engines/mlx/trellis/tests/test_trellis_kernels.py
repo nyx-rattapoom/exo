@@ -78,15 +78,18 @@ def test_dense_keeps_leading_axes_and_empty_inputs() -> None:
     assert linear(mx.zeros((1, 0, 2048), dtype=mx.bfloat16)).shape == (1, 0, 512)
 
 
-def test_decode_rows_are_independent_of_their_batch() -> None:
-    """A row's output doesn't depend on the other rows of its launch, so decode and the
-    MTP verify steps see the same matrix."""
-    tensors, _ = trellis_matrix(np.random.default_rng(5), "t6", 1024, 2048)
+@pytest.mark.parametrize(("n", "k"), DENSE_SHAPES)
+@pytest.mark.parametrize("code", ["t6", "t5", "t4"])
+def test_decode_rows_are_independent_of_their_batch(code: str, n: int, k: int) -> None:
+    """A row's output has the same bits whatever other rows are in its launch, so decode
+    and the MTP verify steps agree (models/qwen4/row_exact.py relies on it)."""
+    tensors, _ = trellis_matrix(np.random.default_rng(5), code, n, k)
     linear = _linear(tensors)
-    x = mx.random.normal((4, 2048)).astype(mx.bfloat16)
+    x = mx.random.normal((4, k)).astype(mx.bfloat16)
     together = linear(x)
-    alone = mx.concatenate([linear(x[i : i + 1]) for i in range(4)])
-    assert _rel(together, alone) < 1e-2
+    for rows in (1, 2, 3):
+        parts = [linear(x[i : i + rows]) for i in range(0, 4, rows)]
+        assert mx.array_equal(together, mx.concatenate(parts)).item(), rows
 
 
 def _moe_reference(

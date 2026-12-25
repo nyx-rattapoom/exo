@@ -61,6 +61,7 @@ from exo.worker.engines.mlx.constants import (
     KV_GROUP_SIZE,
     MAX_TOKENS,
 )
+from exo.worker.engines.mlx.generator.draws import draws_by_place, in_order
 from exo.worker.engines.mlx.generator.forced_tool_call import forced_tool_call
 from exo.worker.engines.mlx.generator.mtp_overlap import (
     mtp_overlap_stream_generate,
@@ -833,7 +834,8 @@ def mlx_generate(
     reset_peak_memory()
     # The API gives every request a seed. A task made here (warmup) has none, and every
     # device must then take the same.
-    mx.random.seed(task.seed if task.seed is not None else 42)
+    seed = task.seed if task.seed is not None else 42
+    mx.random.seed(seed)
 
     # Encode prompt once at the top and fix unmatched think tags
     all_prompt_tokens = encode_prompt(tokenizer, prompt)
@@ -940,6 +942,11 @@ def mlx_generate(
         top_p=task.top_p if task.top_p is not None else 1.0,
         min_p=task.min_p if task.min_p is not None else 0.05,
         top_k=task.top_k if task.top_k is not None else 0,
+    )
+    # qwen4_exp: the same words with and without guess-ahead (EXO_ROW_EXACT) take the same
+    # random numbers for a token too
+    place_draw = (
+        draws_by_place(seed) if getattr(model, "steps_agree", False) is True else None
     )
 
     # Normalize stop sequences to a list
@@ -1084,6 +1091,7 @@ def mlx_generate(
             logits_processors,
             caches,
             group,
+            place_draw,
         )
     else:
         token_stream = stream_generate(
@@ -1091,7 +1099,7 @@ def mlx_generate(
             tokenizer=tokenizer,
             prompt=last_token,
             max_tokens=max_tokens,
-            sampler=sampler,
+            sampler=sampler if place_draw is None else in_order(sampler, place_draw),
             logits_processors=logits_processors,
             prompt_cache=caches,
             prefill_step_size=1,

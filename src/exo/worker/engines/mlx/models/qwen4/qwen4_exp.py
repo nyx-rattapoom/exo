@@ -68,6 +68,8 @@ Local changes against the fork's file:
 - Hyper-connection calls of at most 4 rows (decode, MTP verify and draft) run compiled
   (mx.compile), traced at load (precompile_hyper_connections); EXO_QWEN4_HC_COMPILE=0
   runs them as plain ops.
+- With an oQh v2 checkpoint, decode steps of one, two and three rows give a token the same
+  bits (row_exact.py; EXO_ROW_EXACT=0 turns it off).
 - Strict typing.
 """
 
@@ -108,6 +110,7 @@ from exo.worker.engines.mlx.models.qwen4.qsa_exact import (
     attend_exact,
     serves,
 )
+from exo.worker.engines.mlx.models.qwen4.row_exact import row_as_in_longer_steps
 from exo.worker.engines.mlx.models.qwen4.trellis import (
     has_trellis_tensors,
     swap_trellis_modules,
@@ -398,6 +401,8 @@ class GatedResidual(nn.Module):
         self.block_inject_weight: nn.Linear | None = (
             nn.Linear(hc_dims, self.hc_count, bias=False) if use_combine else None
         )
+        # row_exact.use_exact_rows, before the first call: it is part of the trace
+        self.row_exact = False
 
         # Traced on the first decode-sized call of each row count (precompile_hyper_connections
         # does it at load). The module's arrays are inputs, not constants of the trace, so a
@@ -419,16 +424,23 @@ class GatedResidual(nn.Module):
     def mix_plain(self, hyper: mx.array) -> tuple[mx.array, mx.array | None]:
         """``mix`` as separate ops, never compiled."""
         normed = self.hc_norm(hyper)
-        weights = nn.silu(self.input_mix_weight_down(normed) / self.hc_count)
-        weights = mx.sigmoid(self.input_mix_weight_up(weights))
+        weights = nn.silu(
+            self._linear(self.input_mix_weight_down, normed) / self.hc_count
+        )
+        weights = mx.sigmoid(self._linear(self.input_mix_weight_up, weights))
         streams_shape = (*hyper.shape[:-1], self.hc_count, self.hidden_size)
         mixed = (weights.reshape(*streams_shape) * normed.reshape(*streams_shape)).mean(
             axis=-2
         )
         if self.block_inject_weight is None:
             return mixed, None
-        inject = 2 * mx.sigmoid(self.block_inject_weight(normed) / self.hc_count)
+        inject = 2 * mx.sigmoid(
+            self._linear(self.block_inject_weight, normed) / self.hc_count
+        )
         return mixed, inject
+
+    def _linear(self, layer: nn.Linear, x: mx.array) -> mx.array:
+        return row_as_in_longer_steps(layer, x) if self.row_exact else layer(x)
 
 
 def add_to_streams(hyper: mx.array, block_out: mx.array, inject: mx.array) -> mx.array:
@@ -2155,6 +2167,7 @@ class GatedDeltaNet(Qwen3_5GatedDeltaNet):
                 f"qwen4_exp: unsupported output_gate_type {args.output_gate_type!r}"
             )
         self.norm = SigmoidGatedRMSNorm(self.head_v_dim, args.rms_norm_eps)
+        self.row_exact = False  # row_exact.use_exact_rows
 
     def __call__(
         self,
@@ -2162,35 +2175,45 @@ class GatedDeltaNet(Qwen3_5GatedDeltaNet):
         mask: mx.array | None = None,
         cache: ArraysCache | None = None,
     ) -> mx.array:
-        undo = _spec_undo(cache, int(inputs.shape[1])) if mask is None else None
-        if undo is None or cache is None:
+        if mask is not None or cache is None:
             return super().__call__(inputs, mask, cache)
-        return self._verify(inputs, cache, undo)
+        length = int(inputs.shape[1])
+        undo = _spec_undo(cache, length)
+        if undo is None and not (self.row_exact and length <= SPEC_MAX_ROWS):
+            return super().__call__(inputs, mask, cache)
+        return self._few_rows(inputs, cache, undo)
 
-    def _verify(
-        self, inputs: mx.array, cache: ArraysCache, undo: dict[int, list[mx.array]]
+    def _few_rows(
+        self,
+        inputs: mx.array,
+        cache: ArraysCache,
+        undo: dict[int, list[mx.array]] | None,
     ) -> mx.array:
-        """mlx-lm's forward for a verify step (a few rows of one sequence), with the
-        recurrence run a token at a time so that the state after each row can be kept.
-        The projections, the conv and the output norm still take all rows at once: the
-        step reads the weights once."""
+        """mlx-lm's forward for a decode step (a few rows of one sequence), with the
+        recurrence run a token at a time, so that a verify step can keep the state after
+        each row (``undo``). The projections, the conv and the output norm still take all
+        rows at once: the step reads the weights once."""
         if self.sharding_group is not None:
             raise ValueError("qwen4_exp: verify steps are not tensor parallel")
         batch, length, _ = inputs.shape
         qkv = self.in_proj_qkv(inputs)
         z = self.in_proj_z(inputs).reshape(batch, length, self.num_v_heads, -1)
-        b = self.in_proj_b(inputs)
-        a = self.in_proj_a(inputs)
+        if self.row_exact:
+            b = row_as_in_longer_steps(self.in_proj_b, inputs)
+            a = row_as_in_longer_steps(self.in_proj_a, inputs)
+        else:
+            b, a = self.in_proj_b(inputs), self.in_proj_a(inputs)
         n_keep = self.conv_kernel_size - 1
         conv_state = cast(mx.array | None, cache[0])
         if conv_state is None:
             conv_state = mx.zeros((batch, n_keep, self.conv_dim), dtype=inputs.dtype)
         conv_input = mx.concatenate([conv_state, qkv], axis=1)
         cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
-        undo[0] = [
-            mx.contiguous(conv_input[:, i + 1 : i + 1 + n_keep, :])
-            for i in range(length - 1)
-        ]
+        if undo is not None:
+            undo[0] = [
+                mx.contiguous(conv_input[:, i + 1 : i + 1 + n_keep, :])
+                for i in range(length - 1)
+            ]
         conv_out = nn.silu(self.conv1d(conv_input))
         q, k, v = [
             t.reshape(batch, length, heads, dims)
@@ -2222,7 +2245,8 @@ class GatedDeltaNet(Qwen3_5GatedDeltaNet):
             parts.append(part)
             if i < length - 1:
                 states.append(state)
-        undo[1] = states
+        if undo is not None:
+            undo[1] = states
         cache[1] = state
         cache.advance(length)
         out = self.norm(mx.concatenate(parts, axis=1), z)
@@ -2397,6 +2421,7 @@ class TextModel(nn.Module):
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
         # The MTP head (qwen4_exp_mtp.attach_mtp); a plain attribute, not a parameter
         object.__setattr__(self, "mtp", None)
+        self.row_exact = False  # row_exact.use_exact_rows
 
     def __call__(
         self,
@@ -2407,6 +2432,8 @@ class TextModel(nn.Module):
         out = self.model(inputs, cache, input_embeddings)
         if self.args.tie_word_embeddings:
             logits = self.model.embed_tokens.as_linear(out)
+        elif self.row_exact:
+            logits = row_as_in_longer_steps(self.lm_head, out)
         else:
             logits = self.lm_head(out)
         streams = self.model.last_streams
@@ -2539,6 +2566,12 @@ class Model(nn.Module):
     @property
     def layers(self) -> list[DecoderLayer]:
         return self.language_model.model.layers
+
+    @property
+    def steps_agree(self) -> bool:
+        """Whether decode steps of one, two and three tokens give a token the same bits
+        (row_exact.py). The generators then draw it with the same random numbers too."""
+        return self.language_model.row_exact
 
     def make_cache(self) -> list[ArraysCache | QSAKVCache]:
         caches: list[ArraysCache | QSAKVCache] = []

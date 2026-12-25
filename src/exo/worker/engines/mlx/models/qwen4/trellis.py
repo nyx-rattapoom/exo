@@ -28,6 +28,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_unflatten
 
+from exo.worker.engines.mlx.models.qwen4.row_exact import row_as_in_longer_steps
 from exo.worker.engines.mlx.moe_router import route_top_k
 from exo.worker.engines.mlx.trellis import moe
 from exo.worker.engines.mlx.trellis.linear import (
@@ -132,6 +133,7 @@ class TrellisSparseMoeBlock(nn.Module):
                 )
         self.code = found["switch_mlp"]
         self.shared_code = found["shared_expert"]
+        self.row_exact = False  # row_exact.use_exact_rows
         object.__setattr__(self, "_block", None)
 
     def _tensors(self, group: str, projection: str) -> TrellisTensors:
@@ -190,7 +192,9 @@ class TrellisSparseMoeBlock(nn.Module):
         return block
 
     def __call__(self, x: mx.array) -> mx.array:
-        logits = self.gate(x)
+        logits = (
+            row_as_in_longer_steps(self.gate, x) if self.row_exact else self.gate(x)
+        )
         probs = mx.softmax(logits.astype(mx.float32), axis=-1)
         # As SparseMoeBlock: the top-k of the float32 probabilities, renormalised
         indices, scores = route_top_k(

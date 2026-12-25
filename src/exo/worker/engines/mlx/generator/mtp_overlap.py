@@ -38,6 +38,7 @@ import mlx.core as mx
 from mlx_lm.generate import GenerationResponse, generation_stream, wired_limit
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
+from exo.worker.engines.mlx.generator.draws import PlaceDraw
 from exo.worker.engines.mlx.generator.mtp_speculative import (
     SPEC_MAX_ROWS,
     DraftGate,
@@ -289,6 +290,7 @@ def mtp_overlap_stream_generate(
     logits_processors: list[Callable[[mx.array, mx.array], mx.array]],
     caches: KVCacheType,
     group: mx.distributed.Group | None,
+    place_draw: PlaceDraw | None = None,
 ) -> Generator[GenerationResponse]:
     """mtp_speculative.mtp_stream_generate with the stages overlapped: same arguments, same
     responses. Every rank must be ``overlap_ready``."""
@@ -305,7 +307,9 @@ def mtp_overlap_stream_generate(
     tally = _Tally()
     history = mx.array(prompt)
 
-    def pick(logits: mx.array, tokens: mx.array) -> mx.array:
+    def pick(logits: mx.array, tokens: mx.array, place: int) -> mx.array:
+        if place_draw is not None:
+            place_draw(place)
         for processor in logits_processors:
             logits = processor(tokens, logits)
         return sampler(logits - mx.logsumexp(logits, keepdims=True))
@@ -328,7 +332,7 @@ def mtp_overlap_stream_generate(
                 if logits_processors and i
                 else history
             )
-            samples.append(pick(logits[:, i, :], seen))
+            samples.append(pick(logits[:, i, :], seen, index + i))
         rows = mx.concatenate(samples)
         chain = drafter.drop_chain()
         next_drafts, probs = m.spec_draft(rows, caches)
@@ -357,7 +361,7 @@ def mtp_overlap_stream_generate(
             m.spec_track_head(False)
             if last_stage:
                 assert logits is not None
-                first = pick(logits[:, -1, :], history)
+                first = pick(logits[:, -1, :], history, 0)
                 drafts, probs = m.spec_draft(first, caches, first=len(prompt) - 1)
                 mx.eval(first, drafts, probs)
                 context = m.spec_offsets(caches)[0]
