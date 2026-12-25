@@ -239,8 +239,17 @@ let
         root = "$REPO_ROOT";
         members = [ "exo" "exo-bench" ];
       };
+      # pyproject.nix picks Mac wheels by this SDK version, and nixpkgs' default is 14.4.
+      # MLX 0.33.0 has no macOS 14 wheels.
+      stdenv =
+        if isDarwin then
+          pkgs.stdenv.override
+            {
+              targetPlatform = pkgs.stdenv.targetPlatform // { darwinSdkVersion = "15.0"; };
+            }
+        else pkgs.stdenv;
       pythonSet = (pkgs.callPackage inputs.pyproject-nix.build.packages {
-        inherit python;
+        inherit python stdenv;
       }).overrideScope (
         lib.composeManyExtensions [
           inputs.pyproject-build-systems.overlays.default

@@ -11,8 +11,11 @@ So with guess-ahead the same request could be worded in another way.
 Here a single row is sent twice and the first result kept, so it runs in the kernel that
 steps of two and three rows run in. Only four kinds of layer need it: the hyper-connection
 mixers, the Gated DeltaNet's two small projections, the router and the output layer. The
-trellis-coded layers and the attention already compute each row alone. Steps of two and three
-rows stay as they are, and so does the guess-ahead head, whose tokens are only guesses.
+trellis-coded layers and the attention already compute each row alone. The sparse attention's
+block search needs nothing either: on an M4 its product gives a row the same bits in up to 12
+rows, and a step of three tokens has 12 (4 heads each); from 13 on they differ (MLX 0.33.0).
+Steps of two and three rows stay as they are, and so does the guess-ahead head, whose tokens
+are only guesses.
 
 It holds for trellis-coded (oQh v2) checkpoints. In others every projection and the experts
 differ too, so there nothing is changed. It rests on MLX's choice of kernels: run

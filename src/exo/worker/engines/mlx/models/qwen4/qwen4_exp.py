@@ -1419,7 +1419,7 @@ _ATTN_SLICE_BYTES = int(os.environ.get("EXO_ATTN_SLICE_BYTES", str(1 << 31)))
 # Bytes per (query, key) pair: bf16 scores and the float32 softmax over 24 heads, the
 # indexer's float32 block scores, and the boolean masks.
 _BYTES_PER_QUERY_KEY = 160
-# MLX 0.32.5 attends with its vector kernels for up to this many query rows, and those keep
+# MLX (0.33.0) attends with its vector kernels for up to this many query rows, and those keep
 # partial sums in the queries' 16 bits; more rows get the matrix kernel, with 32-bit sums.
 _VECTOR_KERNEL_ROWS = 8
 # The slices whose last few rows get the vector kernel, whatever EXO_ATTN_SLICE_BYTES is
@@ -1653,6 +1653,19 @@ class QSAIndexer(nn.Module):
             raw_keys = cache.update_index(raw_keys)
         return queries, raw_keys, offset
 
+    def _block_scores(
+        self, queries: mx.array, pooled: mx.array, offset: int
+    ) -> mx.array:
+        """Each query's score for every block (B, L, n_blocks), for queries (B, L, heads,
+        D) at positions offset, offset + 1, ..."""
+        queries = self.q_layernorm(queries).transpose(0, 2, 1, 3)
+        queries = self._rope(queries, offset=offset)
+        # pooled_keys gives float32 pooled keys, for which the cast is a no-op
+        scores = queries.astype(mx.float32) @ pooled[:, None].astype(
+            mx.float32
+        ).swapaxes(-1, -2)
+        return mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.head_dim)
+
     def _top_blocks(
         self, queries: mx.array, pooled: mx.array, offset: int
     ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
@@ -1660,13 +1673,7 @@ class QSAIndexer(nn.Module):
         its position) for queries at positions offset, offset + 1, ..."""
         length = queries.shape[1]
         n_blocks = pooled.shape[1]
-        queries = self.q_layernorm(queries).transpose(0, 2, 1, 3)
-        queries = self._rope(queries, offset=offset)
-        # pooled_keys gives float32 pooled keys, for which the cast is a no-op
-        scores = queries.astype(mx.float32) @ pooled[:, None].astype(
-            mx.float32
-        ).swapaxes(-1, -2)
-        scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.head_dim)
+        scores = self._block_scores(queries, pooled, offset)
 
         # A query can pick the complete blocks that end at or before it
         positions = offset + mx.arange(length)
