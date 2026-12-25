@@ -322,7 +322,9 @@ def mtp_stream_generate(
         send, chain = gate.first(band, p1)
         if not send:
             return []
-        if not chain:
+        # A draft after the end of the text would only leave a token in the caches that the
+        # reply doesn't have (KVPrefixCache.keep_reply)
+        if not chain or d1 in eos:
             return [d1]
         t0 = time.perf_counter()
         second, second_p = m.spec_chain(d1, row, caches)

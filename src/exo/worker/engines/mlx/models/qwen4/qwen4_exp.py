@@ -2732,7 +2732,10 @@ class Model(nn.Module):
 
     def spec_rollback(self, caches: Sequence[object], n: int) -> None:
         """Forget the last ``n`` rows of the last verify step (rejected drafts) in this
-        stage's layer caches."""
+        stage's layer caches, and their streams."""
+        if self.model.last_streams is not None:
+            kept = self.model.last_streams[:, :-n]
+            object.__setattr__(self.model, "last_streams", kept)
         for i, cache in enumerate(caches[: len(self.layers)]):
             if isinstance(cache, QSAKVCache):
                 cache.trim(n)
@@ -2790,7 +2793,17 @@ class Model(nn.Module):
                     delattr(cache, "spec_undo")
 
     def spec_release(self, caches: Sequence[object]) -> None:
-        """After the speculative loop: drop the kept states."""
+        """After the speculative loop: drop the kept states. The head's tracker, which was
+        paused, goes on from the streams of the caches' last token."""
+        mtp, layers = self.language_model.mtp, len(self.layers)
+        streams, position = self.model.last_streams, self.spec_offsets(caches)[0] - 1
+        if (
+            mtp is not None
+            and streams is not None
+            and len(caches) > layers
+            and mtp.current is caches[layers]
+        ):
+            mtp.recent = [(position, streams[:, -1:])]
         for cache in caches[: len(self.layers)]:
             if isinstance(cache, ArraysCache) and hasattr(cache, "spec_undo"):
                 delattr(cache, "spec_undo")

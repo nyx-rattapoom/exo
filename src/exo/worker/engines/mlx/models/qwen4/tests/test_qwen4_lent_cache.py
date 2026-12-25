@@ -93,6 +93,8 @@ def _on_the_cpu() -> Generator[None]:
 @pytest.fixture(autouse=True)
 def _limits(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(prefix_cache, "get_memory_used_percentage", lambda: 0.1)
+    for module in (prefix_cache, generate):
+        monkeypatch.setattr(module, "KEEP_REPLY", False)
     monkeypatch.setattr(generate, "MIN_PREFIX_HIT_TO_UPDATE", 100)
     monkeypatch.setattr(generate, "PREFILL_STEP_SIZE", 128)
     monkeypatch.setattr(mtp_speculative, "_ADAPTIVE", False)

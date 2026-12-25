@@ -174,6 +174,7 @@ class _Drafter:
     model: OverlapModel
     caches: Sequence[object]
     gate: DraftGate
+    eos: set[int]
     row: int = 0
     tokens: list[int] = field(default_factory=list)
     probs: list[float] = field(default_factory=list)
@@ -220,7 +221,7 @@ class _Drafter:
         send, chain = self.gate.first(band, p1)
         if not send:
             return []
-        if not chain:
+        if not chain or d1 in self.eos:  # as in mtp_speculative.py's loop
             return [d1]
         began = time.perf_counter()
         d2, p2 = self.draft(2)
@@ -303,7 +304,7 @@ def mtp_overlap_stream_generate(
     first_layer = cast(PipelineFirstLayer, cast(list[object], model.layers)[0])
     link = _Link(group)
     gate = _DRAFT_GATE
-    drafter = _Drafter(m, caches, gate)
+    drafter = _Drafter(m, caches, gate, eos)
     tally = _Tally()
     history = mx.array(prompt)
 
