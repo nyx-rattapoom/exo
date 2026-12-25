@@ -196,3 +196,57 @@ def test_gemma4_pictures_are_the_same_alone_and_together(dtype: mx.Dtype) -> Non
     features, counts = _features(processor, pictures)
     assert counts == expected_counts and len(counts) == 3
     assert features.dtype == dtype and bool(mx.array_equal(features, together))
+
+
+def test_qwen_pictures_are_the_same_alone_and_together() -> None:
+    """mlx-vlm's own Qwen 3.5 tower (the one Qwen4 runs), small, with random weights, and
+    transformers' Qwen2-VL image processor: the batched grid_thw path, where all pictures
+    go through the tower in one call. Within a tolerance, not to the bit: matmul rounding
+    depends on the number of rows, so on MLX's CPU backend alone and together differ in
+    the last bits (float32, about 2e-7). Two different pictures differ by far more."""
+    config = importlib.import_module("mlx_vlm.models.qwen3_5.config")
+    tower_module = importlib.import_module("mlx_vlm.models.qwen3_5.vision")
+    processing = importlib.import_module(
+        "transformers.models.qwen2_vl.image_processing_pil_qwen2_vl"
+    )
+    mx.random.seed(0)
+    small = config.VisionConfig(  # pyright: ignore[reportAny]
+        depth=2,
+        hidden_size=64,
+        intermediate_size=128,
+        out_hidden_size=32,
+        num_heads=4,
+        num_position_embeddings=64,
+    )
+    tower = cast(nn.Module, tower_module.VisionModel(small))  # pyright: ignore[reportAny]
+
+    def weight(like: mx.array) -> mx.array:
+        return mx.random.normal(like.shape) * 0.03
+
+    tower.update(cast(dict[str, object], tree_map(weight, tower.parameters())))
+
+    card = VisionCardConfig(image_token_id=1, model_type="qwen3_5", weights_repo="x/y")
+    processor = vision.VisionProcessor(card, ModelId("x/y"), False)
+    encoder = processor._encoder  # pyright: ignore[reportPrivateUsage]
+    encoder._vision_tower = tower  # pyright: ignore[reportPrivateUsage]
+    encoder._processor = processing.Qwen2VLImageProcessorPil()  # pyright: ignore[reportPrivateUsage,reportAny]
+    encoder._loaded = True  # pyright: ignore[reportPrivateUsage]
+
+    draw = np.random.default_rng(0)
+
+    def random_picture(width: int, height: int) -> Base64Image:
+        return _png(
+            Image.fromarray(draw.integers(0, 255, (height, width, 3), np.uint8))
+        )
+
+    pictures = [random_picture(w, h) for w, h in ((56, 56), (84, 56), (112, 84))]
+    together, expected_counts = encoder.encode_images(pictures)
+    features, counts = _features(processor, pictures)
+    assert counts == expected_counts == [4, 6, 12]
+    assert features.shape == together.shape == (sum(counts), 32)
+    assert features.dtype == together.dtype == mx.float32
+    tolerance = 1e-5
+    assert mx.max(mx.abs(features - together)).item() < tolerance
+
+    other, _ = encoder.encode_images([random_picture(56, 56)])
+    assert mx.max(mx.abs(features[: counts[0]] - other)).item() > 100 * tolerance
