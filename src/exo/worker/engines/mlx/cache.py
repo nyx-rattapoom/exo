@@ -645,7 +645,9 @@ class KVPrefixCache:
         reply = np.asarray(reply_tokens, dtype=np.int32).tobytes()
         mine = [-1 if length is None else length, zlib.crc32(reply) & 0x7FFFFFFF]
         gathered = mx.distributed.all_gather(
-            mx.array([mine], dtype=mx.int32), group=self._group
+            mx.array([mine], dtype=mx.int32),
+            group=self._group,
+            stream=mx.default_stream(mx.Device(mx.cpu)),
         )
         mx.eval(gathered)
         return all(
