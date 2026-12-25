@@ -181,8 +181,8 @@ in parentheses where it differs.
   model: a follow-up's first token after 0.87 s instead of 1.83, 5,885 tokens read in 42 follow-ups instead of 19,271;
   108 of 108 replies kept; one snapshot is 32 MB per node. Greedy answers after a kept reply can be worded differently:
   the reply's numbers come from steps of one to three tokens, not from a prefill chunk. Behind kept replies the scores
-  were 0.357 from a 32-bit reference (KL, 881 positions), read again 0.331: on the worse side, inside the noise (95 %
-  range of the difference −0.034 to +0.085). Off by default.
+  were 0.317 from a 32-bit reference (KL, 1,049 positions in two stretches of the session), read again 0.326: no
+  measurable difference (95 % range −0.069 to +0.050; one stretch on the worse side, one on the better). Off by default.
 - **Each picture encoded alone and remembered** (`engines/mlx/vision.py` `VisionProcessor`; 2026-12-25; not upstream) —
   one key stood for all pictures of a request, so each new screenshot in a chat encoded every earlier one again, all at
   once. Now each picture is encoded alone, finished before the next, and kept under its own size and pixels: the last 32,
