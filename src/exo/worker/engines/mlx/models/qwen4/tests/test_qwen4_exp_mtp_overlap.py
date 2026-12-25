@@ -12,7 +12,9 @@ the same bits. With every guess wrong the steps themselves are the other loop's,
 Conversations go through mlx_generate and its prefix cache: whatever the first turn did, the
 second one must be, bit for bit, what it is after a first turn on the loop without overlap,
 and what it is when the prefix cache keeps copies instead of lending its buffers. So do
-conversations about pictures: made-up features take the place of the picture tokens.
+conversations about pictures: made-up features take the place of the picture tokens. With
+EXO_KEEP_REPLY the second turn goes on from the end of the first one's reply, and must be,
+bit for bit, what the same steps give without a prefix cache.
 """
 
 import contextlib
@@ -144,6 +146,11 @@ class Talk:
     pictures: tuple[tuple[int, ...], tuple[int, ...]] = ((), ())
     picture_at: int = PICTURE_AT
     seed: int | None = None  # drawn at temperature 1 with it, not greedy
+    keep: tuple[bool, bool] = (False, False)  # EXO_KEEP_REPLY on each rank
+    length: int = REPLY  # the most tokens of the first answer
+    ends_at: int | None = None  # the text of the first answer ends with this token
+    stops_at: int | None = None  # or it holds a stop sequence that ends with this one
+    changed: int | None = None  # the second prompt has another word here in the reply
 
 
 @dataclass(frozen=True)
@@ -180,6 +187,7 @@ class Report:
     entries: list[tuple[list[int], list[list[np.ndarray]]]] = field(
         default_factory=list
     )  # the prefix cache at the end: each entry's tokens and caches
+    first: "Report | None" = None  # a talk's first turn
     mode: str = ""
     error: str = ""
     seconds: float = 0.0
@@ -452,7 +460,7 @@ def _one_run(
     return report
 
 
-def _word_tokenizer() -> TokenizerWrapper:
+def _word_tokenizer(eos: int = 256) -> TokenizerWrapper:
     """Token i is the word "i", but for the turn header's."""
     words = {str(i): i for i in range(256) if i != TURN} | {"<|im_start|>": TURN}
     words["?"] = 256
@@ -460,7 +468,7 @@ def _word_tokenizer() -> TokenizerWrapper:
     model.pre_tokenizer = WhitespaceSplit()
     return TokenizerWrapper(
         PreTrainedTokenizerFast(tokenizer_object=model, unk_token="?"),
-        eos_token_ids=[256],
+        eos_token_ids=[eos],
     )
 
 
@@ -484,12 +492,20 @@ def _first_prompt(talk: Talk) -> Prompt:
     return Prompt(tuple(tokens), pictures, talk.seed)
 
 
+def _reply_length(talk: Talk) -> int:
+    """How many tokens the first answer has if nobody cancels it."""
+    ends = [n + 1 for n in (talk.ends_at, talk.stops_at) if n is not None]
+    return min([*ends, talk.length])
+
+
 def _second_prompt(talk: Talk, plain: list[int]) -> Prompt:
     """What the client sends next: the conversation so far, or its last message edited."""
     if talk.edited:
         return Prompt((*TALK[: TURN_AT + 1], *PROMPT[:80]), seed=talk.seed)
     first, (_, pictures) = _first_prompt(talk), talk.pictures
-    reply = plain[: talk.cancelled_after or REPLY]
+    reply = plain[: talk.cancelled_after or _reply_length(talk)]
+    if talk.changed is not None:
+        reply[talk.changed] = (reply[talk.changed] + 1) % 240
     message = _with_pictures(PROMPT[20:100], len(pictures), talk.picture_at)
     tokens = (*first.tokens, *reply, TURN, *message)
     return Prompt(tokens, (*first.pictures, *pictures), talk.seed)
@@ -525,7 +541,6 @@ def _one_talk(
     group: mx.distributed.Group,
 ) -> Report:
     """The report of the second turn."""
-    tokenizer = _word_tokenizer()
     kept = prefix_cache.KVPrefixCache(group)
 
     def turn(
@@ -533,8 +548,12 @@ def _one_talk(
         loop: Loop,
         cancelled_after: int | None,
         unread: int | None = None,
+        length: int = REPLY,
+        eos: int = 256,
+        stop: str | None = None,
     ) -> Report:
         report, caches = Report(), list[object]()
+        tokenizer = _word_tokenizer(eos)
         plain = plains[prompt]
         with pytest.MonkeyPatch.context() as patch:
             _gates(Run(guesses=talk.guesses), patch)
@@ -543,6 +562,8 @@ def _one_talk(
             patch.setattr(mtp_overlap, "_ON", loop == "overlapped")
             patch.setattr(generate, "PREFILL_STEP_SIZE", talk.chunk)
             patch.setattr(prefix_cache, "_MEMORY_THRESHOLD", 2.0)
+            for module in (prefix_cache, generate):
+                patch.setattr(module, "KEEP_REPLY", talk.keep[rank])
             if talk.lent is not None:
                 patch.setattr(generate, "MIN_PREFIX_HIT_TO_UPDATE", 100)
             if talk.lent is False:
@@ -594,7 +615,8 @@ def _one_talk(
                 TextGenerationTaskParams(
                     model=ModelId("tiny"),
                     input=[InputMessage(role="user", content=InputMessageContent(""))],
-                    max_output_tokens=REPLY,
+                    max_output_tokens=length,
+                    stop=stop,
                     temperature=0.0 if prompt.seed is None else 1.0,
                     seed=prompt.seed,
                     images=[Base64Image(str(p)) for p in prompt.pictures],
@@ -621,11 +643,19 @@ def _one_talk(
         return report
 
     opening = _first_prompt(talk)
-    first = turn(opening, talk.first, talk.cancelled_after)
-    cancelled = talk.cancelled_after is not None
-    assert first.finish == ("cancelled" if cancelled else "length")
     plain = plains[opening]
-    if first.tokens != plain[: (talk.cancelled_after or REPLY + 1) - 1]:
+    first = turn(
+        opening,
+        talk.first,
+        talk.cancelled_after,
+        length=talk.length,
+        eos=256 if talk.ends_at is None else plain[talk.ends_at],
+        stop=None if talk.stops_at is None else str(plain[talk.stops_at]),
+    )
+    cancelled = talk.cancelled_after is not None
+    ended = talk.ends_at is not None or talk.stops_at is not None
+    assert first.finish == ("cancelled" if cancelled else "stop" if ended else "length")
+    if first.tokens != plain[: (talk.cancelled_after or _reply_length(talk) + 1) - 1]:
         raise AssertionError(OTHER_WORDS)
     second = _second_prompt(talk, plain)
     if talk.interrupted:
@@ -634,6 +664,7 @@ def _one_talk(
         stopped = turn(second, talk.second, None, talk.unread)
         assert stopped.finish == "cancelled" and not stopped.tokens
     report = turn(second, talk.second, None)
+    report.first = first
     report.entries = [
         (cast(list[int], prompt.tolist()), [_contents(c) for c in caches])
         for prompt, caches in zip(kept.prompts, kept.caches, strict=True)
@@ -1008,6 +1039,7 @@ def test_guesses_stop_where_they_keep_turning_out_wrong(
         cast(mtp_overlap.OverlapModel, cast(object, head)),
         [],
         mtp_speculative.DraftGate(),
+        set(),
     )
 
     def guess() -> tuple[list[int], float]:
@@ -1150,6 +1182,167 @@ def test_without_exact_rows_an_answer_about_a_picture_can_change() -> None:
     talk = Talk("speculative", "speculative", "mixed", pictures=((1,), ()))
     with pytest.raises(pytest.fail.Exception, match=OTHER_WORDS):
         _on_two_ranks([talk], rows=RowExact(False))
+
+
+def _replay_talk(model: Model, talk: Talk, report: Report) -> None:
+    """The conversation on the whole model without a prefix cache, cut where the ranks cut
+    it: the prompt, the steps of the reply that stood, what the second prompt adds to the
+    ``report.reused`` tokens, and the second reply's steps, which must be the same bits."""
+    exo_model = cast(ExoModel, cast(object, model))
+    tokenizer = _word_tokenizer()
+    # Without the drafter's: nothing here is drafted
+    cache = cast(KVCacheType, model.make_cache()[: len(model.layers)])
+    first = report.first
+    assert first is not None
+
+    def read(tokens: Sequence[int], start: int) -> None:
+        prompt = mx.array(list(tokens))
+        generate.prefill(
+            exo_model,
+            tokenizer,
+            _greedy,
+            prompt[start:-1],
+            cache,
+            None,
+            None,
+            None,
+            generate.plan_turn_checkpoints(tokenizer, prompt, start, cache),
+        )
+
+    def step(inputs: list[int], kept: int, verify: bool) -> np.ndarray:
+        if verify:
+            model.spec_begin_verify(cache, len(inputs))
+        out = model(mx.array([inputs]), cast(list[ArraysCache | QSAKVCache], cache))
+        mx.eval(out)
+        model.spec_end_verify()
+        if len(inputs) - 1 - kept:
+            model.spec_rollback(cache, len(inputs) - 1 - kept)
+        return np.array(out.astype(mx.float32))
+
+    opening = _first_prompt(talk)
+    read(opening.tokens, 0)
+    for n, (inputs, kept) in enumerate(first.steps):
+        step(inputs, kept, n > 0 and len(inputs) > 1)
+    assert prefix_cache.cache_length(cache) == report.reused
+    read(_second_prompt(talk, _answer(model, opening)).tokens, report.reused)
+    for n, ((inputs, kept), want) in enumerate(
+        zip(report.steps, report.logits, strict=True)
+    ):
+        assert np.array_equal(step(inputs, kept, n > 0 and len(inputs) > 1), want), talk
+
+
+def _kept_tokens(talk: Talk, first: Report | None) -> int | None:
+    """What the first turn's caches held of the prompt and the reply at its end, or None
+    if they went past the reply."""
+    assert first is not None
+    read = len(_first_prompt(talk).tokens) + sum(
+        1 + kept for _, kept in first.steps[1:]
+    )
+    return read if read <= len(_first_prompt(talk).tokens) + len(first.tokens) else None
+
+
+@pytest.mark.parametrize("loop", ["speculative", "overlapped"])
+def test_the_next_turn_goes_on_from_the_reply(
+    whole: tuple[Model, list[int]], loop: Loop
+) -> None:
+    """Answers that end at the length or at the end of the text, in any part of a step. Only
+    one whose last step went past its end is read again, as without EXO_KEEP_REPLY."""
+    model, _ = whole
+    both = Talk(loop, loop, "right", lent=True, keep=(True, True))
+    guesses: tuple[Guesses, ...] = ("right", "mixed")
+    talks = [replace(both, guesses=g, length=n) for g in guesses for n in range(1, 7)]
+    talks += [replace(both, guesses=g, ends_at=n) for g in guesses for n in range(6)]
+    talks += [replace(both, guesses="the head's", length=n) for n in (REPLY, 5)]
+    past = 0
+    for talk, reports in zip(talks, _on_two_ranks(talks), strict=True):
+        kept = _kept_tokens(talk, reports[1].first)
+        for report in reports:
+            assert report.tokens == reports[1].expected, talk
+            assert report.reused == (kept or len(TALK) - 2), talk
+        if kept is None:
+            past += 1
+            # The end of the text is the last thing a step reads
+            assert talk.ends_at is None, talk
+        else:
+            _replay_talk(model, talk, reports[1])
+    assert past > 1
+
+
+@pytest.mark.parametrize("loop", ["speculative", "overlapped"])
+def test_a_reply_that_cannot_be_kept_changes_nothing(loop: Loop) -> None:
+    """Changed by the client, cancelled, ended by a stop sequence inside a step, or kept on
+    one rank only: the second turn has the steps and bits it has without EXO_KEEP_REPLY."""
+    off = Talk(loop, loop, "right", lent=True)
+    cases = (
+        replace(off, changed=0),
+        replace(off, guesses="mixed", changed=REPLY - 3),
+        replace(off, edited=True),
+        *(replace(off, cancelled_after=n) for n in (2, 3)),
+        replace(off, changed=5, unread=1),
+        replace(off, changed=2, interrupted=True),
+        replace(off, pictures=((1,), (2,)), changed=4),
+    )
+    on = (True, True)
+    talks = [replace(case, keep=keep) for case in cases for keep in (on, off.keep)]
+    talks += [
+        replace(off, keep=keep)
+        for one in ((True, False), (False, True))
+        for keep in (one, off.keep)
+    ]
+    reports = _on_two_ranks(talks)
+    for talk, mine, theirs in zip(talks[::2], reports[::2], reports[1::2], strict=True):
+        for a, b in zip(mine, theirs, strict=True):
+            assert (a.tokens, a.steps, a.reused) == (b.tokens, b.steps, b.reused), talk
+            assert a.offsets == b.offsets
+            assert all(map(np.array_equal, a.logits, b.logits)), talk
+
+
+@pytest.mark.parametrize("loop", ["speculative", "overlapped"])
+def test_a_stop_sequence_ends_what_is_kept(
+    whole: tuple[Model, list[int]], loop: Loop
+) -> None:
+    """The caller drops the stream there, in any part of a step."""
+    model, _ = whole
+    both = Talk(loop, loop, "right", lent=True, keep=(True, True))
+    talks = [replace(both, stops_at=n) for n in range(8)]
+    past = 0
+    for talk, reports in zip(talks, _on_two_ranks(talks), strict=True):
+        kept = _kept_tokens(talk, reports[1].first)
+        past += kept is None
+        for report in reports:
+            assert report.tokens == reports[1].expected, talk
+            assert report.reused == (kept or len(TALK) - 2), talk
+        if kept is not None:
+            _replay_talk(model, talk, reports[1])
+    assert 0 < past < len(talks)
+
+
+@pytest.mark.parametrize("chunk", [4096, 64])
+def test_a_kept_reply_about_pictures(chunk: int) -> None:
+    loops: tuple[Loop, ...] = ("overlapped", "speculative")
+    talks = [
+        Talk(
+            loop,
+            loop,
+            "right",
+            None,
+            False,
+            chunk,
+            True,
+            pictures=shown,
+            keep=(True, True),
+        )
+        for shown in (((1,), ()), ((1,), (2,)), ((1, 2), ()), ((), (1,)))
+        for loop in loops
+    ]
+    kept_replies = 0
+    for talk, reports in zip(talks, _on_two_ranks(talks), strict=True):
+        kept = _kept_tokens(talk, reports[1].first)
+        kept_replies += kept is not None
+        for report in reports:
+            assert report.tokens == reports[1].expected, talk
+            assert report.reused == (kept or len(_first_prompt(talk).tokens) - 2), talk
+    assert kept_replies
 
 
 @pytest.mark.parametrize("dying", [0, 1])

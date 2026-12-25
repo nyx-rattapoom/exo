@@ -171,6 +171,18 @@ in parentheses where it differs.
   for requests that run alone (`mlx_generate`) on models whose caches are all `KVCache` or `ArraysCache`; batches, a
   remote prefill, an attached MTP runtime and other cache kinds still copy. An entry keeps the room its reply took, and
   counts it. Gated by `test_qwen4_lent_cache.py` and `test_a_lent_entry_is_what_a_copy_would_be` (bit for bit as copies).
+- **The reply stays in the prefix cache** (`engines/mlx/cache.py` `KVPrefixCache.keep_reply`, `EXO_KEEP_REPLY`;
+  2026-12-25; not upstream) — an entry ended with the prompt, so a follow-up read the model's own reply again. With the
+  switch on, a finished request's entry also covers the reply, with one more recurrent-state snapshot at its end. A
+  next prompt goes on from there only if it repeats the whole reply token for token; else from the end of the prompt,
+  whose snapshot stays. The ranks compare length and reply in the all_gather that replaces the barrier after a reply;
+  if they differ, or the reply ended inside a guess-ahead step, the entry stays as it was. Only for lent entries (see
+  above). Measured on two Mac minis with Qwen4-35B oQ4h against `ec547136`, one agent session per side, driven by the
+  model: a follow-up's first token after 0.87 s instead of 1.83, 5,885 tokens read in 42 follow-ups instead of 19,271;
+  108 of 108 replies kept; one snapshot is 32 MB per node. Greedy answers after a kept reply can be worded differently:
+  the reply's numbers come from steps of one to three tokens, not from a prefill chunk. Behind kept replies the scores
+  were 0.317 from a 32-bit reference (KL, 1,049 positions in two stretches of the session), read again 0.326: no
+  measurable difference (95 % range −0.069 to +0.050; one stretch on the worse side, one on the better). Off by default.
 - **Each picture encoded alone and remembered** (`engines/mlx/vision.py` `VisionProcessor`; 2026-12-25; not upstream) —
   one key stood for all pictures of a request, so each new screenshot in a chat encoded every earlier one again, all at
   once. Now each picture is encoded alone, finished before the next, and kept under its own size and pixels: the last 32,

@@ -1,7 +1,8 @@
 import copy
 import gc
 import os
-from collections.abc import Sequence
+import zlib
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast, final
@@ -69,8 +70,8 @@ _MAX_BYTES = int(
 _MIN_PREFIX_HIT_RATIO_TO_UPDATE = 0.5
 
 # A follow-up borrows its entry's buffers (KVPrefixCache.get_kv_cache) only if that cuts at
-# most this many tokens off the entry: what a prompt that goes back to the entry reads again
-# if the follow-up is cancelled before it is saved
+# most this many tokens off the entry's prompt: what a prompt that goes back to the entry
+# reads again if the follow-up is cancelled before it is saved
 _MOST_TOKENS_CUT_BY_A_LOAN = 4096
 
 
@@ -96,10 +97,26 @@ TURN_CHECKPOINT_CHUNKS = 4
 TURN_CHECKPOINT_ROOT_MIN = 512
 
 # Where a snapshot was taken: at a prefill chunk end, at a turn boundary (the last
-# <|im_start|> of a prompt), at the end of a prompt (what prefill leaves in the cache), or
-# at the end of the system prompt (pinned)
-SnapshotKind = Literal["chunk", "turn", "tail", "root"]
-_KIND_PRIORITY: dict[SnapshotKind, int] = {"chunk": 0, "tail": 1, "turn": 2, "root": 3}
+# <|im_start|> of a prompt), at the end of a prompt (what prefill leaves in the cache), at
+# the end of the system prompt (pinned), or at the end of the reply (KEEP_REPLY)
+SnapshotKind = Literal["chunk", "turn", "tail", "root", "reply"]
+_KIND_PRIORITY: dict[SnapshotKind, int] = {
+    "chunk": 0,
+    "reply": 1,
+    "tail": 2,
+    "turn": 3,
+    "root": 4,
+}
+
+# Whether an entry also covers the reply written after its prompt (KVPrefixCache.keep_reply),
+# so that a follow-up that sends it back unchanged reads only what is new. The ranks agree on
+# it after every reply: it is off if it is off on any of them.
+KEEP_REPLY = os.environ.get("EXO_KEEP_REPLY", "0").strip().lower() not in (
+    "0",
+    "false",
+    "off",
+    "",
+)
 
 # Int8 recurrent-state snapshots (state_codec.py): EXO_SNAPSHOT_INT8=1 stores the GDN
 # recurrent state of the prefix cache's snapshots as int8 codes with a bfloat16 scale per 32
@@ -231,13 +248,17 @@ def retain_snapshots(
     keep_turns: int | None = None,
     keep_chunks: int | None = None,
 ) -> list[CacheSnapshot]:
-    """The snapshots an entry keeps. Untagged lists (every snapshot a chunk end: turn
-    checkpoints off, or a model they don't apply to) are kept whole, as before. Otherwise:
-    one snapshot per position (the higher kind), none at position 0 (an empty state), the
-    newest root (pinned), the newest tail, and the newest keep_turns turn boundaries and
-    keep_chunks chunk ends (snapshot_limits() by default)."""
+    """The snapshots an entry keeps. Untagged lists (every snapshot of a prompt a chunk end:
+    turn checkpoints off, or a model they don't apply to) are kept whole, but for older
+    replies' ends. Otherwise: one snapshot per position (the higher kind), none at position 0
+    (an empty state), the newest root (pinned), the newest tail, the newest reply's end, and
+    the newest keep_turns turn boundaries and keep_chunks chunk ends (snapshot_limits() by
+    default)."""
     if all(s.kind == "chunk" for s in snapshots):
         return snapshots
+    if all(s.kind in ("chunk", "reply") for s in snapshots):
+        newest = max((s.token_count for s in snapshots if s.kind == "reply"), default=0)
+        return [s for s in snapshots if s.kind == "chunk" or s.token_count == newest]
     default_turns, default_chunks = snapshot_limits()
     keep_turns = default_turns if keep_turns is None else keep_turns
     keep_chunks = default_chunks if keep_chunks is None else keep_chunks
@@ -252,10 +273,11 @@ def retain_snapshots(
     limits: dict[SnapshotKind, int] = {
         "root": 1,
         "tail": 1,
+        "reply": 1,
         "turn": keep_turns,
         "chunk": keep_chunks,
     }
-    counts: dict[SnapshotKind, int] = {"root": 0, "tail": 0, "turn": 0, "chunk": 0}
+    counts: dict[SnapshotKind, int] = dict.fromkeys(limits, 0)
     retained: list[CacheSnapshot] = []
     for snapshot in newest_first:
         if counts[snapshot.kind] < limits[snapshot.kind]:
@@ -463,10 +485,14 @@ class KVPrefixCache:
     therefore borrows (``get_kv_cache(borrow_from=...)``, ``lend=True`` when it is saved):
     the entry and the request hold the same KV caches, the entry with its own length, which
     the request only writes after. At every moment the entry is a valid one of the tokens in
-    its prompt, whatever becomes of the request, and ``take_back`` ends the loan."""
+    its prompt, whatever becomes of the request, and ``take_back`` ends the loan. Before
+    that, ``keep_reply`` makes the entry one of the prompt and the finished reply."""
 
     def __init__(self, group: mx.distributed.Group | None):
-        self.prompts: list[mx.array] = []  # mx array of tokens (ints)
+        # The tokens (ints) each entry's caches cover, plus a prompt's last two
+        self.prompts: list[mx.array] = []
+        # How many of them are the prompt's: the rest is the reply (keep_reply)
+        self._prompt_lengths: list[int] = []
         self.caches: list[KVCacheType] = []
         self._snapshots: list[list[CacheSnapshot] | None] = []
         self._media_regions: list[list["MediaRegion"]] = []
@@ -482,6 +508,7 @@ class KVPrefixCache:
     def clear(self):
         """Clear all cached prompts and caches."""
         self.prompts.clear()
+        self._prompt_lengths.clear()
         self.caches.clear()
         self._snapshots.clear()
         self._media_regions.clear()
@@ -493,6 +520,7 @@ class KVPrefixCache:
 
     def _remove(self, index: int) -> None:
         self.prompts.pop(index)
+        self._prompt_lengths.pop(index)
         self.caches.pop(index)
         self._snapshots.pop(index)
         self._media_regions.pop(index)
@@ -518,10 +546,8 @@ class KVPrefixCache:
         longer writes: cut them back to the entry's length. An entry whose request failed
         (not ``intact``) is dropped, as its arrays may depend on what failed. Nothing to do
         without a loan, or if the entry was evicted or replaced meanwhile."""
+        index = self._lent_entry()
         loan, self._loan = self._loan, None
-        index = next(
-            (i for i, c in enumerate(self.caches) if loan and c is loan.caches), None
-        )
         if loan is None or index is None:
             return
         if not intact:
@@ -537,6 +563,95 @@ class KVPrefixCache:
         # The buffers may have grown for the reply
         self._entry_bytes[index] = _entry_nbytes(
             self.caches[index], self._snapshots[index]
+        )
+
+    def _lent_entry(self) -> int | None:
+        """The entry on loan, unless it was evicted or replaced meanwhile."""
+        loan = self._loan
+        return next(
+            (i for i, c in enumerate(self.caches) if loan and c is loan.caches), None
+        )
+
+    def keep_reply(
+        self,
+        prompt_tokens: mx.array,
+        reply_tokens: Sequence[int],
+        cache: KVCacheType,
+        mtp_hidden_at: Callable[[int], mx.array | None] | None = None,
+    ) -> None:
+        """The request that borrowed ``prompt_tokens``'s entry has finished its reply, and
+        its token stream is closed: the entry now also covers the reply, as far as it was
+        read into ``cache`` (its last token may not have been). The snapshot at the end of
+        the prompt stays, for a next prompt that doesn't repeat the reply exactly. Nothing
+        changes if the caches hold tokens nobody saw (the reply ended inside a speculative
+        step), or if a rank can't or its reply differs. Every rank calls this after every
+        reply. ``mtp_hidden_at`` as for prefill."""
+        length = self._answered_length(prompt_tokens, reply_tokens, cache)
+        if not self._ranks_agree(length, reply_tokens) or length is None:
+            if KEEP_REPLY:
+                logger.info("KV cache entry ends with the prompt: reply not kept")
+            return
+        index, loan = self._lent_entry(), self._loan
+        assert index is not None and loan is not None
+        if has_non_kv_caches(cache):
+            end = snapshot_ssm_states(cache)
+            end.kind = "reply"
+            hidden = None if mtp_hidden_at is None else mtp_hidden_at(length)
+            if hidden is not None:
+                end.mtp_hidden = detached_copy(hidden)
+            for i, state in enumerate(end.states):
+                if isinstance(state, ArraysCache):
+                    # The same arrays, in a list of its own: a request writes into that
+                    own = ArraysCache(len(state.cache))
+                    own.cache = list(state.cache)
+                    loan.caches[i] = own
+            snapshots = [*(self._snapshots[index] or []), end]
+            self._snapshots[index] = _stored(retain_snapshots(snapshots))
+        self._loan = _Loan(
+            caches=loan.caches,
+            lengths=[c.offset if isinstance(c, KVCache) else None for c in cache],
+        )
+        written = length - len(prompt_tokens)
+        self.prompts[index] = mx.concatenate(
+            [
+                prompt_tokens,
+                mx.array(list(reply_tokens[:written]), dtype=prompt_tokens.dtype),
+            ]
+        )
+        mx.eval(self.prompts[index])
+        logger.info(
+            f"KV cache entry keeps {written}/{len(reply_tokens)} reply tokens: "
+            f"{length} tokens"
+        )
+
+    def _answered_length(
+        self, prompt_tokens: mx.array, reply_tokens: Sequence[int], cache: KVCacheType
+    ) -> int | None:
+        """The tokens in ``cache``, if keep_reply can keep them on this rank."""
+        index, loan = self._lent_entry(), self._loan
+        if not KEEP_REPLY or index is None or loan is None:
+            return None
+        if self.prompts[index] is not prompt_tokens or any(
+            isinstance(mine, KVCache) and mine is not lent
+            for mine, lent in zip(cache, loan.caches, strict=True)
+        ):
+            return None
+        length, read = cache_length(cache), len(prompt_tokens)
+        return length if read <= length <= read + len(reply_tokens) else None
+
+    def _ranks_agree(self, length: int | None, reply_tokens: Sequence[int]) -> bool:
+        if self._group is None:
+            return True
+        reply = np.asarray(reply_tokens, dtype=np.int32).tobytes()
+        mine = [-1 if length is None else length, zlib.crc32(reply) & 0x7FFFFFFF]
+        gathered = mx.distributed.all_gather(
+            mx.array([mine], dtype=mx.int32),
+            group=self._group,
+            stream=mx.default_stream(mx.Device(mx.cpu)),
+        )
+        mx.eval(gathered)
+        return all(
+            theirs == mine for theirs in cast(list[list[int]], gathered.tolist())
         )
 
     def add_kv_cache(
@@ -555,6 +670,7 @@ class KVPrefixCache:
         entry_bytes = _entry_nbytes(cache, ssm_snapshots)
         self._evict_if_needed(entry_bytes)
         self.prompts.append(prompt_tokens)
+        self._prompt_lengths.append(len(prompt_tokens))
         self.caches.append(self._stored_caches(cache, lend))
         self._snapshots.append(ssm_snapshots)
         self._media_regions.append(media_regions or [])
@@ -602,6 +718,7 @@ class KVPrefixCache:
         merged = _stored(retain_snapshots(merged))
 
         self.prompts[index] = prompt_tokens
+        self._prompt_lengths[index] = len(prompt_tokens)
         self.caches[index] = self._stored_caches(cache, lend)
         self._snapshots[index] = merged or None
         self._media_regions[index] = media_regions or []
@@ -639,9 +756,8 @@ class KVPrefixCache:
     def note_reply(self, prompt_tokens: mx.array, reply_tokens: Sequence[int]) -> None:
         """Keep the tokens decoded after ``prompt_tokens`` (the very array an entry was
         stored with; nothing if it has gone) for the reply probe: a next prompt that
-        continues the entry logs how many of them it repeats, which is what a snapshot at
-        the end of the reply would have saved re-reading. Measurement only; nothing with
-        EXO_REPLY_PROBE=0."""
+        continues the entry logs how many of them it repeats, which is what keep_reply saves
+        re-reading. Measurement only; nothing with EXO_REPLY_PROBE=0."""
         if not REPLY_PROBE:
             return
         index = next(
@@ -658,7 +774,7 @@ class KVPrefixCache:
         matched ``match_length`` tokens of its prompt, repeats after that prompt: none when
         it diverged inside the prompt (e.g. at a stripped <think>). None without a reply."""
         reply = self._replies[entry_index]
-        cached_length = len(self.prompts[entry_index])
+        cached_length = self._prompt_lengths[entry_index]
         if not reply:
             return None
         if match_length < cached_length or len(prompt_tokens) <= cached_length:
@@ -742,7 +858,9 @@ class KVPrefixCache:
         has_ssm = has_non_kv_caches(self.caches[best_index])
         cached_length = cache_length(self.caches[best_index])
         if has_ssm:
-            target = best_length
+            # Decoding starts with the prompt's last two tokens. An entry that covers a reply
+            # has a snapshot where the same prompt without a reply would end.
+            target = min(best_length, max(max_length - 2, 0))
         else:
             desired = (max_length - 1) if is_exact else best_length
             target = min(cached_length, desired)
@@ -758,7 +876,7 @@ class KVPrefixCache:
             and _can_lend(self.caches[best_index])
             and continues_entry(restore_pos, max_length, borrow_from)
             and not self.is_root_restore(best_index, restore_pos)
-            and len(self.prompts[best_index]) - restore_pos
+            and self._prompt_lengths[best_index] - restore_pos
             <= _MOST_TOKENS_CUT_BY_A_LOAN
         )
         prompt_cache = (
@@ -784,7 +902,8 @@ class KVPrefixCache:
         # refreshing here kept a stale entry most-recently-used, so concurrent
         # sessions evicted each other instead of it. Prefill leaves out the last
         # two prompt tokens, so a continuation hits two tokens short of the end.
-        if best_length >= len(self.prompts[best_index]) - 2:
+        cached_prompt_length = self._prompt_lengths[best_index]
+        if best_length >= cached_prompt_length - 2:
             self._access_counter += 1
             self._last_used[best_index] = self._access_counter
             repeated = self.reply_probe(best_index, prompt_tokens, best_length)
@@ -792,8 +911,8 @@ class KVPrefixCache:
                 logger.info(
                     f"Reply probe: the prompt repeats {repeated}/"
                     f"{len(self._replies[best_index] or [])} tokens of the cached reply "
-                    f"(matched {best_length}/{len(self.prompts[best_index])} cached "
-                    "prompt tokens)"
+                    f"(matched {min(best_length, cached_prompt_length)}/"
+                    f"{cached_prompt_length} cached prompt tokens)"
                 )
         remaining = prompt_tokens[restore_pos:]
         if borrows:
@@ -805,6 +924,7 @@ class KVPrefixCache:
         """Make entry ``index`` one of its first ``length`` tokens, which ``cache`` holds,
         and lend it to the request that goes on in ``cache``."""
         self.prompts[index] = self.prompts[index][:length]
+        self._prompt_lengths[index] = length
         self.caches[index] = self._stored_caches(cache, lend=True)
         self._snapshots[index] = [
             s for s in self._snapshots[index] or [] if s.token_count <= length

@@ -37,6 +37,7 @@ from exo.shared.types.worker.runner_response import (
     GenerationResponse,
 )
 from exo.worker.engines.mlx.cache import (
+    KEEP_REPLY,
     REPLY_PROBE,
     TURN_CHECKPOINT_ROOT_MIN,
     TURN_CHECKPOINTS,
@@ -1169,7 +1170,7 @@ def _generate(
 
     for completion_tokens, out in enumerate(token_stream, start=1):
         generated_text_parts.append(out.text)
-        if REPLY_PROBE:
+        if REPLY_PROBE or KEEP_REPLY:
             reply_tokens.append(int(out.token))
         accumulated_text += out.text
 
@@ -1259,9 +1260,20 @@ def _generate(
         )
 
         if is_done:
-            if REPLY_PROBE and kv_prefix_cache is not None:
-                kv_prefix_cache.note_reply(all_prompt_tokens, reply_tokens)
-            mx_barrier(group)
+            if kv_prefix_cache is None:
+                mx_barrier(group)
+                break
+            kv_prefix_cache.note_reply(all_prompt_tokens, reply_tokens)
+            if shares_cache:
+                # It may still have a step to undo
+                token_stream.close()
+            # A barrier too: the ranks agree on what they keep
+            kv_prefix_cache.keep_reply(
+                all_prompt_tokens,
+                reply_tokens,
+                caches,
+                _mtp_hidden_source(model, None, caches, -1, None),
+            )
             break
 
         # Limit accumulated_text to what's needed for stop sequence detection
