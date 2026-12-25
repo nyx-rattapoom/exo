@@ -30,10 +30,12 @@ from types import SimpleNamespace
 from typing import Literal, cast
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 from mlx_lm.generate import generate_step
 from mlx_lm.models.cache import ArraysCache
+from mlx_lm.sample_utils import make_sampler
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
@@ -53,6 +55,7 @@ from exo.worker.engines.mlx.auto_parallel import pipeline_auto_parallel
 from exo.worker.engines.mlx.generator import generate, mtp_overlap, mtp_speculative
 from exo.worker.engines.mlx.generator.draws import draws_by_place, in_order
 from exo.worker.engines.mlx.generator.forced_tool_call import StartsWith
+from exo.worker.engines.mlx.models.qwen4 import row_exact
 from exo.worker.engines.mlx.models.qwen4.qwen4_exp import (
     Model,
     QSAKVCache,
@@ -67,6 +70,7 @@ from exo.worker.engines.mlx.models.qwen4.tests.test_qwen4_exp_mtp import (
     _random_head,
     _Tokenizer,
 )
+from exo.worker.engines.mlx.models.qwen4.tests.test_qwen4_row_exact import four_kinds
 from exo.worker.engines.mlx.types import KVCacheType
 from exo.worker.engines.mlx.types import Model as ExoModel
 from exo.worker.engines.mlx.vision import (
@@ -117,6 +121,8 @@ REPLY = 16  # tokens of an answer
 OTHER_TALK = [*PROMPT[TURN_AT::-1], TURN, *PROMPT[:40]]  # a chat that shares nothing
 PICTURE, PICTURE_TOKENS = 251, 30  # each picture is a run of this many of this token
 PICTURE_AT = 20  # where a turn's first picture stands in its text
+OTHER_WORDS = "the first turn's words are not those without guess-ahead"
+BEFORE_THE_REPLY = -2  # or there: decoding starts with the two tokens after the picture
 
 
 @dataclass(frozen=True)
@@ -136,12 +142,25 @@ class Talk:
     interrupted: bool = False  # another chat has a turn between the two
     # The pictures each turn's own message brings; equal numbers are the same picture
     pictures: tuple[tuple[int, ...], tuple[int, ...]] = ((), ())
+    picture_at: int = PICTURE_AT
+    seed: int | None = None  # drawn at temperature 1 with it, not greedy
+
+
+@dataclass(frozen=True)
+class RowExact:
+    """What EXO_ROW_EXACT is on both ranks, with a tiny model that passes for a trellis
+    coded one. The CPU has no kernel of its own for a single row, so what such a kernel
+    does to the four kinds of layer that differ is planted, and large enough to change
+    words."""
+
+    on: bool
 
 
 @dataclass(frozen=True)
 class Prompt:
     tokens: tuple[int, ...]
     pictures: tuple[int, ...] = ()  # in the order of their runs of PICTURE
+    seed: int | None = None  # as Talk's
 
 
 @dataclass
@@ -200,10 +219,8 @@ def _picture_embeddings(
     return create_vision_embeddings(model, tokens, mx.concatenate(features), PICTURE)
 
 
-def _plain(
-    model: Model, prompt: list[int] = PROMPT, pictures: Sequence[int] = ()
-) -> list[int]:
-    """The greedy answer, one token at a time."""
+def _read(model: Model, prompt: list[int], pictures: Sequence[int]) -> list[object]:
+    """The caches after all of the prompt but its last two tokens."""
     cache = model.make_cache()
     exo_model = cast(ExoModel, cast(object, model))
     with (
@@ -215,27 +232,47 @@ def _plain(
         if pictures
         else contextlib.nullcontext()
     ):
-        model(mx.array([prompt[:-2]]), cache)
-    logits = model(mx.array([prompt[-2:]]), cache)
-    out = [int(_greedy(logits[:, -1]).item())]
-    while len(out) < COUNT + 16:
-        out.append(int(_greedy(model(mx.array([[out[-1]]]), cache)[:, -1]).item()))
-    return out
+        mx.eval(model(mx.array([prompt[:-2]]), cache))
+    return cast(list[object], cache)
+
+
+def _plain(
+    model: Model, prompt: list[int] = PROMPT, pictures: Sequence[int] = ()
+) -> list[int]:
+    """The greedy answer, one token at a time."""
+    return _one_by_one(model, prompt, pictures, _greedy)
 
 
 def _drawn(model: Model, seed: int) -> list[int]:
     """What plain decoding draws, with random numbers by seed and place."""
-    cache = model.make_cache()
-    mx.eval(model(mx.array([PROMPT[:-2]]), cache))
+    return _one_by_one(model, PROMPT, (), in_order(_sampled, draws_by_place(seed)))
+
+
+def _one_by_one(
+    model: Model,
+    prompt: list[int],
+    pictures: Sequence[int],
+    sampler: Callable[[mx.array], mx.array],
+) -> list[int]:
+    """The answer of mlx-lm's loop, which exo runs without guess-ahead."""
     steps = generate_step(
-        mx.array(PROMPT[-2:]),
+        mx.array(prompt[-2:]),
         model,
         max_tokens=COUNT + 16,
-        sampler=in_order(_sampled, draws_by_place(seed)),
-        prompt_cache=cache,
+        sampler=sampler,
+        prompt_cache=_read(model, prompt, pictures),
         prefill_step_size=1,
     )
     return [int(token) for token, _ in steps]
+
+
+def _answer(model: Model, prompt: Prompt) -> list[int]:
+    """What exo answers without guess-ahead."""
+    sampler = _greedy
+    if prompt.seed is not None:
+        as_requested = make_sampler(temp=1.0, top_p=1.0, min_p=0.05, top_k=0)
+        sampler = in_order(as_requested, draws_by_place(prompt.seed))
+    return _one_by_one(model, list(prompt.tokens), prompt.pictures, sampler)
 
 
 def _contents(cache: object) -> list[np.ndarray]:
@@ -431,28 +468,31 @@ def _never(_cache: object) -> bool:
     return False
 
 
-def _with_pictures(tokens: list[int], count: int) -> list[int]:
-    """``tokens`` with ``count`` pictures from PICTURE_AT on, a few words between them."""
-    out = tokens[:PICTURE_AT]
+def _with_pictures(tokens: list[int], count: int, start: int) -> list[int]:
+    """``tokens`` with ``count`` pictures from ``start`` on, a few words between them."""
+    start %= len(tokens)
+    out = tokens[:start]
     for n in range(count):
-        at = PICTURE_AT + 5 * n
+        at = start + 5 * n
         out += [PICTURE] * PICTURE_TOKENS + tokens[at : at + 5]
-    return out + tokens[PICTURE_AT + 5 * count :]
+    return out + tokens[start + 5 * count :]
 
 
 def _first_prompt(talk: Talk) -> Prompt:
     pictures = talk.pictures[0]
-    return Prompt(tuple(_with_pictures(TALK, len(pictures))), pictures)
+    tokens = _with_pictures(TALK, len(pictures), talk.picture_at)
+    return Prompt(tuple(tokens), pictures, talk.seed)
 
 
 def _second_prompt(talk: Talk, plain: list[int]) -> Prompt:
     """What the client sends next: the conversation so far, or its last message edited."""
     if talk.edited:
-        return Prompt((*TALK[: TURN_AT + 1], *PROMPT[:80]))
+        return Prompt((*TALK[: TURN_AT + 1], *PROMPT[:80]), seed=talk.seed)
     first, (_, pictures) = _first_prompt(talk), talk.pictures
     reply = plain[: talk.cancelled_after or REPLY]
-    message = _with_pictures(PROMPT[20:100], len(pictures))
-    return Prompt((*first.tokens, *reply, TURN, *message), (*first.pictures, *pictures))
+    message = _with_pictures(PROMPT[20:100], len(pictures), talk.picture_at)
+    tokens = (*first.tokens, *reply, TURN, *message)
+    return Prompt(tokens, (*first.pictures, *pictures), talk.seed)
 
 
 def _vision(prompt: Prompt) -> VisionProcessor:
@@ -555,7 +595,8 @@ def _one_talk(
                     model=ModelId("tiny"),
                     input=[InputMessage(role="user", content=InputMessageContent(""))],
                     max_output_tokens=REPLY,
-                    temperature=0.0,
+                    temperature=0.0 if prompt.seed is None else 1.0,
+                    seed=prompt.seed,
                     images=[Base64Image(str(p)) for p in prompt.pictures],
                     chat_template_messages=[{"role": "user", "content": ""}],
                 ),
@@ -584,7 +625,8 @@ def _one_talk(
     cancelled = talk.cancelled_after is not None
     assert first.finish == ("cancelled" if cancelled else "length")
     plain = plains[opening]
-    assert first.tokens == plain[: (talk.cancelled_after or REPLY + 1) - 1]
+    if first.tokens != plain[: (talk.cancelled_after or REPLY + 1) - 1]:
+        raise AssertionError(OTHER_WORDS)
     second = _second_prompt(talk, plain)
     if talk.interrupted:
         assert turn(Prompt(tuple(OTHER_TALK)), talk.first, None).finish == "length"
@@ -599,8 +641,28 @@ def _one_talk(
     return report
 
 
+def _pass_for_coded(model: Model, group: mx.distributed.Group, on: bool) -> None:
+    """RowExact, before the model's first forward."""
+    kinds = four_kinds(model)
+    real = cast(Callable[[nn.Linear, mx.array], mx.array], nn.Linear.__call__)
+
+    def as_on_metal(self: nn.Linear, x: mx.array) -> mx.array:
+        y = real(self, x)
+        return y * 1.5 if id(self) in kinds and x.size == x.shape[-1] else y
+
+    nn.Linear.__call__ = as_on_metal
+    row_exact.TrellisLinear = nn.Linear
+    os.environ[row_exact.ROW_EXACT_ENV] = "1" if on else "0"
+    assert row_exact.use_exact_rows(model, group) is on
+
+
 def _rank(
-    rank: int, hosts: str, directory: str, runs: Sequence[Run | Talk], answers: object
+    rank: int,
+    hosts: str,
+    directory: str,
+    runs: Sequence[Run | Talk],
+    answers: object,
+    rows: RowExact | None,
 ) -> None:
     os.environ["MLX_HOSTFILE"], os.environ["MLX_RANK"] = hosts, str(rank)
     # With a GPU, prefill still reads its memory size from the default device's
@@ -611,12 +673,14 @@ def _rank(
     group = mx.distributed.init(backend="ring", strict=True)
     place = Path(directory) / str(rank)
     model = _model(place)
+    if rows is not None:
+        _pass_for_coded(model, group, rows.on)
     plain = _plain(model)
     plains: dict[Prompt, list[int]] = {}
 
     def answer(prompt: Prompt) -> list[int]:
         if prompt not in plains:
-            plains[prompt] = _plain(model, list(prompt.tokens), prompt.pictures)
+            plains[prompt] = _answer(model, prompt)
         return plains[prompt]
 
     if any(isinstance(run, Talk) for run in runs):
@@ -675,7 +739,10 @@ def _free_ports() -> list[int]:
 
 
 def _on_two_ranks(
-    runs: Sequence[Run | Talk], limit: float = 120, survivor: int | None = None
+    runs: Sequence[Run | Talk],
+    limit: float = 120,
+    survivor: int | None = None,
+    rows: RowExact | None = None,
 ) -> list[tuple[Report, Report]]:
     """Both ranks' reports of every run; with ``survivor``, only that rank's, twice."""
     context = multiprocessing.get_context("spawn")
@@ -685,7 +752,7 @@ def _on_two_ranks(
         hosts.write_text(json.dumps([[f"127.0.0.1:{p}"] for p in _free_ports()]))
         ranks = [
             context.Process(
-                target=_rank, args=(rank, str(hosts), directory, runs, answers)
+                target=_rank, args=(rank, str(hosts), directory, runs, answers, rows)
             )
             for rank in range(2)
         ]
@@ -1042,6 +1109,37 @@ def test_answers_about_pictures(chunk: int) -> None:
         assert len(first.tokens) == REPLY and first.finish == "length"
         assert first.reused == len(_first_prompt(talk).tokens) - 2, talk
         assert any(len(inputs) > 1 for inputs, _ in last.steps[1:]), talk
+
+
+def test_answers_about_pictures_keep_their_words() -> None:
+    """With EXO_ROW_EXACT both loops give an answer about a picture the words it has
+    without guess-ahead, greedy and drawn with a seed, also where the first step comes
+    right after the picture and in the next turn."""
+    loops: tuple[Loop, ...] = ("overlapped", "speculative")
+    talks = [
+        Talk(loop, loop, "mixed", pictures=((1,), (2,)), picture_at=at, seed=seed)
+        for at in (PICTURE_AT, BEFORE_THE_REPLY)
+        for seed in (None, 3)
+        for loop in loops
+    ]
+    # _one_talk has checked the first turn's answer
+    reports = _on_two_ranks(talks, rows=RowExact(True))
+    dropped = 0
+    for talk, (first, last) in zip(talks, reports, strict=True):
+        assert first.tokens == last.tokens == last.expected, talk
+        assert len(first.tokens) == REPLY and first.finish == "length"
+        assert any(len(inputs) > 1 for inputs, _ in last.steps[1:]), talk
+        dropped += sum(len(rows) - 1 - stood for rows, stood in last.steps[1:])
+    assert dropped > 10
+    answers = {tuple(last.expected) for _, last in reports}
+    assert len(answers) == 4, "the seed and the picture's place change the answer"
+
+
+def test_without_exact_rows_an_answer_about_a_picture_can_change() -> None:
+    """What the test above would miss if a single row came out as in a longer step."""
+    talk = Talk("speculative", "speculative", "mixed", pictures=((1,), ()))
+    with pytest.raises(pytest.fail.Exception, match=OTHER_WORDS):
+        _on_two_ranks([talk], rows=RowExact(False))
 
 
 @pytest.mark.parametrize("dying", [0, 1])
