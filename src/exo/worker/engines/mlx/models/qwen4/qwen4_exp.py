@@ -175,6 +175,7 @@ _QSA_EXACT = os.environ.get("EXO_QSA_EXACT", "1").strip() != "0"
 _QSA_EXACT_FROM = 4096
 # Query heads per thread group of the in-place kernel. Only speed depends on it: on an M4 a
 # chunk of 2,048 rows at 65k keys takes 0.68, 0.40, 0.28 or 0.40 s with 1, 2, 4 or 8
+# heads a group
 _SHARED_HEADS = 4
 
 
