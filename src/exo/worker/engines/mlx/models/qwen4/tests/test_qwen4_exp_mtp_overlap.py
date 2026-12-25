@@ -11,8 +11,8 @@ the same bits. With every guess wrong the steps themselves are the other loop's,
 
 Conversations go through mlx_generate and its prefix cache: whatever the first turn did, the
 second one must be, bit for bit, what it is after a first turn on the loop without overlap,
-and what it is when the prefix cache keeps copies instead of lending its buffers.
-So do conversations about pictures: made-up features take the place of the picture tokens.
+and what it is when the prefix cache keeps copies instead of lending its buffers. So do
+conversations about pictures: made-up features take the place of the picture tokens.
 """
 
 import contextlib
@@ -121,8 +121,8 @@ REPLY = 16  # tokens of an answer
 OTHER_TALK = [*PROMPT[TURN_AT::-1], TURN, *PROMPT[:40]]  # a chat that shares nothing
 PICTURE, PICTURE_TOKENS = 251, 30  # each picture is a run of this many of this token
 PICTURE_AT = 20  # where a turn's first picture stands in its text
-OTHER_WORDS = "the first turn's words are not those without guess-ahead"
 BEFORE_THE_REPLY = -2  # or there: decoding starts with the two tokens after the picture
+OTHER_WORDS = "the first turn's words are not those without guess-ahead"
 
 
 @dataclass(frozen=True)
@@ -1068,6 +1068,7 @@ def test_a_lent_entry_is_what_a_copy_would_be(loop: Loop) -> None:
         replace(mixed, unread=2),
         replace(mixed, cancelled_after=2, unread=2, interrupted=True),
         Talk(loop, loop, "the head's"),
+        replace(mixed, pictures=((1,), (2,))),
     )
     talks = [replace(case, lent=lent) for case in cases for lent in (True, False)]
     reports = _on_two_ranks(talks)
@@ -1075,7 +1076,8 @@ def test_a_lent_entry_is_what_a_copy_would_be(loop: Loop) -> None:
         assert len(lent[0].tokens) == REPLY, talk
         for a, b in zip(lent, copied, strict=True):
             assert (a.tokens, a.steps, a.offsets) == (b.tokens, b.steps, b.offsets)
-            assert a.reused == b.reused == (TURN_AT if talk.edited else len(TALK) - 2)
+            opening = len(_first_prompt(talk).tokens)
+            assert a.reused == b.reused == (TURN_AT if talk.edited else opening - 2)
             assert all(map(np.array_equal, a.logits, b.logits)), talk
             assert len(a.entries) == len(b.entries) == (2 if talk.interrupted else 1)
             pairs = [(a.caches, b.caches)]
@@ -1117,7 +1119,15 @@ def test_answers_about_pictures_keep_their_words() -> None:
     right after the picture and in the next turn."""
     loops: tuple[Loop, ...] = ("overlapped", "speculative")
     talks = [
-        Talk(loop, loop, "mixed", pictures=((1,), (2,)), picture_at=at, seed=seed)
+        Talk(
+            loop,
+            loop,
+            "mixed",
+            lent=True,
+            pictures=((1,), (2,)),
+            picture_at=at,
+            seed=seed,
+        )
         for at in (PICTURE_AT, BEFORE_THE_REPLY)
         for seed in (None, 3)
         for loop in loops
