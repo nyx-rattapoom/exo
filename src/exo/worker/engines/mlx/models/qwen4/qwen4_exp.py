@@ -1653,6 +1653,19 @@ class QSAIndexer(nn.Module):
             raw_keys = cache.update_index(raw_keys)
         return queries, raw_keys, offset
 
+    def _block_scores(
+        self, queries: mx.array, pooled: mx.array, offset: int
+    ) -> mx.array:
+        """Each query's score for every block (B, L, n_blocks), for queries (B, L, heads,
+        D) at positions offset, offset + 1, ..."""
+        queries = self.q_layernorm(queries).transpose(0, 2, 1, 3)
+        queries = self._rope(queries, offset=offset)
+        # pooled_keys gives float32 pooled keys, for which the cast is a no-op
+        scores = queries.astype(mx.float32) @ pooled[:, None].astype(
+            mx.float32
+        ).swapaxes(-1, -2)
+        return mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.head_dim)
+
     def _top_blocks(
         self, queries: mx.array, pooled: mx.array, offset: int
     ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
@@ -1660,13 +1673,7 @@ class QSAIndexer(nn.Module):
         its position) for queries at positions offset, offset + 1, ..."""
         length = queries.shape[1]
         n_blocks = pooled.shape[1]
-        queries = self.q_layernorm(queries).transpose(0, 2, 1, 3)
-        queries = self._rope(queries, offset=offset)
-        # pooled_keys gives float32 pooled keys, for which the cast is a no-op
-        scores = queries.astype(mx.float32) @ pooled[:, None].astype(
-            mx.float32
-        ).swapaxes(-1, -2)
-        scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.head_dim)
+        scores = self._block_scores(queries, pooled, offset)
 
         # A query can pick the complete blocks that end at or before it
         positions = offset + mx.arange(length)

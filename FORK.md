@@ -58,7 +58,7 @@ in parentheses where it differs.
   `EFAULT`/deadlocks in multi-node pipelines; the lock change is the four pins plus `mlx-metal`). 0.33.0 needs two more
   things: a uv `override-dependencies` entry, because mflux 0.17.5 declares `mlx<0.33.0`, and a `darwinSdkVersion` of 15.0 for
   the Python set in `parts.nix`, because 0.33.0 has no macOS 14 wheels and the nixpkgs default (14.4) then finds none; so a Mac
-  needs macOS 15. The wheel keeps the C++ build out of the closure and is what every number
+  needs macOS 15. **Image generation with mflux is untested on 0.33.0 and may break.** The wheel keeps the C++ build out of the closure and is what every number
   here was measured on. Measured 2026-08-30 (wheel vs the then rltakashige source build): decode tie,
   32k prefill +1.8 %, 128k fits. `0a3bac20`/`1611a885` (`645a9f04`/`504c672e`) still say "EXPERIMENT
   BRANCH ONLY — never merge"; the messages are stale, the code is production.
@@ -338,12 +338,13 @@ in parentheses where it differs.
   `test_qwen4_exp_exact_prefill.py`; its comparison of the bits needs an M4: **run it there after every MLX update**.
 - **Qwen4 reads the selected keys in place past 36,864 keys and in decode** (`models/qwen4/qsa_in_place.py`,
   `models/qwen4/qwen4_exp.py` `Attention._prefill`, `Attention.__call__`, `QSAIndexer.select_slots`; 2026-12-25; the kernel's
-  operations are those of MLX 0.32.5's `sdpa_vector`; not upstream) — prefill from `EXO_QSA_SPARSE_PREFILL_FROM` keys on, and
+  operations are those of `sdpa_vector` in MLX 0.32.5 and 0.33.0, whose source is the same for bf16; not upstream) — prefill from `EXO_QSA_SPARSE_PREFILL_FROM` keys on, and
   decode used to copy each row's selected keys and values (up to 2,051) out of the cache before
   attending to them. The Metal kernel looks each key up through the row's list instead and sums in the same order, so the
-  output has the same bits. The match is proven for MLX 0.32.5 on an M4 (`applegpu_g16g`) only: with any other version or GPU
+  output has the same bits. The match is proven for MLX 0.33.0 on an M4 (`applegpu_g16g`) only: with any other version or GPU
   `serves_in_place` says no and exo gathers as before, so after an MLX update run `test_qwen4_exp_in_place.py` on an M4 and
-  then raise `PROVEN_MLX`. `EXO_QSA_EXACT=0` turns this off too. Measured 2026-12-25 with MLX 0.32.5: on one M4 with the
+  then raise `PROVEN_MLX`. `EXO_QSA_EXACT=0` turns this off too. On 0.33.0 the real-weights comparison below again gave 0
+  differing numbers, and one 128K text was read at 572 tok/s. Measured 2026-12-25 with MLX 0.32.5: on one M4 with the
   real weights and text, 0 of 152 million output numbers differ over 6 attention layers up to 65,576 keys. On the two-node
   cluster, gathering against in place on one load (three runs of 512 tokens each, the same words every time), decode at 4k
   went 46.0 → 49.8 tok/s (code) and 42.4 → 45.8 (prose), at 32k 40.6 → 43.9 and 31.7 → 34.5, so 8-9 % faster. A 128k
@@ -431,8 +432,11 @@ in parentheses where it differs.
   follow-ups from the prefix cache, give the same text without MTP, with it and with `EXO_MTP_OVERLAP=1`; before, MTP
   changed both 512-token replies compared, and could change its own from run to run. Writing (tok/s, before → after,
   mean of two runs, overlap on): 4K code 45.9 → 45.7, 4K prose 34.7 → 34.3, 32K code 40.9 → 41.2, all within the spread
-  between runs; without MTP 4K 25.8 → 24.9 and 32K 25.3 → 24.5 (-3.4%), as every step there has a single row. Rests on
-  MLX 0.32.5's choice of kernels: run `test_qwen4_row_exact.py` and `test_trellis_kernels.py` on an M4 after every MLX
+  between runs; without MTP 4K 25.8 → 24.9 and 32K 25.3 → 24.5 (-3.4%), as every step there has a single row. These
+  numbers are from MLX 0.32.5. On 0.33.0, 43 of 43 requests gave the same text all three ways (2026-12-25). The QSA
+  block search (`QSAIndexer._block_scores`) needs no change: on an M4 its product gives a row the same bits in up to 12 rows,
+  which is a step of three tokens with 4 heads each; from 13 rows on they differ, so a step of four tokens would need one.
+  Rests on MLX's choice of kernels: run `test_qwen4_row_exact.py` and `test_trellis_kernels.py` on an M4 after every MLX
   update.
 
 ### Expected test failures

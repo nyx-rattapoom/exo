@@ -17,12 +17,15 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
+from exo.worker.engines.mlx.generator import mtp_speculative
 from exo.worker.engines.mlx.generator.generate import patch_embed_tokens
-from exo.worker.engines.mlx.models.qwen4 import row_exact
+from exo.worker.engines.mlx.models.qwen4 import qwen4_exp, row_exact
 from exo.worker.engines.mlx.models.qwen4.qwen4_exp import (
     GatedDeltaNet,
     GatedResidual,
     Model,
+    QSAIndexer,
+    TextArgs,
 )
 from exo.worker.engines.mlx.models.qwen4.qwen4_exp_mtp import MTPTracker
 from exo.worker.engines.mlx.models.qwen4.row_exact import (
@@ -33,6 +36,9 @@ from exo.worker.engines.mlx.models.qwen4.row_exact import (
 )
 from exo.worker.engines.mlx.models.qwen4.tests.test_qwen4_exp import (
     _attached_tiny_model,
+)
+from exo.worker.engines.mlx.models.qwen4.tests.test_qwen4_exp_exact_prefill import (
+    SERVED,
 )
 from exo.worker.engines.mlx.models.qwen4.tests.test_qwen4_exp_mtp import _random_head
 from exo.worker.engines.mlx.types import Model as ExoModel
@@ -274,3 +280,37 @@ def test_metal_gives_a_row_the_same_bits_in_every_step(kind: str) -> None:
         for i in range(3):
             alone = row_as_in_longer_steps(call, x[:, i : i + 1])
             assert mx.array_equal(alone, three[:, i : i + 1]).item(), i
+
+
+# The block search multiplies the queries of all heads and tokens of a step in one product. On
+# an M4 (MLX 0.33.0) a row has the same bits in products of up to this many rows
+_SAME_BITS_UP_TO = 12
+_LARGEST_STEP = max(qwen4_exp.SPEC_MAX_ROWS, mtp_speculative.SPEC_MAX_ROWS)
+
+
+def test_the_largest_step_stays_where_the_block_search_keeps_its_bits() -> None:
+    """A step of more tokens needs another way to score blocks. Runs without an M4."""
+    assert (
+        TextArgs.from_dict(SERVED).indexer_n_heads * _LARGEST_STEP <= _SAME_BITS_UP_TO
+    )
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="compares Metal kernels")
+@pytest.mark.parametrize("keys", [2100, 20_000, 34_000, 126_000])
+def test_metal_scores_a_rows_blocks_with_the_same_bits_in_every_step(keys: int) -> None:
+    mx.random.seed(keys)
+    args = TextArgs.from_dict(SERVED)
+    indexer = QSAIndexer(args, int(args.head_dim * args.partial_rotary_factor))
+    indexer.set_dtype(mx.bfloat16)
+    heads, dims = indexer.n_heads, indexer.head_dim
+    pooled = mx.random.normal((1, keys // indexer.ratio, dims))
+    for _ in range(20):
+        projected = mx.random.normal((1, _LARGEST_STEP, heads * dims))
+        queries = projected.astype(mx.bfloat16).reshape(1, _LARGEST_STEP, heads, dims)
+        whole = indexer._block_scores(queries, pooled, keys)
+        for first in range(_LARGEST_STEP):
+            for last in range(first + 1, _LARGEST_STEP + 1):
+                part = indexer._block_scores(
+                    queries[:, first:last], pooled, keys + first
+                )
+                assert mx.array_equal(part, whole[:, first:last]).item(), (first, last)

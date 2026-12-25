@@ -207,17 +207,17 @@ def test_other_shapes_gpus_and_versions_gather(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(mx, "device_info", info)
     monkeypatch.setattr(mx.metal, "is_available", available)
     for mlx, architecture, serves in (
-        ("0.32.5", "applegpu_g16g", True),
-        ("0.33.0", "applegpu_g16g", False),
-        ("0.32.5.dev20261224", "applegpu_g16g", False),
-        ("0.32.5", "applegpu_g16s", False),
-        ("0.32.5", "applegpu_g17g", False),
+        ("0.33.0", "applegpu_g16g", True),
+        ("0.32.5", "applegpu_g16g", False),
+        ("0.33.0.dev20261224", "applegpu_g16g", False),
+        ("0.33.0", "applegpu_g16s", False),
+        ("0.33.0", "applegpu_g17g", False),
     ):
         qsa_in_place._device_serves.cache_clear()
         assert qsa_in_place._device_serves() is serves, (mlx, architecture)
         served = qsa_in_place.serves_in_place(16, 2, 256, mx.bfloat16)
         assert served is (serves and gpu)
-    mlx, architecture = "0.32.5", "applegpu_g16g"
+    mlx, architecture = "0.33.0", "applegpu_g16g"
     qsa_in_place._device_serves.cache_clear()
     for heads, key_heads, head_dim in ((24, 2, 256), (16, 4, 256), (16, 2, 128)):
         assert not qsa_in_place.serves_in_place(heads, key_heads, head_dim, mx.bfloat16)

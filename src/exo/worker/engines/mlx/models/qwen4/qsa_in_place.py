@@ -13,8 +13,8 @@ is that kernel, except that it looks each key up in the row's list instead of a 
 - Up to 8 query heads share a key head. A thread group serves ``shared`` of them and reads
   each key once for all; each head still has its own sums, in MLX's order.
 
-The statements are those of MLX 0.32.5's ``sdpa_vector`` (Copyright Apple Inc., MIT), kept as
-they are: MLX's build and ``metal_kernel`` both compile in Metal's "safe" math mode, which
+The statements are those of ``sdpa_vector`` in MLX 0.32.5 and 0.33.0, whose source is the same
+for bfloat16 (Copyright Apple Inc., MIT), kept as they are: MLX's build and ``metal_kernel`` both compile in Metal's "safe" math mode, which
 fuses a product and a sum only within a statement. The match is proven for that MLX version on
 an M4 only, so ``serves_in_place`` says no to any other. After an MLX update, run
 ``test_qwen4_exp_in_place.py`` on an M4 before changing ``PROVEN_MLX``.
@@ -27,7 +27,7 @@ import mlx.core as mx
 
 from exo.worker.engines.mlx.models.qwen4.qsa_exact import HEAD_DIM, HEADS, KEY_HEADS
 
-PROVEN_MLX = "0.32.5"
+PROVEN_MLX = "0.33.0"
 PROVEN_GPU = "applegpu_g16g"
 SHARING = HEADS // KEY_HEADS
 
