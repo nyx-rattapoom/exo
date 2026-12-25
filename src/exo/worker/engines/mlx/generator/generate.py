@@ -4,6 +4,7 @@ import math
 import time
 import uuid
 from collections.abc import Sequence
+from types import TracebackType
 from typing import Callable, Generator, cast, get_args
 
 import mlx.core as mx
@@ -45,6 +46,7 @@ from exo.worker.engines.mlx.cache import (
     TurnCheckpoint,
     cache_length,
     chunk_sizes,
+    continues_entry,
     copy_snapshot_entry,
     encode_prompt,
     has_non_kv_caches,
@@ -119,8 +121,8 @@ PREFILL_STEP_SIZE = 4096
 # What this runner's prefill chunks cost, measured while it prefills with chunk sizing on
 # (prefill_chunks, EXO_PREFILL_ADAPTIVE_CHUNKS)
 _chunk_costs = ChunkCostTracker()
-
-_MIN_PREFIX_HIT_RATIO_TO_UPDATE = 0.5
+# A prompt with fewer restored tokens gets a prefix cache entry of its own
+MIN_PREFIX_HIT_TO_UPDATE = 1000
 
 
 @contextlib.contextmanager
@@ -786,17 +788,13 @@ def save_to_prefix_cache(
     min_prefix_hit_length: int,
     media_regions: list[MediaRegion] | None = None,
     prefill_tps: float = 0.0,
+    lend: bool = False,
 ) -> None:
     """Keep a prefilled prompt's cache: over the entry it was restored from when it
-    continues that one enough, otherwise as a new entry."""
-    hit_ratio = (
-        prefix_hit_length / len(all_prompt_tokens)
-        if len(all_prompt_tokens) > 0
-        else 0.0
-    )
-    if matched_index is not None and (
-        prefix_hit_length >= min_prefix_hit_length
-        and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE
+    continues that one enough, otherwise as a new entry. With ``lend`` the caller goes on
+    writing in ``caches`` and ends with KVPrefixCache.take_back."""
+    if matched_index is not None and continues_entry(
+        prefix_hit_length, len(all_prompt_tokens), min_prefix_hit_length
     ):
         kv_prefix_cache.update_kv_cache(
             matched_index,
@@ -806,6 +804,7 @@ def save_to_prefix_cache(
             restore_pos=prefix_hit_length,
             media_regions=media_regions,
             prefill_tps=prefill_tps,
+            lend=lend,
         )
     else:
         kv_prefix_cache.add_kv_cache(
@@ -814,7 +813,21 @@ def save_to_prefix_cache(
             cache_snapshots,
             media_regions=media_regions,
             prefill_tps=prefill_tps,
+            lend=lend,
         )
+
+
+def _give_back(
+    kv_prefix_cache: KVPrefixCache,
+    error: type[BaseException] | None,
+    _value: BaseException | None,
+    _traceback: TracebackType | None,
+) -> None:
+    """At a request's end. A cancelled one (or one whose generator was closed) stopped
+    between two steps; after any other error its arrays can't be trusted."""
+    kv_prefix_cache.take_back(
+        intact=error is None or issubclass(error, (PrefillCancelled, GeneratorExit))
+    )
 
 
 def mlx_generate(
@@ -830,6 +843,39 @@ def mlx_generate(
     vision_processor: VisionProcessor | None = None,
     context_length: int = 0,
 ) -> Generator[GenerationResponse]:
+    """One request, alone on the model. However it ends, a prefix cache entry it borrowed is
+    given back once its token stream has stopped writing."""
+    with contextlib.ExitStack() as at_end:
+        yield from _generate(
+            model,
+            tokenizer,
+            task,
+            prompt,
+            kv_prefix_cache,
+            group,
+            on_prefill_progress,
+            distributed_prompt_progress_callback,
+            on_generation_token,
+            vision_processor,
+            context_length,
+            at_end,
+        )
+
+
+def _generate(
+    model: Model,
+    tokenizer: TokenizerWrapper,
+    task: TextGenerationTaskParams,
+    prompt: str,
+    kv_prefix_cache: KVPrefixCache | None,
+    group: mx.distributed.Group | None,
+    on_prefill_progress: Callable[[int, int], None] | None,
+    distributed_prompt_progress_callback: Callable[[], None] | None,
+    on_generation_token: Callable[[], None] | None,
+    vision_processor: VisionProcessor | None,
+    context_length: int,
+    at_end: contextlib.ExitStack,
+) -> Generator[GenerationResponse]:
     # Ensure that generation stats only contains peak memory for this generation
     reset_peak_memory()
     # The API gives every request a seed. A task made here (warmup) has none, and every
@@ -841,7 +887,9 @@ def mlx_generate(
     all_prompt_tokens = encode_prompt(tokenizer, prompt)
     if not keeps_think_tags(task, model_type_of(model)):
         all_prompt_tokens = fix_unmatched_think_end_tokens(all_prompt_tokens, tokenizer)
-    min_prefix_hit_length = max(1000, system_prompt_token_count(task, tokenizer))
+    min_prefix_hit_length = max(
+        MIN_PREFIX_HIT_TO_UPDATE, system_prompt_token_count(task, tokenizer)
+    )
 
     vision: VisionResult | None = None
     if vision_processor is not None:
@@ -870,6 +918,13 @@ def mlx_generate(
     if is_bench and not task.use_prefix_cache:
         kv_prefix_cache = None
 
+    # Whether the prefix cache and this request can share one copy of the conversation. Not
+    # with a remote prefill, which writes whole caches, nor with an attached MTP runtime,
+    # whose decoder isn't covered by the tests of this.
+    shares_cache = task.prefill_endpoint is None and get_runtime(model) is None
+    if kv_prefix_cache is not None and shares_cache:
+        at_end.push(functools.partial(_give_back, kv_prefix_cache))
+
     # Use prefix cache if available, otherwise create fresh cache
     prefix_hit_length = 0
     matched_index: int | None = None
@@ -880,7 +935,10 @@ def mlx_generate(
     else:
         caches, prompt_tokens, matched_index, is_exact_hit = (
             kv_prefix_cache.get_kv_cache(
-                model, all_prompt_tokens, media_regions=media_regions
+                model,
+                all_prompt_tokens,
+                media_regions=media_regions,
+                borrow_from=min_prefix_hit_length if shares_cache else None,
             )
         )
         prefix_hit_length = len(all_prompt_tokens) - len(prompt_tokens)
@@ -1045,6 +1103,7 @@ def mlx_generate(
             min_prefix_hit_length,
             media_regions=media_regions,
             prefill_tps=prefill_tps,
+            lend=shares_cache,
         )
 
     # stream_generate starts from the last token
@@ -1106,6 +1165,9 @@ def mlx_generate(
             kv_group_size=KV_GROUP_SIZE,
             kv_bits=KV_BITS,
         )
+
+    # Before the prefix cache takes its buffers back: a closed stream may still undo a step
+    at_end.callback(token_stream.close)
 
     for completion_tokens, out in enumerate(token_stream, start=1):
         generated_text_parts.append(out.text)

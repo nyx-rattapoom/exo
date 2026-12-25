@@ -161,6 +161,16 @@ in parentheses where it differs.
   128k peak and during agent work; cache reuse and 128k speed identical; 32k decode −1.5 % mean over 4 pairs (noise ±2.5 %).
   🔴 **Depends on the recency fix above.** Without it, #2434 removes the memory-pressure evictions that hid the LRU bug,
   and interleaved sessions re-prefill 2.4× the tokens. Never keep one without the other.
+- **One copy of a conversation's cache** (`engines/mlx/cache.py` `KVPrefixCache`, `generator/generate.py`
+  `mlx_generate`; 2026-12-24; not upstream) — a saved cache was a deepcopy, which shares its buffers only until the
+  request writes on: from the first written token, and again while a follow-up was read, the whole conversation existed
+  twice (1.55 / 1.86 GB more per node for Qwen4-35B at 128k on two nodes, measured with the cache classes alone). Now
+  the entry and the request hold the same KV caches, the entry with its own length, and the request only writes after
+  it; at the end, cancelled or not, the entry is cut back to that length, and after an error it is dropped. A follow-up
+  that will update its entry cuts it to the restore point first (at most 4096 tokens, else it copies as before). Only
+  for requests that run alone (`mlx_generate`) on models whose caches are all `KVCache` or `ArraysCache`; batches, a
+  remote prefill, an attached MTP runtime and other cache kinds still copy. An entry keeps the room its reply took, and
+  counts it. Gated by `test_qwen4_lent_cache.py` and `test_a_lent_entry_is_what_a_copy_would_be` (bit for bit as copies).
 - **`ArraysCache.state` tripwire** (`engines/mlx/tests/test_cache_state_compat.py`) — the `.cache`-not-`.state`
   fix itself is upstream now (see below); the test stays as the gate, since the type checker cannot see the
   tuple shape. Since the merge it also accepts `None` `left_padding`/`lengths`.
