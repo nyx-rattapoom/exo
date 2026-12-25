@@ -328,7 +328,12 @@ in parentheses where it differs.
   attending to them. The Metal kernel looks each key up through the row's list instead and sums in the same order, so the
   output has the same bits. The match is proven for MLX 0.32.5 on an M4 (`applegpu_g16g`) only: with any other version or GPU
   `serves_in_place` says no and exo gathers as before, so after an MLX update run `test_qwen4_exp_in_place.py` on an M4 and
-  then raise `PROVEN_MLX`. `EXO_QSA_EXACT=0` turns this off too.
+  then raise `PROVEN_MLX`. `EXO_QSA_EXACT=0` turns this off too. Measured 2026-12-25 with MLX 0.32.5: on one M4 with the
+  real weights and text, 0 of 152 million output numbers differ over 6 attention layers up to 65,576 keys. On the two-node
+  cluster, gathering against in place on one load (three runs of 512 tokens each, the same words every time), decode at 4k
+  went 46.0 → 49.8 tok/s (code) and 42.4 → 45.8 (prose), at 32k 40.6 → 43.9 and 31.7 → 34.5, so 8-9 % faster. Prefill
+  read tokens 36,864 to 100,352 at 543 tok/s, against 329 in an earlier run of the same text on `10444788`; a whole 128k
+  prompt is not measured, since the runs stopped on low memory, the gathering one too.
 - **Fused MoE router** (`engines/mlx/moe_router.py`, `patches/fused_moe_router.py`, `models/qwen4/qwen4_exp.py`
   `SparseMoeBlock`; 2026-12-08; after oMLX `patches/qwen35_moe_router.py`; not upstream) — for rows of up to 8 (decode
   and MTP verify) on a Metal GPU stream, one `mx.fast.metal_kernel` launch per row, on that stream, does the top-k,
