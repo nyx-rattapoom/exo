@@ -97,8 +97,8 @@ TURN_CHECKPOINT_CHUNKS = 4
 TURN_CHECKPOINT_ROOT_MIN = 512
 
 # Where a snapshot was taken: at a prefill chunk end, at a turn boundary (the last
-# <|im_start|> of a prompt), at the end of a prompt (what prefill leaves in the cache), or
-# at the end of the system prompt (pinned), or at the end of the reply (KEEP_REPLY)
+# <|im_start|> of a prompt), at the end of a prompt (what prefill leaves in the cache), at
+# the end of the system prompt (pinned), or at the end of the reply (KEEP_REPLY)
 SnapshotKind = Literal["chunk", "turn", "tail", "root", "reply"]
 _KIND_PRIORITY: dict[SnapshotKind, int] = {
     "chunk": 0,
