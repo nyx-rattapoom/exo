@@ -9,9 +9,10 @@ graph building than in arithmetic. ``fused_top_k`` does all of them in one
 ``mx.fast.metal_kernel`` launch, one simdgroup per row.
 
 The kernel reproduces the composed ops bit for bit, not only the selected set:
-- MLX 0.32's GPU ``argpartition`` is its stable merge sort (``ArgPartition::eval_gpu``), so
-  ``mx.argpartition(p, kth=-k)[..., -k:]`` (mlx-lm's Qwen3-Next / Qwen3.5 / Qwen3.6 block)
-  is the k largest in ascending order, equal values in ascending index order, and
+- MLX's GPU ``argpartition`` (0.32 and 0.33.0) is its stable merge sort
+  (``ArgPartition::eval_gpu``), so ``mx.argpartition(p, kth=-k)[..., -k:]`` (mlx-lm's
+  Qwen3-Next / Qwen3.5 / Qwen3.6 block) is the k largest in ascending order, equal values
+  in ascending index order, and
   ``mx.argpartition(-p, kth=k - 1)[..., :k]`` (Qwen4) the k largest in descending order,
   equal values in ascending index order. Where equal values straddle the k-th place the
   first takes the higher indices and the second the lower ones. The kernel selects and
