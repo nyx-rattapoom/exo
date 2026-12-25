@@ -311,7 +311,8 @@ in parentheses where it differs.
   them. The Metal kernel repeats the dense kernel's arithmetic in its order and leaves out only the tiles in which nothing is
   selected, which add 0 there: the output has the same bits. It runs only where MLX would attend with the kernel it copies
   (`qsa_exact.serves`: Qwen4-35B-A3B's shape in bf16, a GPU before the M5's and not an Ultra, `force_fused` on). Slices of up
-  to 8 rows stay with MLX, whose vector kernels round differently; so do prefill that gathers, and decode.
+  to 8 rows stay with MLX, whose vector kernels round differently; prefill that gathers and decode have a kernel of their own
+  (next entry).
   `EXO_QSA_EXACT=0` restores the dense path. Checked on an M4 with the real weights and two 32k prompts, on to 36,800 keys:
   none of 1.5 billion attention outputs differ. Live on the two-node M4 cluster at 32k (two runs each, with the 2 GiB slices
   and the n-gram rows read ahead, against production without the three): 452 → 612 tok/s on code and 448 → 610 on prose, the
@@ -320,6 +321,19 @@ in parentheses where it differs.
   same answer, and the second Mac's peak 19.83 → 20.43 GB; which of the three changes takes the 0.6 GB was not measured (this
   kernel does not run past 36,863 keys). Lowest free memory there was 15 % both times. Gated by
   `test_qwen4_exp_exact_prefill.py`; its comparison of the bits needs an M4: **run it there after every MLX update**.
+- **Qwen4 reads the selected keys in place past 36,864 keys and in decode** (`models/qwen4/qsa_in_place.py`,
+  `models/qwen4/qwen4_exp.py` `Attention._prefill`, `Attention.__call__`, `QSAIndexer.select_slots`; 2026-12-25; the kernel's
+  operations are those of MLX 0.32.5's `sdpa_vector`; not upstream) — prefill from `EXO_QSA_SPARSE_PREFILL_FROM` keys on, and
+  decode used to copy each row's selected keys and values (up to 2,051) out of the cache before
+  attending to them. The Metal kernel looks each key up through the row's list instead and sums in the same order, so the
+  output has the same bits. The match is proven for MLX 0.32.5 on an M4 (`applegpu_g16g`) only: with any other version or GPU
+  `serves_in_place` says no and exo gathers as before, so after an MLX update run `test_qwen4_exp_in_place.py` on an M4 and
+  then raise `PROVEN_MLX`. `EXO_QSA_EXACT=0` turns this off too. Measured 2026-12-25 with MLX 0.32.5: on one M4 with the
+  real weights and text, 0 of 152 million output numbers differ over 6 attention layers up to 65,576 keys. On the two-node
+  cluster, gathering against in place on one load (three runs of 512 tokens each, the same words every time), decode at 4k
+  went 46.0 → 49.8 tok/s (code) and 42.4 → 45.8 (prose), at 32k 40.6 → 43.9 and 31.7 → 34.5, so 8-9 % faster. A 128k
+  prose prompt (126,970 tokens, prefix cache on, one run each on a fresh start, the same 512 tokens): prefill 367.8 →
+  563.5 tok/s, decode 34.3 → 37.6, exo's highest footprint 17.5 → 17.0 GB on the first stage and 18.1 → 17.7 on the last.
 - **Fused MoE router** (`engines/mlx/moe_router.py`, `patches/fused_moe_router.py`, `models/qwen4/qwen4_exp.py`
   `SparseMoeBlock`; 2026-12-08; after oMLX `patches/qwen35_moe_router.py`; not upstream) — for rows of up to 8 (decode
   and MTP verify) on a Metal GPU stream, one `mx.fast.metal_kernel` launch per row, on that stream, does the top-k,

@@ -61,7 +61,8 @@ Local changes against the fork's file:
   the GPUs whose dense kernel qsa_exact.py copies, a Metal kernel reads only the selected
   keys and gives the same bits (EXO_QSA_EXACT=0 turns it off). At long context
   (EXO_QSA_SPARSE_PREFILL_FROM keys) each row instead attends to its selected keys,
-  gathered in parts (EXO_QSA_SPARSE_PREFILL, EXO_QSA_SPARSE_PREFILL_BYTES).
+  gathered in parts (EXO_QSA_SPARSE_PREFILL, EXO_QSA_SPARSE_PREFILL_BYTES), or read in place
+  with the same bits on the GPUs qsa_in_place.py serves; so does decode.
 - oMLX oQh v2 checkpoints (``omlx_oqh.version`` 2): their trellis-coded projections and
   experts run in oMLX's trellis kernels (trellis.py, exo.worker.engines.mlx.trellis);
   Model.sanitize swaps the modules in. Pipeline parallel only.
@@ -109,6 +110,10 @@ from exo.worker.engines.mlx.models.qwen4.qsa_exact import (
     TILE_BLOCKS,
     attend_exact,
     serves,
+)
+from exo.worker.engines.mlx.models.qwen4.qsa_in_place import (
+    attend_picked,
+    serves_in_place,
 )
 from exo.worker.engines.mlx.models.qwen4.row_exact import row_as_in_longer_steps
 from exo.worker.engines.mlx.models.qwen4.trellis import (
@@ -162,10 +167,16 @@ _QSA_SPARSE_PREFILL_BYTES = int(
 # cache, with a Metal kernel that repeats the dense kernel's arithmetic (qsa_exact.py): the
 # same bits, without the scores of the keys that are masked anyway. On an M4 (Qwen4-35B-A3B,
 # one layer, a chunk of 2,048 rows of real text) 0.08 s instead of 0.10 at 4k keys, 0.13
-# instead of 0.29 at 16k and 0.16 instead of 0.56 at 31k. Prefill that gathers and decode
-# keep their paths, which round differently. "0" restores the dense path.
+# instead of 0.29 at 16k and 0.16 instead of 0.56 at 31k. "0" restores the dense path.
+# Prefill that gathers and decode round differently, so they have a kernel of their own
+# (qsa_in_place.py): it repeats the arithmetic on the gathered keys without gathering them.
+# "0" makes them gather again.
 _QSA_EXACT = os.environ.get("EXO_QSA_EXACT", "1").strip() != "0"
 _QSA_EXACT_FROM = 4096
+# Query heads per thread group of the in-place kernel. Only speed depends on it: on an M4 a
+# chunk of 2,048 rows at 65k keys takes 0.68, 0.40, 0.28 or 0.40 s with 1, 2, 4 or 8
+# heads a group
+_SHARED_HEADS = 4
 
 
 @dataclass(frozen=True)
@@ -1455,13 +1466,15 @@ def gathered_rows(
     kv_heads: int,
     head_dim: int,
     itemsize: int,
+    copies: int = _GATHERED_COPIES,
 ) -> int:
     """Query rows per part of sparse prefill (see _QSA_SPARSE_PREFILL) for ``length`` new
     tokens whose indexer scores ``n_blocks`` blocks and that attend to ``row_keys`` gathered
     keys each: the peak of a part (the indexer's selection and the copies of the gathered
-    keys and values) comes to about EXO_QSA_SPARSE_PREFILL_BYTES."""
+    keys and values) comes to about EXO_QSA_SPARSE_PREFILL_BYTES. ``copies`` is 0 when the
+    keys are read in place. The size of a part doesn't change its rows' selection."""
     per_row = (
-        _GATHERED_COPIES * 2 * kv_heads * row_keys * head_dim * itemsize
+        copies * 2 * kv_heads * row_keys * head_dim * itemsize
         + n_blocks * _BYTES_PER_QUERY_BLOCK
     )
     return max(1, min(length, _QSA_SPARSE_PREFILL_BYTES // per_row))
@@ -1475,6 +1488,13 @@ def _log_sparse_prefill_once() -> None:
         f"qwen4_exp: sparse prefill attention from {_QSA_SPARSE_PREFILL_FROM} keys, "
         f"in parts of {_QSA_SPARSE_PREFILL_BYTES / (1 << 20):.0f} MiB"
     )
+
+
+@functools.cache
+def _log_in_place_once() -> None:
+    from exo.worker.runner.bootstrap import logger
+
+    logger.info("qwen4_exp: sparse attention reads the selected keys in place")
 
 
 @functools.cache
@@ -1810,6 +1830,30 @@ class QSAIndexer(nn.Module):
             )
         return rows
 
+    def select_slots(self, x: mx.array, cache: QSAKVCache) -> mx.array:
+        """select_keys for new tokens that all see more than block_topk complete blocks, as
+        one array (rows, row_keys) int32: each row's positions in the same order, then -1."""
+        queries, raw_keys, offset = self._queries_and_keys(x, cache)
+        length = int(queries.shape[1])
+        assert queries.shape[0] == 1 and (offset + 1) // self.ratio > self.block_topk
+        pooled = self.pooled_keys(raw_keys, cache, offset)
+        top, _, _, _ = self._top_blocks(queries, pooled, offset)
+        # A row's own incomplete block lies behind every block it can pick
+        blocks = mx.sort(top[0].astype(mx.int32), axis=-1)
+        picked = blocks[..., None] * self.ratio + mx.arange(self.ratio, dtype=mx.int32)
+        own: list[list[int]] = []
+        for position in range(offset, offset + length):
+            first = (position + 1) // self.ratio * self.ratio
+            own.append(
+                [
+                    key if key <= position else -1
+                    for key in range(first, first + self.ratio - 1)
+                ]
+            )
+        return mx.concatenate(
+            [picked.reshape(length, -1), mx.array(own, dtype=mx.int32)], axis=-1
+        )
+
 
 class Attention(nn.Module):
     """Gated full attention (as Qwen3.5's) with the Qwen Sparse Attention indexer."""
@@ -1855,6 +1899,11 @@ class Attention(nn.Module):
         )
         return self._rope(keys, offset), values
 
+    def _reads_in_place(self, dtype: mx.Dtype) -> bool:
+        return _QSA_EXACT and serves_in_place(
+            self.n_heads, self.n_kv_heads, self.head_dim, dtype
+        )
+
     def remember(self, x: mx.array, cache: QSAKVCache) -> None:
         """Leave ``cache`` as __call__ on ``x`` would, without attending."""
         idx = self.indexer
@@ -1882,9 +1931,18 @@ class Attention(nn.Module):
         )
         selected: mx.array | None = None
         row_keys: list[mx.array | None] = []
+        slots: mx.array | None = None
         if sparse:
             assert isinstance(cache, QSAKVCache)
-            row_keys = self.indexer.select_keys(x, cache)
+            idx = self.indexer
+            if (
+                (cache.offset + 1) // idx.ratio > idx.block_topk
+                and cache.keys is not None
+                and self._reads_in_place(cache.keys.dtype)
+            ):
+                slots = idx.select_slots(x, cache)
+            else:
+                row_keys = idx.select_keys(x, cache)
         else:
             selected = self.indexer.select(x, cache)
         offset = cache.offset if cache is not None else 0
@@ -1898,6 +1956,12 @@ class Attention(nn.Module):
         keys, values = self._keys_and_values(x, offset)
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
+
+        if slots is not None:
+            _log_in_place_once()
+            out = attend_picked(queries, keys, values, slots, self.scale, _SHARED_HEADS)
+            out = out.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+            return self.o_proj(out * mx.sigmoid(gate))
 
         if sparse and any(positions is not None for positions in row_keys):
             out = mx.concatenate(
@@ -1988,8 +2052,11 @@ class Attention(nn.Module):
             and not isinstance(mask, mx.array)
             and kv_len >= _QSA_SPARSE_PREFILL_FROM
         )
+        in_place = gather and self._reads_in_place(keys.dtype)
         if gather:
             _log_sparse_prefill_once()
+            if in_place:
+                _log_in_place_once()
             rows = gathered_rows(
                 length,
                 kv_len // idx.ratio,
@@ -1997,6 +2064,7 @@ class Attention(nn.Module):
                 self.n_kv_heads,
                 self.head_dim,
                 keys.dtype.size,
+                copies=0 if in_place else _GATHERED_COPIES,
             )
             slices = [
                 (start, min(length, start + rows)) for start in range(0, length, rows)
@@ -2022,16 +2090,31 @@ class Attention(nn.Module):
             )  # keys these rows can see; later ones are masked anyway
             if gather and visible // idx.ratio > idx.block_topk:
                 assert pooled is not None
-                out = self._attend_gathered(
-                    queries[:, :, start:stop],
-                    keys,
-                    values,
-                    *idx.select_cells(
-                        idx_queries[:, start:stop], pooled, offset + start, visible
-                    ),
+                # In place, a part's buffers are large. MLX reuses a freed one only for a
+                # request of nearly the same size, so every part scores the same blocks
+                # (those behind a row are masked): else each part allocates 256 MiB anew,
+                # which took 13% longer on an M4 at 98k to 131k keys
+                cells, attended = idx.select_cells(
+                    idx_queries[:, start:stop],
+                    pooled,
+                    offset + start,
+                    kv_len if in_place else visible,
                 )
+                if in_place:
+                    out = attend_picked(
+                        queries[:, :, start:stop],
+                        keys,
+                        values,
+                        mx.where(attended, cells, -1),
+                        self.scale,
+                        _SHARED_HEADS,
+                    )
+                else:
+                    out = self._attend_gathered(
+                        queries[:, :, start:stop], keys, values, cells, attended
+                    )
                 if len(slices) > 1:
-                    mx.eval(out)  # one part's gathered keys and values at a time
+                    mx.eval(out)  # one part's selection and gathered keys at a time
                 outs.append(out)
                 continue
             if (
