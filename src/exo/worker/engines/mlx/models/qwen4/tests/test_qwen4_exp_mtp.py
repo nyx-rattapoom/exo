@@ -489,8 +489,8 @@ def test_the_head_remembers_a_prompt_without_attending(
 
 
 def test_plain_decode_steps_keep_the_heads_memory_flat(tmp_path: Path) -> None:
-    """Plain decode steps (a request with an image or asking for logprobs, which the
-    speculative loop refuses) keep the head's cache in step through observe. Past the
+    """Plain decode steps (a request asking for logprobs, which the speculative loop
+    refuses) keep the head's cache in step through observe. Past the
     indexer's budget each of them extends the head's pooled keys lazily,
     and nothing but observe evaluates them: left unevaluated, their chain kept one whole
     index_keys buffer alive per completed block, until the GPU ran out of memory."""

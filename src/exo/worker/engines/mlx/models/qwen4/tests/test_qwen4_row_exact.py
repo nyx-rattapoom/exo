@@ -8,6 +8,7 @@ The tests on a GPU check MLX's kernels themselves; run them on an M4 after every
 """
 
 from collections.abc import Callable, Generator, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import cast
 
@@ -16,6 +17,7 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
+from exo.worker.engines.mlx.generator.generate import patch_embed_tokens
 from exo.worker.engines.mlx.models.qwen4 import row_exact
 from exo.worker.engines.mlx.models.qwen4.qwen4_exp import (
     GatedDeltaNet,
@@ -33,9 +35,12 @@ from exo.worker.engines.mlx.models.qwen4.tests.test_qwen4_exp import (
     _attached_tiny_model,
 )
 from exo.worker.engines.mlx.models.qwen4.tests.test_qwen4_exp_mtp import _random_head
+from exo.worker.engines.mlx.types import Model as ExoModel
+from exo.worker.engines.mlx.vision import create_vision_embeddings
 
 PROMPT = [int(t) for t in np.random.default_rng(4).integers(0, 240, size=60)]
 REPLY = [int(t) for t in np.random.default_rng(5).integers(0, 240, size=12)]
+PICTURE = 251  # the token whose places a picture's features take
 
 
 @pytest.fixture
@@ -117,7 +122,7 @@ def test_every_rank_must_have_it_on(
     assert set(_switches(model)) == {others == 1}
 
 
-def _four_kinds(model: Model) -> set[int]:
+def four_kinds(model: Model) -> set[int]:
     layers: list[nn.Module] = [model.language_model.lm_head]
     for module in _modules(model):
         if isinstance(module, GatedResidual):
@@ -129,12 +134,26 @@ def _four_kinds(model: Model) -> set[int]:
     return {id(layer) for layer in layers}
 
 
-def _reply_scores(model: Model, steps: Sequence[int]) -> mx.array:
+def _picture(model: Model) -> AbstractContextManager[None]:
+    """While the prompt is read: made-up features take the place of all its tokens from
+    the tenth to the last two, with which decoding starts."""
+    exo_model = cast(ExoModel, cast(object, model))
+    tokens = mx.array([*PROMPT[:10], *[PICTURE] * (len(PROMPT) - 12), *PROMPT[-2:]])
+    width = model.language_model.args.hidden_size
+    features = 0.1 * mx.random.normal((len(PROMPT) - 12, width), key=mx.random.key(1))
+    embeddings = create_vision_embeddings(exo_model, tokens, features, PICTURE)
+    return patch_embed_tokens(exo_model, embeddings, token_count=len(PROMPT))
+
+
+def _reply_scores(
+    model: Model, steps: Sequence[int], picture: bool = False
+) -> mx.array:
     """The scores after the prompt's last two tokens and each token of the reply, read in
     ``steps`` (tokens a step); a step of several is a verify step whose last draft is wrong
     and taken back."""
     cache = model.make_cache()
-    mx.eval(model(mx.array([PROMPT[:-2]]), cache))
+    with _picture(model) if picture else nullcontext():
+        mx.eval(model(mx.array([PROMPT[:-2]]), cache))
     out: list[mx.array] = []
     if steps[0] == 1:  # as the loop without guess-ahead starts
         model(mx.array([PROMPT[-2:-1]]), cache)
@@ -177,7 +196,7 @@ def test_no_single_row_reaches_the_four_kinds_of_layer(
     on: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     model = _attached_tiny_model(tmp_path)
-    kinds = _four_kinds(model)
+    kinds = four_kinds(model)
     real = cast(Callable[[nn.Linear, mx.array], mx.array], nn.Linear.__call__)
     rows: dict[int, set[int]] = {}
 
@@ -198,14 +217,15 @@ def test_no_single_row_reaches_the_four_kinds_of_layer(
 
 
 @pytest.mark.usefixtures("on_the_cpu")
+@pytest.mark.parametrize("picture", [False, True])
 @pytest.mark.parametrize("on", [True, False])
 def test_the_scores_do_not_depend_on_the_steps(
-    on: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    on: bool, picture: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if not _rows_are_computed_alone():
         pytest.skip("this CPU library gives a row other bits in a longer step")
     model = _attached_tiny_model(tmp_path)
-    kinds = _four_kinds(model)
+    kinds = four_kinds(model)
     real = cast(Callable[[nn.Linear, mx.array], mx.array], nn.Linear.__call__)
 
     def as_on_metal(self: nn.Linear, x: mx.array) -> mx.array:
@@ -216,9 +236,11 @@ def test_the_scores_do_not_depend_on_the_steps(
     monkeypatch.setenv(ROW_EXACT_ENV, "1" if on else "0")
     _pretend_coded(monkeypatch)
     assert use_exact_rows(model, None) is on
-    alone = _reply_scores(model, [1])
+    alone = _reply_scores(model, [1], picture)
+    assert not picture or not mx.array_equal(alone, _reply_scores(model, [1])).item()
     for steps in ([2], [3], [3, 1, 2]):
-        assert mx.array_equal(_reply_scores(model, steps), alone).item() is on, steps
+        scores = _reply_scores(model, steps, picture)
+        assert mx.array_equal(scores, alone).item() is on, steps
 
 
 # (inputs, outputs, bits, group size) as in the oQ4h checkpoint; bits 0: 16-bit weights.
