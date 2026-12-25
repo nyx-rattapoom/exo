@@ -17,7 +17,8 @@ weights:
 Provenance: vendored from oMLX (https://github.com/jundot/omlx) at commit
 ``5872dbca35ec1f74e64229e7c0caa9c8f33b6c2f`` (main, 2026-12-11): ``omlx/custom_kernels/
 trellis/{codes,gemv,gemm,moe}.py`` and the module logic of ``omlx/oqh/trellis.py``
-(PRs #6211 and #6266). Copyright 2025 oMLX contributors, licensed under the Apache
+(PRs #6211 and #6266), plus the prefill row tile rule of PR #6975 (at ``10fa79b9``) in
+``moe``. Copyright 2025 oMLX contributors, licensed under the Apache
 License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0); the Metal sources are
 unchanged apart from kernel names. oMLX's NOTICE: "The oQh format version 2 decoders follow
 the FITQ format specification (FORMAT.md), licensed under CC BY 4.0"

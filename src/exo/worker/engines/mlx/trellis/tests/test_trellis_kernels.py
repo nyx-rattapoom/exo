@@ -10,7 +10,8 @@ own reference), for the code types and shapes of the Qwen4 oQ4h v2 checkpoint
   40 / 300 rows (the prefill GEMM, with and without the K split);
 - t4 and t5 to cover the routed experts' codes on the dense path too;
 - the MoE block: 2048 hidden, 512-wide experts on t4 or t5, a t6 shared expert with
-  its sigmoid gate, top-8, at decode rows (1, 3, 64) and prefill rows (65, 300).
+  its sigmoid gate, top-8, at decode rows (1, 3, 64) and prefill rows (65, 300);
+- the MoE block's prefill row tiles of 32 against 16, bit for bit, with 256 experts.
 """
 
 import math
@@ -20,7 +21,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
-from exo.worker.engines.mlx.trellis import moe
+from exo.worker.engines.mlx.trellis import codes, moe
 from exo.worker.engines.mlx.trellis.linear import TrellisLinear
 from exo.worker.engines.mlx.trellis.tests.trellis_reference import (
     sign_bits,
@@ -187,3 +188,87 @@ def test_moe_block_matches_the_reference_decode(code: str) -> None:
             )
             < 0.03
         ), (code, rows)
+
+
+@pytest.mark.parametrize("code", ["t4", "t5"])
+def test_moe_wide_tiles_give_the_same_bits(
+    code: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row tiles of 32 against 16 in the production shapes, on both sides of the
+    1,536-row threshold, on a full chunk and on short last chunks. Half of the rows pick
+    from 12 experts, so tiles are full, partly filled and missing."""
+    rng = np.random.default_rng(21 if code == "t4" else 22)
+    experts, hidden, inter, top_k = 256, 2048, 512, 8
+
+    def words(count: int, n: int, k: int, name: str) -> mx.array:
+        size = (count, n * k // 256 * codes.SPEC[name].words)
+        return mx.array(rng.integers(0, 2**32, size, dtype=np.uint32))
+
+    def signs(*shape: int) -> mx.array:
+        return mx.array(rng.integers(0, 2**32, shape, dtype=np.uint32))
+
+    def scales(*shape: int) -> mx.array:
+        return mx.array(rng.uniform(2e-4, 6e-4, shape).astype(np.float32))
+
+    isign = signs(hidden // 32)
+    block = moe.MoEBlock(
+        code,
+        "t6",
+        hidden,
+        inter,
+        top_k,
+        moe.Experts(
+            words(experts, 2 * inter, hidden, code),
+            scales(experts, 2 * inter),
+            signs(experts, 2 * inter // 32),
+            isign,
+        ),
+        moe.Experts(
+            words(experts, hidden, inter, code),
+            scales(experts, hidden),
+            signs(experts, hidden // 32),
+            signs(experts, inter // 32),
+        ),
+        moe.Shared(
+            words(1, 2 * inter, hidden, "t6").reshape(-1),
+            scales(2 * inter),
+            signs(2 * inter // 32),
+            words(1, hidden, inter, "t6").reshape(-1),
+            scales(hidden),
+            signs(hidden // 32),
+            signs(inter // 32),
+            mx.array(rng.normal(0, 0.02, (1, hidden)).astype(np.float32)),
+        ),
+    )
+    used: list[int] = []
+
+    def run(tile: int, x: mx.array, inds: mx.array, scores: mx.array) -> mx.array:
+        def fixed(rows: int, top_k: int, n_experts: int, wide_tiles: bool) -> int:
+            used.append(tile)
+            return tile
+
+        with monkeypatch.context() as patch:
+            patch.setattr(moe, "gemm_rows", fixed)
+            y = block(x, inds, scores)
+            mx.eval(y)
+        return y.view(mx.uint16)
+
+    for rows in (65, 257, 1535, 1536, 2048):
+        x = mx.array(rng.normal(0, 0.5, (rows, hidden)).astype(np.float32))
+        x = x.astype(mx.bfloat16)
+        pools = [12 if row % 2 else experts for row in range(rows)]
+        inds = mx.array(
+            np.stack([rng.permutation(pool)[:top_k] for pool in pools]).astype(
+                np.uint32
+            )
+        )
+        raw = mx.array(rng.uniform(0.1, 1.1, (rows, top_k)).astype(np.float32))
+        scores = (raw / raw.sum(axis=-1, keepdims=True)).astype(mx.bfloat16)
+        used.clear()
+        narrow = run(16, x, inds, scores)
+        wide = run(32, x, inds, scores)
+        assert used == [16, 32]
+        values = wide.view(mx.bfloat16)
+        assert mx.all(mx.isfinite(values)).item(), (code, rows)
+        assert mx.mean(mx.not_equal(values, 0)).item() > 0.99, (code, rows)
+        assert mx.array_equal(wide, narrow).item(), (code, rows)

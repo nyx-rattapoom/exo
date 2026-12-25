@@ -19,9 +19,13 @@ M5 tensor-unit GEMM (``GEMM_NAX``), the launch that also selects the experts fro
 router logits (``gu_route``, ``routed``: exo routes with its own float32 top-k,
 moe_router.py), the per-slot outputs (``slots``, the ``dn`` / ``dn_parts`` modes) and
 the clamped SiLU and SiTU activations; Qwen4's experts take plain SiLU.
+
+The prefill GEMMs' row tile (``gemm_rows``) follows a later oMLX change, PR #6975
+(https://github.com/jundot/omlx/pull/6975 at 10fa79b9, ``MoEBlock._bm``, Apache-2.0).
 """
 
 import math
+import os
 import re
 from dataclasses import dataclass
 from functools import cache
@@ -579,8 +583,30 @@ _SILU = (
     "inline float act(float g, float u) { "
     "return g / (1.0f + metal::precise::exp(-g)) * u; }\n"
 )
-# The simdgroup gather GEMM's row tile
+# The simdgroup gather GEMM's row tile. Each tile decodes its expert's weights again, so
+# with enough rows per expert tiles of 32 decode them about half as often as tiles of 16,
+# with the same output bits. EXO_MOE_WIDE_TILES=0 keeps every tile at 16.
+WIDE_TILES_ENV = "EXO_MOE_WIDE_TILES"
 _GEMM_ROWS = 16
+_WIDE_GEMM_ROWS = 32
+# The mean routed rows per expert from which the wide tile is used (oMLX PR #6975): with
+# 256 experts and top-8, chunks of 1,536 rows or more
+_WIDE_FROM_ROWS_PER_EXPERT = 48
+
+
+def wide_tiles_from_env(value: str | None) -> bool:
+    """EXO_MOE_WIDE_TILES: on unless "0", "false", "no" or "off"."""
+    return (value or "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+_WIDE_TILES = wide_tiles_from_env(os.environ.get(WIDE_TILES_ENV))
+
+
+def gemm_rows(rows: int, top_k: int, n_experts: int, wide_tiles: bool) -> int:
+    """The row tile of a prefill chunk of ``rows`` rows."""
+    if wide_tiles and rows * top_k >= _WIDE_FROM_ROWS_PER_EXPERT * n_experts:
+        return _WIDE_GEMM_ROWS
+    return _GEMM_ROWS
 
 
 def _kernel(
@@ -928,7 +954,7 @@ class MoEBlock:
     ) -> tuple[mx.array, mx.array]:
         h, i, e = self.hidden, self.inter, self.n_experts
         m, t1 = x.shape[0], self.nsel
-        bm = _GEMM_ROWS
+        bm = gemm_rows(m, self.top_k, e, _WIDE_TILES)
         flat = mx.concatenate(
             [inds.astype(mx.uint32), mx.full((m, 1), e, dtype=mx.uint32)], axis=1
         ).reshape(-1)
