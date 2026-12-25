@@ -368,7 +368,11 @@ in parentheses where it differs.
   cluster, that checkpoint (rev `248fa135`, card `local/qwen4-35b-a3b-uncensored-oq4h` with production's oQ8e n-gram
   table) against oQ4e, interleaved, both on this build with the since-reverted HC kernels on: decode tok/s -5 to +3 %,
   prefill -1.4 to -4.3 % (the trellis GEMM decodes codes inline), TTFT +1.4 to +4.4 %, MLX peak the same, quality 25/27
-  on both, 0 errors in 154 requests.
+  on both, 0 errors in 154 requests. Since 2026-12-25 the MoE prefill GEMM reads experts in row tiles of 32 instead of 16
+  once a chunk has at least 48 routed rows per expert (1,536 rows at 256 experts, top-8; `moe.gemm_rows`, after oMLX
+  PR #6975 at `10fa79b9`): each tile decodes its expert's weights again, so this decodes them about half as often, with
+  the same output bits (`test_trellis_kernels.py` `test_moe_wide_tiles_give_the_same_bits`). `EXO_MOE_WIDE_TILES=0`
+  keeps tiles of 16. The speed-up is not measured on this cluster yet.
 - **The same words with guess-ahead on or off, Qwen4 oQh v2** (`models/qwen4/row_exact.py`, `generator/draws.py`;
   2026-12-24; not upstream) — on by default for trellis checkpoints; `EXO_ROW_EXACT=0` on any node turns it off (the
   nodes agree at load). MLX multiplies a matrix by one row in one kernel and by two or three in another, and the last
