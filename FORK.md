@@ -180,8 +180,9 @@ in parentheses where it differs.
   above). Measured on two Mac minis with Qwen4-35B oQ4h against `ec547136`, one agent session per side, driven by the
   model: a follow-up's first token after 0.87 s instead of 1.83, 5,885 tokens read in 42 follow-ups instead of 19,271;
   108 of 108 replies kept; one snapshot is 32 MB per node. Greedy answers after a kept reply can be worded differently:
-  the reply's numbers come from steps of one to three tokens, not from a prefill chunk. Off by default: of two checks
-  of the distance to a 32-bit reference one finished (no measurable difference), the other ran out of memory.
+  the reply's numbers come from steps of one to three tokens, not from a prefill chunk. Behind kept replies the scores
+  were 0.357 from a 32-bit reference (KL, 881 positions), read again 0.331: on the worse side, inside the noise (95 %
+  range of the difference −0.034 to +0.085). Off by default.
 - **Each picture encoded alone and remembered** (`engines/mlx/vision.py` `VisionProcessor`; 2026-12-25; not upstream) —
   one key stood for all pictures of a request, so each new screenshot in a chat encoded every earlier one again, all at
   once. Now each picture is encoded alone, finished before the next, and kept under its own size and pixels: the last 32,
