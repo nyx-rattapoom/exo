@@ -121,6 +121,39 @@ def test_prefill_reads_in_place_where_it_gathered(
     assert float(mx.abs(in_place - gathered).max().item()) < 1e-5
 
 
+def test_parts_in_place_ask_for_buffers_of_the_same_sizes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MLX reuses a freed buffer only for nearly its own size, and these are large."""
+    model = _attached_tiny_model(tmp_path)
+    calls = _use_a_stand_in(monkeypatch)
+    monkeypatch.setattr(qwen4_exp, "_QSA_SPARSE_PREFILL_FROM", 60)
+    chunks = [30, 30, 40]
+    monkeypatch.setattr(qwen4_exp, "_QSA_EXACT_FROM", 1000)
+    whole = _prefill(model, chunks)
+    assert calls == [30, 40]
+    calls.clear()
+    # 7 rows a part over the 25 blocks of the last chunk's 100 keys
+    monkeypatch.setattr(qwen4_exp, "_QSA_SPARSE_PREFILL_BYTES", 7 * 25 * 48)
+    scored: list[tuple[int, int]] = []
+    select = qwen4_exp.QSAIndexer.select_cells
+
+    def spy(
+        self: qwen4_exp.QSAIndexer,
+        queries: mx.array,
+        pooled: mx.array,
+        start: int,
+        kv_len: int,
+    ) -> tuple[mx.array, mx.array]:
+        scored.append((int(queries.shape[1]), kv_len))
+        return select(self, queries, pooled, start, kv_len)
+
+    monkeypatch.setattr(qwen4_exp.QSAIndexer, "select_cells", spy)
+    in_parts = _prefill(model, chunks)
+    assert scored[-6:] == [(7, 100)] * 5 + [(5, 100)]
+    assert float(mx.abs(in_parts - whole).max().item()) < 1e-5
+
+
 def test_parts_that_copy_no_keys_are_larger() -> None:
     copied = qwen4_exp.gathered_rows(2048, 32_768, 2051, 2, 256, 2)
     in_place = qwen4_exp.gathered_rows(2048, 32_768, 2051, 2, 256, 2, copies=0)

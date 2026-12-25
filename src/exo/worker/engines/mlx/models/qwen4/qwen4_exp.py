@@ -2089,8 +2089,15 @@ class Attention(nn.Module):
             )  # keys these rows can see; later ones are masked anyway
             if gather and visible // idx.ratio > idx.block_topk:
                 assert pooled is not None
+                # In place, a part's buffers are large. MLX reuses a freed one only for a
+                # request of nearly the same size, so every part scores the same blocks
+                # (those behind a row are masked): else each part allocates 256 MiB anew,
+                # which took 13% longer on an M4 at 98k to 131k keys
                 cells, attended = idx.select_cells(
-                    idx_queries[:, start:stop], pooled, offset + start, visible
+                    idx_queries[:, start:stop],
+                    pooled,
+                    offset + start,
+                    kv_len if in_place else visible,
                 )
                 if in_place:
                     out = attend_picked(
