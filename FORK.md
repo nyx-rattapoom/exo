@@ -171,6 +171,14 @@ in parentheses where it differs.
   for requests that run alone (`mlx_generate`) on models whose caches are all `KVCache` or `ArraysCache`; batches, a
   remote prefill, an attached MTP runtime and other cache kinds still copy. An entry keeps the room its reply took, and
   counts it. Gated by `test_qwen4_lent_cache.py` and `test_a_lent_entry_is_what_a_copy_would_be` (bit for bit as copies).
+- **Each picture encoded alone and remembered** (`engines/mlx/vision.py` `VisionProcessor`; 2026-12-25; not upstream) —
+  one key stood for all pictures of a request, so each new screenshot in a chat encoded every earlier one again, all at
+  once. Now each picture is encoded alone, finished before the next, and kept under its own size and pixels: the last 32,
+  or as many as the request has if that is more. Measured on 2026-12-24 on a Mac mini with Qwen4-35B (`10444788` plus this
+  change): 16 pictures need 0.78 GiB of extra memory instead of 3.7, in the same 34.5 s, and all 35,164,160 values are
+  bit-equal; a chat's next request encodes only its new pictures (2 of 16 in 3.9 s). Kimi's tower attends over all
+  pictures at once, and encoding them alone is not shown to be bit-equal, so its pictures still go together under one
+  key. Gated by `test_vision_feature_cache.py`.
 - **`ArraysCache.state` tripwire** (`engines/mlx/tests/test_cache_state_compat.py`) — the `.cache`-not-`.state`
   fix itself is upstream now (see below); the test stays as the gate, since the type checker cannot see the
   tuple shape. Since the merge it also accepts `None` `left_padding`/`lengths`.

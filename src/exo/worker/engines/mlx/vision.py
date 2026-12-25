@@ -846,6 +846,11 @@ def _find_media_regions(
     return regions
 
 
+# Entries kept, one per picture (about 4 MB for a 1280x800 screenshot with Qwen4), or one
+# per request's pictures for Kimi
+FEATURE_CACHE_ENTRIES = 32
+
+
 class VisionProcessor:
     """
     Pipeline for vision models:
@@ -860,18 +865,51 @@ class VisionProcessor:
     ):
         self.vision_config = config
         self._encoder = VisionEncoder(config, model_id, trust_remote_code)
+        # Kimi's tower (the one with a processor repo) runs attention over all pictures of
+        # a call at once, with a mask between them. That a picture's features are the same
+        # to the bit alone isn't shown, so its pictures stay together, as one entry
+        self._encodes_alone = config.processor_repo is None
+        # The least recently used first. A chat sends all of its pictures with every request
         self._feature_cache: dict[str, tuple[mx.array, list[int]]] = {}
-        self._feature_cache_max = 32
 
     def load(self) -> None:
         self._encoder.ensure_loaded()
 
     def _image_cache_key(self, images: list[Base64Image]) -> str:
         h = hashlib.sha256()
-        for img in images:
-            pil = decode_base64_image(img)
+        for image in images:
+            pil = decode_base64_image(image)
+            h.update(f"{pil.width}x{pil.height} ".encode())
             h.update(pil.tobytes())
         return h.hexdigest()
+
+    def _image_features(self, images: list[Base64Image]) -> tuple[mx.array, list[int]]:
+        """The features of ``images`` in order, and each one's token count. Except for Kimi,
+        a picture is encoded alone, and finished before the next, so one more picture in a chat costs
+        one picture's time and memory, not that of all of them together."""
+        groups = [[image] for image in images] if self._encodes_alone else [images]
+        features: list[mx.array] = []
+        n_tokens_per_image: list[int] = []
+        encoded = 0
+        try:
+            for group in groups:
+                cache_key = self._image_cache_key(group)
+                entry = self._feature_cache.pop(cache_key, None)
+                if entry is None:
+                    entry = self._encoder.encode_images(group)
+                    # Remembered only once it is computed
+                    mx.eval(entry[0])
+                    encoded += len(group)
+                self._feature_cache[cache_key] = entry
+                features.append(entry[0])
+                n_tokens_per_image.extend(entry[1])
+        finally:
+            # Never fewer than this request has, or its own pictures would push each
+            # other out
+            while len(self._feature_cache) > max(FEATURE_CACHE_ENTRIES, len(groups)):
+                del self._feature_cache[next(iter(self._feature_cache))]
+        logger.info(f"Vision encoder: {encoded} of {len(images)} image(s) were new")
+        return mx.concatenate(features, axis=0), n_tokens_per_image
 
     def process(
         self,
@@ -883,16 +921,7 @@ class VisionProcessor:
     ) -> VisionResult:
         logger.info(f"Vision pipeline: {len(images)} image(s)")
 
-        cache_key = self._image_cache_key(images)
-        cached = self._feature_cache.pop(cache_key, None)
-        if cached is not None:
-            self._feature_cache[cache_key] = cached
-            image_features, n_tokens_per_image = cached
-        else:
-            image_features, n_tokens_per_image = self._encoder.encode_images(images)
-            self._feature_cache[cache_key] = (image_features, n_tokens_per_image)
-            while len(self._feature_cache) > self._feature_cache_max:
-                del self._feature_cache[next(iter(self._feature_cache))]
+        image_features, n_tokens_per_image = self._image_features(images)
         logger.info(
             f"Vision features: {image_features.shape} "
             f"({image_features.shape[0]} tokens, per-image: {n_tokens_per_image})"
