@@ -77,6 +77,7 @@ from exo.worker.engines.mlx.generator.mtp_speculative import (
 )
 from exo.worker.engines.mlx.generator.prompt_ahead import announced_prompt
 from exo.worker.engines.mlx.generator.remote_prefill import remote_prefill
+from exo.worker.engines.mlx.generator.stop_sequences import StopSequences
 from exo.worker.engines.mlx.memory_peak import get_peak_memory, reset_peak_memory
 from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
 from exo.worker.engines.mlx.mtp.decode import (
@@ -1008,13 +1009,7 @@ def _generate(
         draws_by_place(seed) if getattr(model, "steps_agree", False) is True else None
     )
 
-    # Normalize stop sequences to a list
-    stop_sequences: list[str] = (
-        ([task.stop] if isinstance(task.stop, str) else task.stop)
-        if task.stop is not None
-        else []
-    )
-    max_stop_len = max((len(s) for s in stop_sequences), default=0)
+    stop_sequences = StopSequences(task.stop)
 
     maybe_vision_ctx = (
         patch_embed_tokens(
@@ -1111,7 +1106,6 @@ def _generate(
     last_token = prompt_tokens[-2:]
 
     max_tokens = task.max_output_tokens or MAX_TOKENS
-    accumulated_text = ""
     generated_text_parts: list[str] = []
     reply_tokens: list[int] = []
     generation_start_time = time.perf_counter()
@@ -1172,27 +1166,11 @@ def _generate(
         generated_text_parts.append(out.text)
         if REPLY_PROBE or KEEP_REPLY:
             reply_tokens.append(int(out.token))
-        accumulated_text += out.text
 
-        # Check for stop sequences
-        text = out.text
-        finish_reason: FinishReason | None = cast(
-            FinishReason | None, out.finish_reason
+        stop_matched = stop_sequences.completed_by(out.text)
+        finish_reason: FinishReason | None = (
+            "stop" if stop_matched else cast(FinishReason | None, out.finish_reason)
         )
-        stop_matched = False
-
-        if stop_sequences:
-            for stop_seq in stop_sequences:
-                if stop_seq in accumulated_text:
-                    # Trim text to just before the stop sequence
-                    stop_index = accumulated_text.find(stop_seq)
-                    text_before_stop = accumulated_text[:stop_index]
-                    chunk_start = len(accumulated_text) - len(out.text)
-                    text = text_before_stop[chunk_start:]
-                    finish_reason = "stop"
-                    stop_matched = True
-                    break
-
         is_done = finish_reason is not None
 
         stats: GenerationStats | None = None
@@ -1249,14 +1227,16 @@ def _generate(
         if on_generation_token is not None:
             on_generation_token()
 
-        yield GenerationResponse(
-            text=text,
-            token=out.token,
-            logprob=logprob,
-            top_logprobs=top_logprobs,
-            finish_reason=finish_reason,
-            stats=stats,
-            usage=usage,
+        yield from stop_sequences.release(
+            GenerationResponse(
+                text=out.text,
+                token=out.token,
+                logprob=logprob,
+                top_logprobs=top_logprobs,
+                finish_reason=finish_reason,
+                stats=stats,
+                usage=usage,
+            )
         )
 
         if is_done:
@@ -1275,7 +1255,3 @@ def _generate(
                 _mtp_hidden_source(model, None, caches, -1, None),
             )
             break
-
-        # Limit accumulated_text to what's needed for stop sequence detection
-        if max_stop_len > 0 and len(accumulated_text) > max_stop_len:
-            accumulated_text = accumulated_text[-max_stop_len:]

@@ -90,6 +90,12 @@ in parentheses where it differs.
   - Arguments in the history that aren't a JSON object reach the template as `{"invalid_arguments": "<what was
     written>"}`: Qwen4's takes only an object, so one broken call failed every later request of its conversation.
     Gated by `test_qwen4_broken_call_history.py`.
+- **No part of a stop sequence reaches the client** (`generator/stop_sequences.py`, used by `generator/generate.py`
+  and `generator/batch_generate.py`; 2026-12-27) — upstream sends each token's text at once and can't take back the
+  start of a stop sequence that a later token completes: with stop `END`, the tokens `abcE`, `N`, `Dt` gave
+  `abcEN`; now `abc`. Tokens that may be the start of one wait, whole, until that is decided, and the reply is cut
+  at the sequence that is complete first. Token counts, log probabilities and the token a reply stops at stay the
+  same. Not covered: gpt-oss, whose parser makes the text from token ids. Gated by `test_stop_sequences.py`.
 - **A random seed per request, and `max_completion_tokens`** (`api/main.py`, `api/adapters/chat_completions.py`)
   — upstream samples every request without a seed with 42, so asking again gave the same answer, and ignores
   OpenAI's newer name for `max_tokens`. The API node picks the seed before it sends the request, so all devices
