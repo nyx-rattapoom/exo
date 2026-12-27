@@ -2,23 +2,12 @@
 
 A cancelled request that is generating is finished by mlx_lm at its next step rather than
 removed from the running batch (removing it between steps deadlocked pipeline-parallel
-instances), and a cancelled request that hasn't started never starts.
+instances). Requests that haven't started: test_finished_requests_are_let_go.py.
 """
 
-from collections import deque
 from dataclasses import dataclass, field
 
-from exo.shared.types.common import CommandId, ModelId
-from exo.shared.types.tasks import TaskId, TaskStatus, TextGeneration
-from exo.shared.types.text_generation import (
-    InputMessage,
-    InputMessageContent,
-    TextGenerationTaskParams,
-)
-from exo.shared.types.worker.instances import InstanceId
-from exo.shared.types.worker.runner_response import CancelledResponse
 from exo.worker.engines.mlx.generator.batch_generate import ExoBatchGenerator
-from exo.worker.runner.llm_inference.batch_generator import BatchGenerator
 
 
 @dataclass
@@ -92,30 +81,3 @@ def test_the_last_token_of_a_cancelled_request_is_discarded() -> None:
 
     assert gen.step() == []
     assert gen._finishing == set()  # pyright: ignore[reportPrivateUsage]
-
-
-def text_generation() -> TextGeneration:
-    return TextGeneration(
-        task_id=TaskId(),
-        command_id=CommandId(),
-        instance_id=InstanceId(),
-        task_status=TaskStatus.Pending,
-        task_params=TextGenerationTaskParams(
-            model=ModelId("test-model"),
-            input=[InputMessage(role="user", content=InputMessageContent("hi"))],
-        ),
-    )
-
-
-def test_a_cancelled_request_that_has_not_started_never_starts() -> None:
-    queued, other = text_generation(), text_generation()
-    runner_side = object.__new__(BatchGenerator)
-    runner_side._queue = deque([queued, other])  # pyright: ignore[reportPrivateUsage]
-    runner_side._maybe_queue = []  # pyright: ignore[reportPrivateUsage]
-    runner_side._active_tasks = {}  # pyright: ignore[reportPrivateUsage]
-    runner_side._cancelled_tasks = {queued.task_id}  # pyright: ignore[reportPrivateUsage]
-
-    results = list(runner_side._apply_cancellations())  # pyright: ignore[reportPrivateUsage]
-
-    assert results == [(queued.task_id, CancelledResponse())]
-    assert list(runner_side._queue) == [other]  # pyright: ignore[reportPrivateUsage]

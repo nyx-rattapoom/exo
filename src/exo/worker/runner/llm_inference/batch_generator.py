@@ -108,27 +108,100 @@ def _render_prompt(
         ) from error
 
 
+@dataclass(eq=False, kw_only=True)
+class _RequestQueue(Engine):
+    """The requests an engine has been given and not ended yet. The ranks change what they
+    agreed on (all but the _maybe_ lists) at the same points, so they decide the same."""
+
+    group: mx.distributed.Group | None
+    cancel_receiver: MpReceiver[TaskId]
+
+    # Agreed, and not reported yet
+    _cancelled_tasks: set[TaskId] = field(default_factory=set, init=False)
+    _maybe_queue: list[TextGeneration] = field(default_factory=list, init=False)
+    _maybe_cancel: list[TextGeneration] = field(default_factory=list, init=False)
+    _all_tasks: dict[TaskId, TextGeneration] = field(default_factory=dict, init=False)
+    _queue: deque[TextGeneration] = field(default_factory=deque, init=False)
+
+    def submit(
+        self,
+        task: GenerationTask,
+    ) -> None:
+        assert isinstance(task, TextGeneration)
+        self._all_tasks[task.task_id] = task
+        self._maybe_queue.append(task)
+
+    def agree_on_tasks(self) -> None:
+        """Agree between all ranks about the task ordering (some may have received in different order or not at all)."""
+        agreed, different = mx_all_gather_tasks(self._maybe_queue, self.group)
+        # Extend from `agreed` (sorted by task_id on all ranks) to guarantee every
+        # rank enqueues tasks in the same order, preventing TP collective deadlocks.
+        self._queue.extend(agreed)
+        self._maybe_queue = list(different)
+
+    def agree_on_cancellations(self) -> None:
+        """Agree between all ranks about which tasks to cancel. One that waits never starts."""
+        has_cancel_all = False
+        for task_id in self.cancel_receiver.collect():
+            if task_id == CANCEL_ALL_TASKS:
+                has_cancel_all = True
+                continue
+            if task_id in self._all_tasks:
+                self._maybe_cancel.append(self._all_tasks[task_id])
+
+        if mx_any(has_cancel_all, self.group):
+            # Every request all ranks know by now; one that some haven't received yet
+            # counts as a later one
+            self.agree_on_tasks()
+            unknown = {task.task_id for task in self._maybe_queue}
+            self._cancelled_tasks.update(self._all_tasks.keys() - unknown)
+
+        agreed, different = mx_all_gather_tasks(self._maybe_cancel, self.group)
+        self._cancelled_tasks.update(task.task_id for task in agreed)
+        self._maybe_cancel = list(different)
+
+        self._queue = deque(
+            task for task in self._queue if task.task_id not in self._cancelled_tasks
+        )
+        self._maybe_queue = [
+            task
+            for task in self._maybe_queue
+            if task.task_id not in self._cancelled_tasks
+        ]
+
+    def _let_go(self, task_id: TaskId) -> None:
+        """The request has ended: a cancellation of it that is still open is void"""
+        self._all_tasks.pop(task_id, None)
+        self._cancelled_tasks.discard(task_id)
+        self._maybe_cancel = [
+            task for task in self._maybe_cancel if task.task_id != task_id
+        ]
+
+    def _finish(self, task_id: TaskId) -> tuple[TaskId, FinishedResponse]:
+        self._let_go(task_id)
+        return task_id, FinishedResponse()
+
+    def _report_cancelled(self) -> list[tuple[TaskId, CancelledResponse]]:
+        cancelled = sorted(self._cancelled_tasks)
+        for task_id in cancelled:
+            self._let_go(task_id)
+        return [(task_id, CancelledResponse()) for task_id in cancelled]
+
+
 @dataclass(eq=False)
-class SequentialGenerator(Engine):
+class SequentialGenerator(_RequestQueue):
     model: Model
     tokenizer: TokenizerWrapper
-    group: mx.distributed.Group | None
     kv_prefix_cache: KVPrefixCache | None
     tool_parser: ToolParser | None
     model_id: ModelId
     device_rank: int
-    cancel_receiver: MpReceiver[TaskId]
     event_sender: MpSender[RunnerEvent]
     vision_processor: VisionProcessor | None = None
     check_for_cancel_every: int = 50
     # The longest context the model takes; 0 if unknown (see context_length)
     context_length: int = 0
 
-    _cancelled_tasks: set[TaskId] = field(default_factory=set, init=False)
-    _maybe_queue: list[TextGeneration] = field(default_factory=list, init=False)
-    _maybe_cancel: list[TextGeneration] = field(default_factory=list, init=False)
-    _all_tasks: dict[TaskId, TextGeneration] = field(default_factory=dict, init=False)
-    _queue: deque[TextGeneration] = field(default_factory=deque, init=False)
     _active: (
         tuple[
             TextGeneration,
@@ -150,40 +223,6 @@ class SequentialGenerator(Engine):
             model_id=self.model_id,
         )
 
-    def submit(
-        self,
-        task: GenerationTask,
-    ) -> None:
-        assert isinstance(task, TextGeneration)
-        self._cancelled_tasks.discard(CANCEL_ALL_TASKS)
-        self._all_tasks[task.task_id] = task
-        self._maybe_queue.append(task)
-
-    def agree_on_tasks(self) -> None:
-        """Agree between all ranks about the task ordering (some may have received in different order or not at all)."""
-        agreed, different = mx_all_gather_tasks(self._maybe_queue, self.group)
-        # Extend from `agreed` (sorted by task_id on all ranks) to guarantee every
-        # rank enqueues tasks in the same order, preventing TP collective deadlocks.
-        self._queue.extend(agreed)
-        self._maybe_queue = list(different)
-
-    def agree_on_cancellations(self) -> None:
-        """Agree between all ranks about which tasks to cancel."""
-        has_cancel_all = False
-        for task_id in self.cancel_receiver.collect():
-            if task_id == CANCEL_ALL_TASKS:
-                has_cancel_all = True
-                continue
-            if task_id in self._all_tasks:
-                self._maybe_cancel.append(self._all_tasks[task_id])
-
-        if mx_any(has_cancel_all, self.group):
-            self._cancelled_tasks.add(CANCEL_ALL_TASKS)
-
-        agreed, different = mx_all_gather_tasks(self._maybe_cancel, self.group)
-        self._cancelled_tasks.update(task.task_id for task in agreed)
-        self._maybe_cancel = list(different)
-
     def step(
         self,
     ) -> Iterator[
@@ -204,12 +243,7 @@ class SequentialGenerator(Engine):
             if self._queue:
                 output.extend(self._start_next())
             if self._active is None:
-                return itertools.chain(
-                    output,
-                    map(
-                        lambda task: (task, CancelledResponse()), self._cancelled_tasks
-                    ),
-                )
+                return itertools.chain(output, self._report_cancelled())
 
         task, gen, queue, output_generator = self._active
         try:
@@ -223,8 +257,9 @@ class SequentialGenerator(Engine):
                 # The parsers hold the token (a tool call being written)
                 output.append((task.task_id, HeldResponse()))
 
-        except (StopIteration, PrefillCancelled):
-            output.append((task.task_id, FinishedResponse()))
+        except (StopIteration, PrefillCancelled) as end:
+            if isinstance(end, StopIteration):
+                output.append(self._finish(task.task_id))
             self._active = None
             if self._queue:
                 output.extend(self._start_next())
@@ -245,10 +280,7 @@ class SequentialGenerator(Engine):
             lambda chunk: (
                 not isinstance(chunk[1], GenerationChunk) or self.device_rank == 0
             ),
-            itertools.chain(
-                output,
-                map(lambda task: (task, CancelledResponse()), self._cancelled_tasks),
-            ),
+            itertools.chain(output, self._report_cancelled()),
         )
 
     def _start_next(self) -> list[tuple[TaskId, FinishedResponse]]:
@@ -280,7 +312,7 @@ class SequentialGenerator(Engine):
                     chunk=ErrorChunk(model=self.model_id, error_message=str(refusal)),
                 )
             )
-        return [(task.task_id, FinishedResponse())]
+        return [self._finish(task.task_id)]
 
     def _activate(
         self, task: TextGeneration, gen: Generator[GenerationResponse], prompt: str
@@ -390,26 +422,19 @@ class SequentialGenerator(Engine):
 
 
 @dataclass(eq=False)
-class BatchGenerator(Engine):
+class BatchGenerator(_RequestQueue):
     model: Model
     tokenizer: TokenizerWrapper
-    group: mx.distributed.Group | None
     kv_prefix_cache: KVPrefixCache | None
     tool_parser: ToolParser | None
     model_id: ModelId
     device_rank: int
-    cancel_receiver: MpReceiver[TaskId]
     event_sender: MpSender[RunnerEvent]
     check_for_cancel_every: int = 50
     vision_processor: VisionProcessor | None = None
     # The longest context the model takes; 0 if unknown (see context_length)
     context_length: int = 0
 
-    _cancelled_tasks: set[TaskId] = field(default_factory=set, init=False)
-    _maybe_queue: list[TextGeneration] = field(default_factory=list, init=False)
-    _maybe_cancel: list[TextGeneration] = field(default_factory=list, init=False)
-    _all_tasks: dict[TaskId, TextGeneration] = field(default_factory=dict, init=False)
-    _queue: deque[TextGeneration] = field(default_factory=deque, init=False)
     _gen: ExoBatchGenerator = field(init=False)
     _active_tasks: dict[
         int,
@@ -437,40 +462,6 @@ class BatchGenerator(Engine):
             group=self.group,
             model_id=self.model_id,
         )
-
-    def submit(
-        self,
-        task: GenerationTask,
-    ) -> None:
-        assert isinstance(task, TextGeneration)
-        self._cancelled_tasks.discard(CANCEL_ALL_TASKS)
-        self._all_tasks[task.task_id] = task
-        self._maybe_queue.append(task)
-
-    def agree_on_tasks(self) -> None:
-        """Agree between all ranks about the task ordering (some may have received in different order or not at all)."""
-        agreed, different = mx_all_gather_tasks(self._maybe_queue, self.group)
-        # Extend from `agreed` (sorted by task_id on all ranks) to guarantee every
-        # rank enqueues tasks in the same order, preventing TP collective deadlocks.
-        self._queue.extend(agreed)
-        self._maybe_queue = list(different)
-
-    def agree_on_cancellations(self) -> None:
-        """Agree between all ranks about which tasks to cancel."""
-        has_cancel_all = False
-        for task_id in self.cancel_receiver.collect():
-            if task_id == CANCEL_ALL_TASKS:
-                has_cancel_all = True
-                continue
-            if task_id in self._all_tasks:
-                self._maybe_cancel.append(self._all_tasks[task_id])
-
-        if mx_any(has_cancel_all, self.group):
-            self._cancelled_tasks.add(CANCEL_ALL_TASKS)
-
-        agreed, different = mx_all_gather_tasks(self._maybe_cancel, self.group)
-        self._cancelled_tasks.update(task.task_id for task in agreed)
-        self._maybe_cancel = list(different)
 
     def step(
         self,
@@ -547,7 +538,7 @@ class BatchGenerator(Engine):
 
             # check if original response was terminal and append a Finished()
             if response.finish_reason is not None:
-                output.append((task.task_id, FinishedResponse()))
+                output.append(self._finish(task.task_id))
                 del self._active_tasks[uid]
 
         return filter(
@@ -559,43 +550,17 @@ class BatchGenerator(Engine):
 
     def _apply_cancellations(
         self,
-    ) -> Iterator[tuple[TaskId, CancelledResponse]]:
-        if not self._cancelled_tasks:
-            return iter([])
-
-        cancel_all = CANCEL_ALL_TASKS in self._cancelled_tasks
-
-        uids_to_cancel: list[int] = []
-        results: list[tuple[TaskId, CancelledResponse]] = []
-
-        for uid, (task, _, _) in list(self._active_tasks.items()):
-            if task.task_id in self._cancelled_tasks or cancel_all:
-                uids_to_cancel.append(uid)
-                results.append((task.task_id, CancelledResponse()))
-                del self._active_tasks[uid]
-
-        if uids_to_cancel:
-            self._gen.cancel(uids_to_cancel)
-
-        already_cancelled = {tid for tid, _ in results}
-        for tid in self._cancelled_tasks:
-            if tid != CANCEL_ALL_TASKS and tid not in already_cancelled:
-                results.append((tid, CancelledResponse()))
-
-        # A cancelled task that hasn't started must never start: the runner has already
-        # forgotten it. The cancellation is agreed, so every rank drops the same tasks.
-        self._queue = deque(
-            task
-            for task in self._queue
-            if not cancel_all and task.task_id not in self._cancelled_tasks
-        )
-        self._maybe_queue = [
-            task
-            for task in self._maybe_queue
-            if not cancel_all and task.task_id not in self._cancelled_tasks
+    ) -> list[tuple[TaskId, CancelledResponse]]:
+        cancelled = [
+            uid
+            for uid, (task, _, _) in self._active_tasks.items()
+            if task.task_id in self._cancelled_tasks
         ]
-        self._cancelled_tasks.clear()
-        return iter(results)
+        for uid in cancelled:
+            del self._active_tasks[uid]
+        if cancelled:
+            self._gen.cancel(cancelled)
+        return self._report_cancelled()
 
     def _send_error(self, task: TextGeneration, e: Exception) -> None:
         if self.device_rank == 0:
@@ -621,7 +586,7 @@ class BatchGenerator(Engine):
                     chunk=ErrorChunk(model=self.model_id, error_message=str(refusal)),
                 )
             )
-        return task.task_id, FinishedResponse()
+        return self._finish(task.task_id)
 
     def _start_task(self, task: TextGeneration, prompt: str) -> int:
         _check_for_debug_prompts(task.task_params)
@@ -654,9 +619,6 @@ class BatchGenerator(Engine):
             if tokens_since_cancel_check >= self.check_for_cancel_every:
                 tokens_since_cancel_check = 0
                 self.agree_on_cancellations()
-                if self.should_cancel(task.task_id):
-                    self._cancelled_tasks.add(task.task_id)
-
                 self.agree_on_tasks()
 
         return self._gen.submit(

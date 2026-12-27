@@ -94,7 +94,7 @@ def _no_model_type(model: object) -> str | None:
 
 
 def _no_parsing(
-    responses: Generator[GenerationResponse | None], *_: object
+    responses: Generator[GenerationResponse | None], *_: object, **__: object
 ) -> Generator[None]:
     for _response in responses:
         yield None

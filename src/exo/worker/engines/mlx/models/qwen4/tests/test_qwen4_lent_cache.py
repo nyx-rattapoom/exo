@@ -27,7 +27,7 @@ from exo.shared.types.text_generation import (
     TextGenerationTaskParams,
 )
 from exo.shared.types.worker.instances import InstanceId
-from exo.shared.types.worker.runner_response import FinishedResponse
+from exo.shared.types.worker.runner_response import CancelledResponse, FinishedResponse
 from exo.utils.channels import mp_channel
 from exo.worker.engines.mlx import cache as prefix_cache
 from exo.worker.engines.mlx.cache import KVPrefixCache
@@ -341,7 +341,10 @@ def test_a_request_cancelled_through_the_engine(
             for _, result in engine.step():
                 if isinstance(result, TokenChunk):
                     tokens.append(result.token_id)
-                if isinstance(result, FinishedResponse):
+                if isinstance(result, (FinishedResponse, CancelledResponse)):
+                    assert isinstance(result, CancelledResponse) == (
+                        cancel_after is not None
+                    )
                     return tokens
         raise AssertionError("the request did not end")
 
