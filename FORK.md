@@ -186,6 +186,16 @@ in parentheses where it differs.
   the reply's numbers come from steps of one to three tokens, not from a prefill chunk. Behind kept replies the scores
   were 0.317 from a 32-bit reference (KL, 1,049 positions in two stretches of the session), read again 0.326: no
   measurable difference (95 % range −0.069 to +0.050; one stretch on the worse side, one on the better). Off by default.
+- **A request ends once and is let go** (`runner/llm_inference/batch_generator.py` `_RequestQueue`; 2026-12-27; not
+  upstream) — both engines kept every request (prompt, tools, pictures) for as long as the runner lived. The one-at-a-time
+  engine also started a waiting request that the ranks had agreed to cancel, reported a cancellation again at every step,
+  and reported the cancelled request it was writing as complete too. In the batch engine a request cancelled in the step
+  it finished got both ends, and a cancel-all dropped waiting requests without a word, so the runner waited for them for
+  good. Now an agreed cancellation takes the request out of the queue at once, every request gets one end, and nothing of
+  it stays. A cancel-all becomes the ids all ranks know at that point; the flag it was before was cleared by the next
+  request, on each rank at its own time, and the ranks could go different ways. Tested on a Mac mini with fakes and tiny
+  models (MLX 0.32.5): of 35 cases with two engines in step, 29 fail before and none after; 1,000 requests per rank leave
+  1,000 in memory before and 0 after. Gated by `test_finished_requests_are_let_go.py`.
 - **Each picture encoded alone and remembered** (`engines/mlx/vision.py` `VisionProcessor`; 2026-12-25; not upstream) —
   one key stood for all pictures of a request, so each new screenshot in a chat encoded every earlier one again, all at
   once. Now each picture is encoded alone, finished before the next, and kept under its own size and pixels: the last 32,
