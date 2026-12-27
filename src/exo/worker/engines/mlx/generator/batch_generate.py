@@ -41,6 +41,7 @@ from exo.worker.engines.mlx.generator.generate import (
     prefill,
 )
 from exo.worker.engines.mlx.generator.remote_prefill import remote_prefill
+from exo.worker.engines.mlx.generator.stop_sequences import StopSequences
 from exo.worker.engines.mlx.memory_peak import get_peak_memory
 from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
 from exo.worker.engines.mlx.patches.opt_batch_gen import (
@@ -65,14 +66,6 @@ _MIN_PREFIX_HIT_RATIO_TO_UPDATE = 0.5
 REMOTE_PREFILL_MIN_TOKENS = 1000
 
 
-def _stop_sequences(task_params: TextGenerationTaskParams) -> list[str]:
-    if task_params.stop is None:
-        return []
-    if isinstance(task_params.stop, str):
-        return [task_params.stop]
-    return task_params.stop
-
-
 @dataclass
 class _EngineTask:
     uid: int
@@ -81,9 +74,9 @@ class _EngineTask:
     prefix_hit_length: int
     matched_index: int | None
     detokenizer: StreamingDetokenizer
+    stop_sequences: StopSequences
     on_generation_token: Callable[[], None] | None = None
     generated_text_parts: list[str] = field(default_factory=list)
-    potential_stop_sequence_text: str = ""
     completion_tokens: int = 0
     generation_start_time: float = 0.0
     prefill_tps: float = 0.0
@@ -329,6 +322,7 @@ class ExoBatchGenerator:
             prefix_hit_length=prefix_hit_length,
             matched_index=matched_index,
             detokenizer=self.tokenizer.detokenizer,
+            stop_sequences=StopSequences(task_params.stop),
             on_generation_token=on_generation_token,
             generation_start_time=time.perf_counter(),
             prefill_tps=_prefill_tps,
@@ -385,28 +379,13 @@ class ExoBatchGenerator:
                     f"[bench] uid={response.uid} tok#{state.completion_tokens} {text!r} t={delta:.4f}s"
                 )
             state.generated_text_parts.append(text)
-            state.potential_stop_sequence_text += text
 
-            finish_reason: FinishReason | None = cast(
-                FinishReason | None, response.finish_reason
+            finish_reason: FinishReason | None = (
+                "stop"
+                if state.stop_sequences.completed_by(text)
+                else cast(FinishReason | None, response.finish_reason)
             )
             task_params = state.task_params
-            stop_sequences = _stop_sequences(task_params)
-            max_stop_len = max((len(s) for s in stop_sequences), default=0)
-
-            if stop_sequences:
-                for stop_seq in stop_sequences:
-                    if stop_seq in state.potential_stop_sequence_text:
-                        stop_index = state.potential_stop_sequence_text.find(stop_seq)
-                        text_before_stop = state.potential_stop_sequence_text[
-                            :stop_index
-                        ]
-                        chunk_start = len(state.potential_stop_sequence_text) - len(
-                            text
-                        )
-                        text = text_before_stop[chunk_start:]
-                        finish_reason = "stop"
-                        break
 
             is_done = finish_reason is not None
 
@@ -462,30 +441,21 @@ class ExoBatchGenerator:
                     ),
                 )
 
-            results.append(
-                (
-                    response.uid,
-                    GenerationResponse(
-                        text=text,
-                        token=response.token,
-                        logprob=logprob,
-                        top_logprobs=top_logprobs,
-                        finish_reason=finish_reason,
-                        stats=stats,
-                        usage=usage,
-                    ),
+            released = state.stop_sequences.release(
+                GenerationResponse(
+                    text=text,
+                    token=response.token,
+                    logprob=logprob,
+                    top_logprobs=top_logprobs,
+                    finish_reason=finish_reason,
+                    stats=stats,
+                    usage=usage,
                 )
             )
+            results.extend((response.uid, ready) for ready in released)
 
             if is_done:
                 del self._active_tasks[response.uid]
-            elif (
-                max_stop_len > 0
-                and len(state.potential_stop_sequence_text) > max_stop_len
-            ):
-                state.potential_stop_sequence_text = state.potential_stop_sequence_text[
-                    -max_stop_len:
-                ]
 
         _step_elapsed = time.perf_counter() - _step_tic
         _overhead = _step_elapsed - _next_elapsed
